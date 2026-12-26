@@ -62,11 +62,12 @@ private struct MenuBarContent: View {
             liveSession: controller.liveSession,
             recentSessions: controller.recentSessions,
             errorMessage: controller.errorMessage,
+            shortcuts: controller.shortcuts,
             onStartSession: closing(controller.startSession),
             onEndSession: closing(controller.endSession),
             onPinIssue: closing(controller.pinIssue),
             onOpenReview: { id in closing { controller.openReview(id) }() },
-            onCopyForT3: controller.copyForT3,
+            onCopyBrief: controller.copyBrief,
             onDeleteSession: controller.deleteSession,
             onOpenSettings: closing(controller.openSettings),
             onQuit: { NSApp.terminate(nil) }

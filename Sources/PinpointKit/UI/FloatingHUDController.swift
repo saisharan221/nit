@@ -37,6 +37,12 @@ public final class FloatingHUDController {
         set { model.levelMeter = newValue }
     }
 
+    /// Shown next to the actions they trigger.
+    public var shortcuts: HotKeyBindings {
+        get { model.shortcuts }
+        set { model.shortcuts = newValue }
+    }
+
     public var isVisible: Bool { panel?.isVisible ?? false }
 
     /// Shows the pill bottom-center above the Dock on the screen under the pointer. Calling again while visible
@@ -146,6 +152,7 @@ private final class HUDModel: ObservableObject {
     @Published var status = LiveSessionStatus(startedAt: .now)
     @Published var isVoiceActive = false
     @Published var message: String?
+    @Published var shortcuts = HotKeyBindings()
     var levelMeter: AudioLevelMeter?
 }
 
@@ -213,7 +220,7 @@ private struct HUDView: View {
                         Image(systemName: "viewfinder")
                             .font(.system(size: 10.5, weight: .semibold))
                         Text("Pin")
-                        ShortcutBadge("⌘⇧P", fontSize: 10, opacity: 0.56)
+                        ShortcutBadge(model.shortcuts.pinIssue.displayString, fontSize: 10, opacity: 0.56)
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 24)
@@ -227,7 +234,7 @@ private struct HUDView: View {
                         .frame(height: 24)
                 }
                 .buttonStyle(TactileButtonStyle(.ghost, cornerRadius: 12, fontSize: 11.5, onDarkSurface: true))
-                .help("End the session and review (⌘⇧E)")
+                .help("End the session and review (\(model.shortcuts.endSession.displayString))")
             }
         }
         .padding(.leading, 12)
@@ -284,10 +291,17 @@ private struct HUDView: View {
                 .contentShape(.capsule)
             }
             .buttonStyle(.plain)
-            .help(model.isVoiceActive ? "Stop listening" : "Narrate while you browse; your next pin starts with what you just said")
+            .help(voiceHelp)
             .accessibilityLabel(model.isVoiceActive ? "Voice listening" : "Voice")
             .accessibilityAddTraits(model.isVoiceActive ? .isSelected : [])
         }
+    }
+
+    private var voiceHelp: String {
+        let action = model.isVoiceActive
+            ? "Stop listening"
+            : "Narrate while you browse; your next pin starts with what you just said"
+        return "\(action) (\(model.shortcuts.toggleVoice.displayString))"
     }
 
     private func voiceBackground(isHovered: Bool) -> Color {

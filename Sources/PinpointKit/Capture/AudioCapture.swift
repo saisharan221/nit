@@ -3,35 +3,56 @@ import AVFoundation
 import Combine
 import Speech
 
-/// The whole recording as 16 kHz mono samples, capped to the most recent `maxSeconds` (120 s is under 8 MB).
+/// The whole recording as 16 kHz mono samples, capped to the most recent `capacity` (120 s is under 8 MB).
 /// Indices count from the start of the recording, so a reader's position survives old audio being dropped.
+/// A fixed ring allocated once: the audio thread copies into it and never allocates or shifts samples.
 /// Written on the audio thread, read on the main actor.
 final class AudioBufferStore: @unchecked Sendable {
     static let sampleRate = 16_000
 
     let capacity: Int
     private let lock = NSLock()
-    private var samples: [Float] = []
-    private var dropped = 0
+    private let storage: UnsafeMutablePointer<Float>
+    /// Where the next sample goes in `storage`.
+    private var head = 0
+    /// Samples currently kept, at most `capacity`.
+    private var count = 0
+    /// Samples ever appended.
+    private var total = 0
 
-    init(maxSeconds: Double = 120) {
-        capacity = Int(maxSeconds * Double(Self.sampleRate))
+    convenience init(maxSeconds: Double = 120) {
+        self.init(capacity: Int(maxSeconds * Double(Self.sampleRate)))
+    }
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+        storage = .allocate(capacity: self.capacity)
+    }
+
+    deinit {
+        storage.deallocate()
     }
 
     /// One past the newest sample.
-    var endIndex: Int { lock.withLock { dropped + samples.count } }
+    var endIndex: Int { lock.withLock { total } }
     /// The oldest sample still kept.
-    var startIndex: Int { lock.withLock { dropped } }
+    var startIndex: Int { lock.withLock { total - count } }
 
     func append(_ new: UnsafeBufferPointer<Float>) {
+        guard var source = new.baseAddress, !new.isEmpty else { return }
         lock.withLock {
-            samples.append(contentsOf: new)
-            // Trimmed a second at a time, so the copy doesn't happen on every buffer.
-            let excess = samples.count - capacity
-            if excess >= Self.sampleRate {
-                samples.removeFirst(excess)
-                dropped += excess
+            var length = new.count
+            total += length
+            // Only the newest `capacity` samples can survive.
+            if length > capacity {
+                source += length - capacity
+                length = capacity
             }
+            let first = min(length, capacity - head)
+            (storage + head).update(from: source, count: first)
+            if length > first { storage.update(from: source + first, count: length - first) }
+            head = (head + length) % capacity
+            count = min(count + length, capacity)
         }
     }
 
@@ -42,10 +63,18 @@ final class AudioBufferStore: @unchecked Sendable {
     /// Samples in `start..<end`, with `start` moved up to the oldest one still kept.
     func samples(from start: Int, to end: Int? = nil) -> (start: Int, samples: [Float]) {
         lock.withLock {
-            let total = dropped + samples.count
-            let from = min(max(start, dropped), total)
-            let to = min(max(end ?? total, from), total)
-            return (from, Array(samples[(from - dropped)..<(to - dropped)]))
+            let oldest = total - count
+            let from = min(max(start, oldest), total)
+            let length = min(max(end ?? total, from), total) - from
+            guard length > 0 else { return (from, []) }
+            let begin = (head - (total - from) + capacity) % capacity
+            let first = min(length, capacity - begin)
+            let copy = [Float](unsafeUninitializedCapacity: length) { buffer, initialized in
+                buffer.baseAddress!.initialize(from: storage + begin, count: first)
+                (buffer.baseAddress! + first).initialize(from: storage, count: length - first)
+                initialized = length
+            }
+            return (from, copy)
         }
     }
 }
@@ -121,7 +150,8 @@ public final class AudioLevelMeter: ObservableObject {
 final class AudioTapSink: @unchecked Sendable {
     private static let levelRate: Double = 30
 
-    let store: AudioBufferStore
+    /// Nil while Apple's recognizer transcribes: nothing reads the samples, so none are kept.
+    let store: AudioBufferStore?
     private let resampler: PCMResampler?
     private let onLevel: @Sendable (Float) -> Void
     private let lock = NSLock()
@@ -129,7 +159,7 @@ final class AudioTapSink: @unchecked Sendable {
     private var pendingLevel: Float = 0
     private var lastLevelAt: CFAbsoluteTime = 0
 
-    init(inputFormat: AVAudioFormat, store: AudioBufferStore, onLevel: @escaping @Sendable (Float) -> Void) {
+    init(inputFormat: AVAudioFormat, store: AudioBufferStore?, onLevel: @escaping @Sendable (Float) -> Void) {
         self.store = store
         resampler = PCMResampler(from: inputFormat)
         self.onLevel = onLevel
@@ -144,7 +174,7 @@ final class AudioTapSink: @unchecked Sendable {
         lock.withLock { request }?.append(buffer)
         guard let mono = resampler?.convert(buffer), let channel = mono.floatChannelData?[0] else { return }
         let samples = UnsafeBufferPointer(start: channel, count: Int(mono.frameLength))
-        store.append(samples)
+        store?.append(samples)
         reportLevel(AudioLevel.normalized(rms: AudioLevel.rms(samples)))
     }
 
@@ -161,7 +191,8 @@ final class AudioTapSink: @unchecked Sendable {
     }
 }
 
-/// Converts the microphone's native format to the 16 kHz mono Float32 Whisper expects. Used only on the tap thread.
+/// Converts the microphone's native format to the 16 kHz mono Float32 Whisper expects. Used only on the tap thread,
+/// and reuses one output buffer, so the returned buffer is valid only until the next call.
 final class PCMResampler: @unchecked Sendable {
     static let outputFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
@@ -172,6 +203,7 @@ final class PCMResampler: @unchecked Sendable {
 
     private let converter: AVAudioConverter
     private let ratio: Double
+    private var output: AVAudioPCMBuffer?
 
     init?(from input: AVAudioFormat) {
         guard input.sampleRate > 0, let converter = AVAudioConverter(from: input, to: Self.outputFormat) else { return nil }
@@ -181,7 +213,11 @@ final class PCMResampler: @unchecked Sendable {
 
     func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 16
-        guard let output = AVAudioPCMBuffer(pcmFormat: Self.outputFormat, frameCapacity: capacity) else { return nil }
+        if (output?.frameCapacity ?? 0) < capacity {
+            output = AVAudioPCMBuffer(pcmFormat: Self.outputFormat, frameCapacity: capacity)
+        }
+        guard let output else { return nil }
+        output.frameLength = 0
         // The converter calls back synchronously, on this thread, before `convert` returns.
         nonisolated(unsafe) let input = buffer
         nonisolated(unsafe) var consumed = false

@@ -117,7 +117,7 @@ public enum MarkdownExporter {
         target.contains { $0 == " " || $0 == "(" || $0 == ")" } ? "<\(target)>" : target
     }
 
-    /// One formatter per pattern, made once; the lock keeps concurrent renders (MCP, Copy for T3) safe.
+    /// One formatter per pattern, made once; the lock keeps concurrent renders (MCP, Copy Brief) safe.
     private static let formatterLock = NSLock()
     nonisolated(unsafe) private static var formatters: [String: DateFormatter] = [:]
 

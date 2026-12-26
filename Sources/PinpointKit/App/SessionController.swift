@@ -15,6 +15,8 @@ public final class SessionController: ObservableObject {
     /// Finished sessions, newest first.
     @Published public private(set) var recentSessions: [SessionSummary] = []
     @Published public private(set) var errorMessage: String?
+    /// The user's shortcuts, for showing next to what they do.
+    @Published public private(set) var shortcuts: HotKeyBindings
 
     public let permissions = PermissionsManager()
 
@@ -49,12 +51,22 @@ public final class SessionController: ObservableObject {
     private var keyframeTask: Task<Void, Never>?
     private var lastKeyframeAt = Date.distantPast
     private var isShipping = false
+    /// Hotkeys that apply right now: only the start shortcut while idle, so the rest stay free for other apps.
+    private var activeHotKeys: Set<HotKeyAction> = [.toggleSession]
+    /// Hotkeys are off meanwhile, so pressing a current shortcut records it instead of running it.
+    private var isRecordingShortcut = false
     private var subscriptions: Set<AnyCancellable> = []
 
     public init(store: SessionStore = SessionStore(), settingsStore: SettingsStore = SettingsStore()) {
         self.store = store
         self.settingsStore = settingsStore
-        whisperModel = WhisperModelManager(variant: settingsStore.load().whisperModel, baseURL: store.baseURL)
+        let settings = settingsStore.load()
+        shortcuts = settings.hotKeys
+        whisperModel = WhisperModelManager(
+            variant: settings.whisperModel,
+            baseURL: store.baseURL,
+            removedByUser: settings.whisperModelRemoved
+        )
         voice = VoiceTranscriber(localModel: whisperModel)
         overlay = PinOverlayController(voice: voice)
     }
@@ -68,14 +80,21 @@ public final class SessionController: ObservableObject {
             case .toggleSession: self?.toggleSession()
             case .pinIssue: self?.pinIssue()
             case .endSession: self?.endSession()
+            case .toggleVoice: self?.toggleVoiceFromHotKey()
             }
         }
         registerHotKeys([.toggleSession])
+        whisperModel.onRemovedByUserChange = { [settingsStore] removed in
+            var settings = settingsStore.load()
+            settings.whisperModelRemoved = removed
+            try? settingsStore.save(settings)
+        }
         tracker.onSignificantAction = { [weak self] event in
             // `EventTracker` is main-actor bound and calls this synchronously.
             MainActor.assumeIsolated { self?.captureKeyframe(after: event) }
         }
         hud.levelMeter = voice.levelMeter
+        hud.shortcuts = shortcuts
         // Loaded ahead of the first dictation, at low priority, if it's already on disk.
         whisperModel.prepare()
         voice.$isRecording.sink { [weak self] isRecording in
@@ -203,7 +222,7 @@ public final class SessionController: ObservableObject {
         keyframeTask?.cancel()
         tracker.stop()
         voice.stop()
-        voice.clearTranscript()
+        voice.discardTranscript()
         hud.hide()
         registerHotKeys([.toggleSession])
         liveSession = nil
@@ -215,6 +234,12 @@ public final class SessionController: ObservableObject {
         if voice.isRecording { return voice.stop() }
         // Failures arrive through `voice.errorMessage`.
         Task { try? await voice.start(continuous: true) }
+    }
+
+    /// While a pin is open its own microphone button decides where speech goes, so the hotkey only mutes there.
+    private func toggleVoiceFromHotKey() {
+        guard overlay.isPresented, !voice.isRecording else { return toggleVoice() }
+        NSSound.beep()
     }
 
     // MARK: Keyframes
@@ -345,7 +370,8 @@ public final class SessionController: ObservableObject {
     private func present(_ image: CGImage?, on screen: NSScreen) async -> PinDraft? {
         guard let image else { return nil }
         let leadIn = voice.isContinuous ? voice.recentTranscript(within: Self.narrationLeadIn) : ""
-        voice.clearTranscript()
+        // Narration not read yet still belongs to this pin; leftovers of an earlier dictation don't.
+        if voice.isContinuous { voice.clearTranscript() } else { voice.discardTranscript() }
         let listens = settingsStore.load().autoListenOnPin
         let draft = await withCheckedContinuation { continuation in
             overlay.present(
@@ -357,8 +383,8 @@ public final class SessionController: ObservableObject {
                 onCancel: { continuation.resume(returning: nil) }
             )
         }
-        // What was said for this pin shouldn't also start the next one.
-        voice.clearTranscript()
+        // What was said for this pin, read or not, shouldn't also start the next one.
+        voice.discardTranscript()
         return draft
     }
 
@@ -416,10 +442,11 @@ public final class SessionController: ObservableObject {
             directory: store.directory(for: id),
             totalBytes: recentSessions.first { $0.id == id }?.totalBytes ?? session.totalBytes,
             groupIssues: settingsStore.load().groupLinearIssues,
+            pinShortcut: shortcuts.pinIssue.displayString,
             actions: SessionReviewActions(
                 onUpdatePin: { [store] in try await store.updatePin($0, sessionID: id) },
                 onDeletePin: { [store] in try await store.removePin(id: $0, sessionID: id) },
-                onCopyForT3: { [weak self] in try await self?.copyBrief(of: id) },
+                onCopyBrief: { [weak self] in try await self?.writeBrief(of: id) },
                 onShipToLinear: { [weak self] pinIDs, grouped in
                     guard let self else { throw CancellationError() }
                     return try await ship(pinIDs, of: id, grouped: grouped)
@@ -437,15 +464,15 @@ public final class SessionController: ObservableObject {
     }
 
     /// Returns whether the brief reached the clipboard. Unsaved edits in a review of the same session go first.
-    public func copyForT3(_ id: String) async -> Bool {
+    public func copyBrief(_ id: String) async -> Bool {
         if let model = review.model, model.session.id == id {
-            let copied = await model.copyForT3()
+            let copied = await model.copyBrief()
             if !copied, let message = model.errorMessage { report(message) }
             return copied
         }
         do {
             await review.waitForPendingSaves()
-            try await copyBrief(of: id)
+            try await writeBrief(of: id)
             errorMessage = nil
             return true
         } catch {
@@ -454,7 +481,7 @@ public final class SessionController: ObservableObject {
         }
     }
 
-    private func copyBrief(of id: String) async throws {
+    private func writeBrief(of id: String) async throws {
         let session = try await store.loadSession(id: id)
         let directory = store.directory(for: id)
         let markdown = await Task.detached { MarkdownExporter.renderSession(session, sessionDirectory: directory) }.value
@@ -478,8 +505,8 @@ public final class SessionController: ObservableObject {
         guard !isShipping else { throw PinpointError.linearRequestFailed("Pins are already being shipped.") }
         isShipping = true
         defer { isShipping = false }
-        // The Keychain can block, and Doppler, asked only when nothing else has a key, can take seconds.
-        let resolved = await Task.detached { KeychainHelper.resolveLinearAPIKey(allowDoppler: true) }.value
+        // The Keychain can block on a prompt.
+        let resolved = await Task.detached { KeychainHelper.resolveLinearAPIKey() }.value
         guard let apiKey = resolved.key else {
             throw resolved == .denied ? PinpointError.linearAPIKeyDenied : PinpointError.linearAPIKeyMissing
         }
@@ -513,10 +540,10 @@ public final class SessionController: ObservableObject {
             permissions: permissions,
             voiceModel: whisperModel,
             actions: SettingsActions(
-                onSaveSettings: { [store, settingsStore, whisperModel] settings in
-                    try settingsStore.save(settings)
-                    whisperModel.select(settings.whisperModel)
-                    Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
+                onSaveSettings: { [weak self] in try self?.applySettings($0) },
+                onRecordingShortcut: { [weak self] isRecording in
+                    self?.isRecordingShortcut = isRecording
+                    _ = self?.applyHotKeys()
                 },
                 onSaveLinearKey: { key in
                     try await Task.detached { try KeychainHelper.saveLinearAPIKey(key) }.value
@@ -524,11 +551,8 @@ public final class SessionController: ObservableObject {
                 onClearLinearKey: {
                     try await Task.detached { try KeychainHelper.deleteLinearAPIKey() }.value
                 },
-                onResolveKeySource: {
-                    await Task.detached { KeychainHelper.linearKeySource(allowDoppler: false) }.value
-                },
-                onDetectDopplerKey: {
-                    await Task.detached { KeychainHelper.linearKeySource(allowDoppler: true) }.value
+                onResolveKeyStatus: {
+                    await Task.detached { LinearKeyStatus(KeychainHelper.resolveLinearAPIKey()) }.value
                 },
                 onMeasureDiskUsage: { [store] in await store.totalDiskUsage() },
                 onPruneSessions: { [weak self] cutoff in
@@ -546,6 +570,20 @@ public final class SessionController: ObservableObject {
         )
     }
 
+    private func applySettings(_ settings: PinpointSettings) throws {
+        var settings = settings
+        // Changed by the model's own Download and Remove, which the window's copy doesn't see.
+        settings.whisperModelRemoved = whisperModel.isRemovedByUser
+        try settingsStore.save(settings)
+        whisperModel.select(settings.whisperModel)
+        Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
+        guard settings.hotKeys != shortcuts else { return }
+        shortcuts = settings.hotKeys
+        hud.shortcuts = shortcuts
+        let refused = applyHotKeys()
+        guard refused.isEmpty else { throw PinpointError.shortcutsTaken(refused) }
+    }
+
     // MARK: Helpers
 
     private nonisolated static let markdown: @Sendable (QASession, URL) throws -> String = {
@@ -557,10 +595,19 @@ public final class SessionController: ObservableObject {
     }
 
     private func registerHotKeys(_ actions: Set<HotKeyAction>) {
-        let refused = hotKeys.register(actions)
-        guard !refused.isEmpty else { return }
-        let shortcuts = refused.map(\.displayShortcut).sorted().joined(separator: " and ")
-        report("Another app is using \(shortcuts). Use the menubar or the floating controls instead.")
+        activeHotKeys = actions
+        let refused = applyHotKeys()
+        if !refused.isEmpty { report(PinpointError.shortcutsTaken(refused)) }
+    }
+
+    /// Returns the shortcuts macOS refused, for display.
+    private func applyHotKeys() -> [String] {
+        guard !isRecordingShortcut else {
+            hotKeys.unregisterAll()
+            return []
+        }
+        let wanted = Dictionary(uniqueKeysWithValues: activeHotKeys.map { ($0, shortcuts[$0]) })
+        return hotKeys.register(wanted).map { shortcuts[$0].displayString }.sorted()
     }
 
     /// Pinpoint can do nothing without it, so ask right away instead of failing on the first pin.

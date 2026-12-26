@@ -118,6 +118,9 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
     @Published private(set) var isStarting = false
     private(set) var token: UUID?
     private var isEnded = false
+    /// Advanced by every start and by `stopOwn()`, so a start still waiting on the microphone or a permission prompt
+    /// knows it was overtaken and releases what it gets.
+    private var startGeneration = 0
     /// Called with true before a permission prompt and false after it.
     var makeRoomForPrompt: (Bool) -> Void = { _ in }
     private let microphoneAllowed: () -> Bool
@@ -146,14 +149,16 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
         guard !voice.isRecording, !isEnded else { return token ?? UUID() }
         let prompting = willPrompt()
         if prompting { makeRoomForPrompt(true) }
+        startGeneration += 1
+        let generation = startGeneration
         isStarting = true
         defer {
-            isStarting = false
+            if generation == startGeneration { isStarting = false }
             if prompting, !isEnded { makeRoomForPrompt(false) }
         }
         let token = try await voice.start()
-        // Closed while macOS asked for permission: nobody is left to use this recording.
-        guard !isEnded else {
+        // Closed, or typed over, while the microphone started: nobody is left to show or stop this recording.
+        guard !isEnded, generation == startGeneration else {
             voice.stop(token: token)
             return token
         }
@@ -167,8 +172,10 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
         Task { try? await listen() }
     }
 
-    /// Typing took over the note. Narration from the HUD carries on.
+    /// Typing took over the note, including while the microphone is still starting. Narration from the HUD carries on.
     func stopOwn() {
+        startGeneration += 1
+        isStarting = false
         if let token { voice.stop(token: token) }
         token = nil
     }
@@ -391,9 +398,9 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
     private var hint: some View {
         HStack(spacing: 8) {
             Text("Drag to highlight")
-            whisperDot
+            separator
             Text("Drag again for #2")
-            whisperDot
+            separator
             ShortcutBadge("Esc", fontSize: 10.5, opacity: 0.78)
                 .padding(.horizontal, 5)
                 .frame(height: 18)
@@ -415,10 +422,8 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
         .padding(.top, 46)
     }
 
-    private var whisperDot: some View {
-        Text("·")
-            .foregroundStyle(.white.opacity(0.32))
-            .accessibilityHidden(true)
+    private var separator: some View {
+        Rectangle().fill(PinpointTheme.darkHairlineFocused).frame(width: 1, height: 12)
     }
 
     private func dimensions(of rect: CGRect) -> some View {
@@ -521,7 +526,7 @@ private struct VoiceCapsule<Voice: VoiceTranscribing>: View {
         }
         if listening.isStarting { return ("Starting the microphone…", false) }
         if let error = voice.errorMessage { return (error, false) }
-        return ("Mic off · drag to highlight", false)
+        return ("Mic off, drag to highlight", false)
     }
 }
 
@@ -543,8 +548,8 @@ struct WhisperProgressLine: View {
     private var text: String? {
         switch model.status {
         case .downloading(let fraction):
-            "Downloading local Whisper… \(Int(fraction * 100))% · using Apple Speech meanwhile"
-        case .loading: "Preparing local Whisper… · using Apple Speech meanwhile"
+            "Downloading local Whisper, \(Int(fraction * 100))%. Using Apple Speech meanwhile."
+        case .loading: "Preparing local Whisper. Using Apple Speech meanwhile."
         case .notDownloaded, .ready, .failed: nil
         }
     }

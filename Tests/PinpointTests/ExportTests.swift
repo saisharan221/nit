@@ -339,42 +339,32 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
 // MARK: - API key
 
 @Suite struct KeychainHelperTests {
-    @Test func resolvesInOrder() {
-        func resolve(_ keychain: KeychainRead, _ environment: String?, _ doppler: String?) -> String? {
-            let resolution = KeychainHelper.resolve(
-                keychain: { keychain },
-                environment: environment.map { ["LINEAR_API_KEY": $0] } ?? [:],
-                doppler: { doppler }
-            )
-            return resolution.key.map { "\($0):\(resolution.source.rawValue)" }
-        }
-        #expect(resolve(.found("k"), "e", "d") == "k:keychain")
-        #expect(resolve(.missing, "e", "d") == "e:environment")
-        #expect(resolve(.missing, "", "d\n") == "d:doppler")
-        #expect(resolve(.missing, nil, nil) == nil)
+    private func resolve(_ keychain: KeychainRead, environment: String?) -> LinearKeyResolution {
+        KeychainHelper.resolve(keychain: { keychain }, environment: environment.map { ["LINEAR_API_KEY": $0] } ?? [:])
     }
 
-    /// M5: a denied Keychain read is reported, never silently replaced by the environment's or Doppler's key.
+    @Test func resolvesInOrder() {
+        #expect(resolve(.found("k"), environment: "e") == .found(key: "k", source: .keychain))
+        #expect(resolve(.missing, environment: "e\n") == .found(key: "e", source: .environment))
+        #expect(resolve(.missing, environment: "") == .missing)
+        #expect(resolve(.missing, environment: nil) == .missing)
+    }
+
+    /// A denied Keychain read is reported, never silently replaced by the environment's key.
     @Test func deniedKeychainIsSurfacedInsteadOfFallingThrough() {
-        let dopplerAsked = Flag()
-        let resolution = KeychainHelper.resolve(
-            keychain: { .denied },
-            environment: ["LINEAR_API_KEY": "lin_api_other_account"],
-            doppler: { dopplerAsked.set(); return "lin_api_doppler" }
-        )
+        let resolution = resolve(.denied, environment: "lin_api_other_account")
         #expect(resolution == .denied)
         #expect(resolution.key == nil)
         #expect(resolution.source == .keychainDenied)
-        #expect(!dopplerAsked.isSet)
         #expect(KeychainHelper.deniedStatuses == [errSecAuthFailed, errSecUserCanceled, errSecInteractionNotAllowed])
     }
 
-    @Test func commandOutputSucceedsFailsAndTimesOut() {
-        #expect(KeychainHelper.output(of: "/bin/echo", ["hi"], timeout: 4) == "hi\n")
-        #expect(KeychainHelper.output(of: "/usr/bin/false", [], timeout: 4) == nil)
-        let start = Date()
-        #expect(KeychainHelper.output(of: "/bin/sleep", ["30"], timeout: 0.2) == nil)
-        #expect(Date().timeIntervalSince(start) < 5)
+    @Test func statusShowsOnlyTheEndOfALongKey() {
+        let long = LinearKeyStatus(.found(key: "lin_api_abcdefghijklmnop1a2b", source: .keychain))
+        #expect(long.maskedKey == "lin_api_••••••••1a2b")
+        #expect(LinearKeyStatus(.found(key: "short", source: .environment)).maskedKey == "••••••••")
+        #expect(LinearKeyStatus(.denied) == LinearKeyStatus(.denied))
+        #expect(LinearKeyStatus(.missing).maskedKey == nil)
     }
 }
 
@@ -466,6 +456,17 @@ private final class LinearStub: URLProtocol, @unchecked Sendable {
 }
 
 extension LinearStub {
+    static func workspace(teams: [String]) -> Handler {
+        let nodes = teams.map { #"{"id":"team-\#($0)","key":"\#($0)","name":"\#($0)"}"# }.joined(separator: ",")
+        return { call, prior in
+            call.isOperation("teams")
+                ? (200, #"{"data":{"teams":{"nodes":[\#(nodes)]}}}"#)
+                : LinearStub.happyPath(call, prior)
+        }
+    }
+}
+
+extension LinearStub {
     /// The second `issueCreate` fails; everything else succeeds.
     static let failingSecondIssue: Handler = { call, prior in
         call.isOperation("issueCreate") && !prior.operations("issueCreate").isEmpty
@@ -501,14 +502,6 @@ private func failingToSaveCreatedIssues(
 
 private func identifiers(_ session: QASession) -> [String?] {
     session.pins.map(\.linearIssueIdentifier)
-}
-
-/// Thread-safe one-way flag for `@Sendable` closures.
-private final class Flag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    var isSet: Bool { lock.withLock { value } }
-    func set() { lock.withLock { value = true } }
 }
 
 /// What `SessionController` does with ship progress: save each step immediately.
@@ -649,6 +642,31 @@ extension [LinearStub.Call] {
                 )
             }
             #expect(calls().operations("issueCreate").isEmpty)
+        }
+    }
+
+    @Test func picksTheOnlyTeamWhenNoneIsSet() async throws {
+        try await withSession { session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.workspace(teams: ["ENG"]))
+            let results = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "  ", grouped: true
+            )
+            #expect(results.count == 1)
+            #expect(calls().operations("issueCreate").first?.input["teamId"] as? String == "team-ENG")
+        }
+    }
+
+    @Test(arguments: [[], ["ENG", "OPS"]])
+    func asksForATeamKeyWhenTheChoiceIsNotObvious(_ teams: [String]) async throws {
+        try await withSession { session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.workspace(teams: teams))
+            let error = await #expect(throws: PinpointError.linearTeamKeyRequired(teams)) {
+                try await LinearClient(urlSession: urlSession).shipSession(
+                    session, directory: directory, apiKey: "k", teamKey: "", grouped: false
+                )
+            }
+            #expect(error?.errorDescription?.contains("Settings") == true)
+            #expect(calls().operations("fileUpload").isEmpty)
         }
     }
 

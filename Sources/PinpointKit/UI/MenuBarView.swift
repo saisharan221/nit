@@ -20,11 +20,12 @@ public struct MenuBarView: View {
     private let liveSession: LiveSessionStatus?
     private let recentSessions: [SessionSummary]
     private let errorMessage: String?
+    private let shortcuts: HotKeyBindings
     private let onStartSession: () -> Void
     private let onEndSession: () -> Void
     private let onPinIssue: () -> Void
     private let onOpenReview: (String) -> Void
-    private let onCopyForT3: (String) async -> Bool
+    private let onCopyBrief: (String) async -> Bool
     private let onDeleteSession: (String) -> Void
     private let onOpenSettings: () -> Void
     private let onQuit: () -> Void
@@ -34,17 +35,18 @@ public struct MenuBarView: View {
     ///   - recentSessions: Finished sessions, newest first. Only the first five are shown.
     ///   - errorMessage: The last thing that went wrong, if it hasn't been resolved.
     ///   - onPinIssue: Also the idle "Quick Pin".
-    ///   - onCopyForT3: Returns whether the brief reached the clipboard; only then is "Copied" shown.
+    ///   - onCopyBrief: Returns whether the brief reached the clipboard; only then is "Copied" shown.
     public init(
         permissions: PermissionsManager,
         liveSession: LiveSessionStatus?,
         recentSessions: [SessionSummary],
         errorMessage: String? = nil,
+        shortcuts: HotKeyBindings = HotKeyBindings(),
         onStartSession: @escaping () -> Void,
         onEndSession: @escaping () -> Void,
         onPinIssue: @escaping () -> Void,
         onOpenReview: @escaping (String) -> Void,
-        onCopyForT3: @escaping (String) async -> Bool,
+        onCopyBrief: @escaping (String) async -> Bool,
         onDeleteSession: @escaping (String) -> Void,
         onOpenSettings: @escaping () -> Void,
         onQuit: @escaping () -> Void
@@ -53,11 +55,12 @@ public struct MenuBarView: View {
         self.liveSession = liveSession
         self.recentSessions = recentSessions
         self.errorMessage = errorMessage
+        self.shortcuts = shortcuts
         self.onStartSession = onStartSession
         self.onEndSession = onEndSession
         self.onPinIssue = onPinIssue
         self.onOpenReview = onOpenReview
-        self.onCopyForT3 = onCopyForT3
+        self.onCopyBrief = onCopyBrief
         self.onDeleteSession = onDeleteSession
         self.onOpenSettings = onOpenSettings
         self.onQuit = onQuit
@@ -69,21 +72,20 @@ public struct MenuBarView: View {
                 header
                 primaryActions
                 if let errorMessage {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(PinpointTheme.warning)
-                        .fixedSize(horizontal: false, vertical: true)
+                    InlineError(message: errorMessage)
                 }
                 PermissionsSection(permissions: permissions)
             }
-            .padding(14)
+            .padding(12)
 
-            Rectangle().fill(PinpointTheme.hairline).frame(height: 1)
+            RowDivider()
             recents
-            Rectangle().fill(PinpointTheme.hairline).frame(height: 1)
+            RowDivider()
             footer
         }
         .frame(width: 320)
+        .foregroundStyle(PinpointTheme.ink)
+        .background(PinpointTheme.canvas)
         .onAppear { permissions.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             permissions.refresh()
@@ -93,95 +95,78 @@ public struct MenuBarView: View {
     private var header: some View {
         HStack(spacing: 7) {
             Image(systemName: "dot.viewfinder")
-                .font(.system(size: 14.5, weight: .medium))
-                .foregroundStyle(.primary.opacity(0.85))
+                .font(.system(size: 14, weight: .medium))
                 .accessibilityHidden(true)
             Text("Pinpoint")
-                .font(.system(size: 13.5, weight: .semibold))
-                .tracking(-0.1)
+                .font(.system(size: 13, weight: .semibold))
             Spacer()
             if let liveSession {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     RecordingIndicator(diameter: 6)
                     ElapsedTime(since: liveSession.startedAt)
-                    Text("·").foregroundStyle(.tertiary)
                     Text(PinpointTheme.pinCount(liveSession.pinCount))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(PinpointTheme.inkSecondary)
                         .monospacedDigit()
                 }
-                .font(.system(size: 11, weight: .medium))
-                .padding(.horizontal, 9)
-                .frame(height: 22)
-                .background(PinpointTheme.emberWash, in: .capsule)
-                .overlay {
-                    Capsule().strokeBorder(PinpointTheme.ember.opacity(0.28), lineWidth: 0.75)
-                }
+                .font(.system(size: 12, weight: .medium))
                 .accessibilityElement(children: .combine)
-            } else {
-                Text("Ready")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
-                    .background(PinpointTheme.mutedPill, in: .capsule)
-                    .overlay {
-                        Capsule().strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
-                    }
             }
         }
+        .padding(.horizontal, 4)
+        .frame(height: 24)
     }
 
     @ViewBuilder
     private var primaryActions: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
             if liveSession == nil {
-                ActionButton("Start Session", symbol: "record.circle", shortcut: "⌘⇧R", action: onStartSession)
-                    .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 9, fontSize: 12.5))
-                // No shortcut shown: ⌘⇧P belongs to other apps until a session is live.
+                ActionButton("Start Session", symbol: "record.circle", shortcut: shortcuts.toggleSession.displayString, action: onStartSession)
+                    .buttonStyle(TactileButtonStyle(.strong, fontSize: 13))
+                // No shortcut shown: it belongs to other apps until a session is live.
                 ActionButton("Quick Pin", symbol: "viewfinder", action: onPinIssue)
-                    .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 9, fontSize: 12.5))
+                    .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
             } else {
-                ActionButton("Pin Issue", symbol: "viewfinder", shortcut: "⌘⇧P", action: onPinIssue)
-                    .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 9, fontSize: 12.5))
-                ActionButton("End & Review", symbol: "stop.fill", shortcut: "⌘⇧E", action: onEndSession)
-                    .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 9, fontSize: 12.5))
+                ActionButton("Pin Issue", symbol: "viewfinder", shortcut: shortcuts.pinIssue.displayString, action: onPinIssue)
+                    .buttonStyle(TactileButtonStyle(.strong, fontSize: 13))
+                ActionButton("End & Review", symbol: "stop.fill", shortcut: shortcuts.endSession.displayString, action: onEndSession)
+                    .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
             }
         }
     }
 
     private var recents: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 0) {
             if recentSessions.isEmpty {
                 if liveSession == nil {
-                    FirstUseWhisperStrip()
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
+                    FirstUseSteps(shortcuts: shortcuts)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
                 } else {
-                    Text("Session in progress — press ⌘⇧P to highlight and pin anything.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                    Text("Press \(shortcuts.pinIssue.displayString) to highlight and pin anything.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(PinpointTheme.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
                 }
             } else {
                 Text("Recent sessions")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 2)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(PinpointTheme.inkSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 4)
                 ForEach(recentSessions.prefix(Self.recentLimit)) { session in
                     RecentSessionRow(
                         session: session,
                         onReview: { onOpenReview(session.id) },
-                        onCopy: { await onCopyForT3(session.id) },
+                        onCopy: { await onCopyBrief(session.id) },
                         onDelete: { onDeleteSession(session.id) }
                     )
                 }
             }
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
     }
 
     private var footer: some View {
@@ -196,54 +181,38 @@ public struct MenuBarView: View {
     }
 }
 
-// MARK: - Zero-Friction First-Use Whisper Strip
+// MARK: - First use
 
-/// Calm 3-step guide shown only when idle with zero recent sessions — zero banners or modal tutorials.
-private struct FirstUseWhisperStrip: View {
+/// Shown only while idle with nothing recorded yet.
+private struct FirstUseSteps: View {
+    let shortcuts: HotKeyBindings
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            VStack(alignment: .leading, spacing: 7) {
-                step(badge: { KeycapPill("⌘⇧R") }, text: "Start session")
-                step(
-                    badge: {
-                        Image(systemName: "mic")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 20)
-                            .background(PinpointTheme.mutedPill, in: .rect(cornerRadius: 5, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
-                            }
-                    },
-                    text: "Talk while you browse"
-                )
-                step(badge: { KeycapPill("⌘⇧P") }, text: "Highlight anything to pin")
+        VStack(alignment: .leading, spacing: 12) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                GridRow {
+                    KeycapPill(shortcuts.toggleSession.displayString)
+                    Text("Start a session")
+                }
+                GridRow {
+                    Image(systemName: "mic")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(height: 22)
+                        .gridColumnAlignment(.center)
+                        .accessibilityHidden(true)
+                    Text("Talk while you browse")
+                }
+                GridRow {
+                    KeycapPill(shortcuts.pinIssue.displayString)
+                    Text("Highlight anything to pin it")
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(PinpointTheme.surface, in: .rect(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
-            }
+            .font(.system(size: 12.5))
 
-            Text("Finished sessions show up here, ready for T3 or Linear.")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 2)
-        }
-    }
-
-    private func step<Badge: View>(@ViewBuilder badge: () -> Badge, text: String) -> some View {
-        HStack(spacing: 10) {
-            badge()
-                .frame(width: 48, alignment: .leading)
-            Text(text)
+            Text("Finished sessions show up here, ready for your AI app or Linear.")
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PinpointTheme.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -258,20 +227,11 @@ private struct PermissionsSection: View {
     }
 
     var body: some View {
-        if isReady {
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(PinpointTheme.success.opacity(0.85))
-                Text("Permissions ready")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-            }
-        } else {
+        if !isReady {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Label("Permissions needed", systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(PinpointTheme.warning)
                     Spacer()
                     Button("Check again", systemImage: "arrow.clockwise", action: permissions.refresh)
@@ -290,26 +250,22 @@ private struct PermissionsSection: View {
                     }
                 }
                 Text("Not listed? Click **+** in System Settings and pick Pinpoint from Applications.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(PinpointTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(10)
-            .background(PinpointTheme.warning.opacity(0.08), in: .rect(cornerRadius: 9, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(PinpointTheme.warning.opacity(0.22), lineWidth: 0.75)
-            }
+            .padding(12)
+            .background(PinpointTheme.warning.opacity(0.08), in: .rect(cornerRadius: PinpointTheme.cardRadius, style: .continuous))
         }
     }
 
     private func row(_ permission: Permission, reason: String, grant: @escaping () -> Void) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(permission.label).font(.system(size: 11.5, weight: .medium))
+                Text(permission.label).font(.system(size: 12, weight: .medium))
                 Text(reason)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(PinpointTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -338,12 +294,12 @@ private struct RecentSessionRow: View {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(session.pinTitles.first ?? "No pins")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(session.pinTitles.isEmpty ? .secondary : .primary)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(session.pinTitles.isEmpty ? PinpointTheme.inkSecondary : PinpointTheme.ink)
                             .lineLimit(1)
                         Text(PinpointTheme.relativeDate(session.startedAt))
                             .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(PinpointTheme.inkSecondary)
                     }
                     Spacer(minLength: 4)
                 }
@@ -353,21 +309,21 @@ private struct RecentSessionRow: View {
             .help("Review this session")
             trailing
         }
-        .padding(.horizontal, 8)
-        .frame(height: 40)
-        .background(isHovered ? PinpointTheme.surfaceHover : .clear, in: .rect(cornerRadius: 7, style: .continuous))
+        .padding(.horizontal, 10)
+        .frame(height: 44)
+        .background(isHovered ? PinpointTheme.hover : .clear, in: .rect(cornerRadius: 8, style: .continuous))
         .onHover { hovering in
             isHovered = hovering
             if !hovering { isConfirmingDelete = false }
         }
         .contextMenu {
             Button("Review", action: onReview)
-            Button("Copy for T3", action: copy)
+            Button("Copy Brief", action: copy)
             Divider()
             Button("Delete", role: .destructive, action: onDelete)
         }
         .accessibilityElement(children: .contain)
-        .accessibilityAction(named: "Copy for T3", copy)
+        .accessibilityAction(named: "Copy Brief", copy)
         .accessibilityAction(named: "Delete", onDelete)
     }
 
@@ -376,31 +332,24 @@ private struct RecentSessionRow: View {
         if isConfirmingDelete {
             Button("Delete", role: .destructive, action: onDelete)
                 .controlSize(.small)
-                .tint(PinpointTheme.ember)
+                .tint(PinpointTheme.danger)
                 .buttonStyle(.borderedProminent)
         } else if isHovered || didCopy {
             HStack(spacing: 2) {
                 Button("Review", systemImage: "arrow.up.right.square", action: onReview).help("Review")
-                Button("Copy for T3", systemImage: didCopy ? "checkmark" : "doc.on.doc", action: copy)
-                    .foregroundStyle(didCopy ? PinpointTheme.success : .primary)
-                    .help("Copy for T3")
+                Button("Copy Brief", systemImage: didCopy ? "checkmark" : "doc.on.doc", action: copy)
+                    .foregroundStyle(didCopy ? PinpointTheme.success : PinpointTheme.ink)
+                    .help("Copy Brief")
                 Button("Delete", systemImage: "trash") { isConfirmingDelete = true }.help("Delete")
             }
             .labelStyle(.iconOnly)
             .buttonStyle(IconButtonStyle())
         } else {
-            HStack(spacing: 7) {
-                Text(PinpointTheme.byteCount(session.totalBytes))
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                Text(PinpointTheme.pinCount(session.pinCount))
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .frame(height: 19)
-                    .background(PinpointTheme.mutedPill, in: .capsule)
-            }
-            .fixedSize()
+            Text(PinpointTheme.pinCount(session.pinCount))
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(PinpointTheme.inkSecondary)
+                .fixedSize()
+                .help(PinpointTheme.byteCount(session.totalBytes))
         }
     }
 
@@ -449,12 +398,12 @@ private struct FooterButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         HoverReader { isHovered in
             configuration.label
-                .font(.system(size: 11.5))
-                .foregroundStyle(isHovered ? .primary : .secondary)
+                .font(.system(size: 12))
+                .foregroundStyle(isHovered ? PinpointTheme.ink : PinpointTheme.inkSecondary)
                 .padding(.horizontal, 8)
                 .frame(height: 26)
                 .background(
-                    .primary.opacity(configuration.isPressed ? 0.10 : isHovered ? 0.06 : 0),
+                    configuration.isPressed ? PinpointTheme.selection : isHovered ? PinpointTheme.hover : .clear,
                     in: .rect(cornerRadius: 6, style: .continuous)
                 )
                 .contentShape(.rect)

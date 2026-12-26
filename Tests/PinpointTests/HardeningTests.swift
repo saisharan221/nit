@@ -71,15 +71,15 @@ private final class ReviewHost {
 
     var actions: SessionReviewActions {
         SessionReviewActions(
-            onUpdatePin: { [unowned self] pin in
+            onUpdatePin: { [self] pin in
                 if failingPinIDs.contains(pin.id) { throw PinpointError.storageFailed("disk full") }
                 saved.append(pin)
             },
             onDeletePin: { _ in },
-            onCopyForT3: {},
+            onCopyBrief: {},
             onShipToLinear: { _, _ in QASession(id: "s") },
             onOpenFolder: {},
-            onReexportBundle: { [unowned self] in
+            onReexportBundle: { [self] in
                 if failExport { throw PinpointError.storageFailed("bundle") }
                 exports += 1
             }

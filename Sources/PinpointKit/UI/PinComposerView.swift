@@ -55,12 +55,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     private let onCancel: () -> Void
 
     @State private var draft: PinDraft
-    /// Set while speech flows into the note.
-    @State private var dictation: Dictation?
-    /// What earlier dictations heard, kept after typing takes over.
-    @State private var spoken: [String] = []
-    /// Set once the user types over dictated text.
-    @State private var editedDictation = false
+    @State private var speech: ComposerSpeech
     /// The dictation this composer started; typing stops only that one, never live narration.
     @State private var voiceToken: UUID?
     @State private var isStartingVoice = false
@@ -92,11 +87,13 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         self.onUndoBox = onUndoBox
         self.stopVoice = stopVoice
         // Everything heard since the pin began, including while the first box was dragged, keeps feeding the note.
-        let dictation = voice.isRecording || listensOnOpen || !initialVoiceText.isEmpty
-            ? Dictation(earlierSpeech: initialVoiceText, transcript: voice.transcript)
-            : nil
-        _dictation = State(initialValue: dictation)
-        _draft = State(initialValue: PinDraft(note: dictation?.text ?? ""))
+        let speech = ComposerSpeech(
+            listening: voice.isRecording || listensOnOpen || !initialVoiceText.isEmpty,
+            earlierSpeech: initialVoiceText,
+            transcript: voice.transcript
+        )
+        _speech = State(initialValue: speech)
+        _draft = State(initialValue: PinDraft(note: speech.dictation?.text ?? ""))
         self.startVoice = startVoice ?? { try await voice.start() }
         self.onSubmit = onSubmit
         self.onCancel = onCancel
@@ -130,22 +127,30 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         .environment(\.colorScheme, .dark)
         .onAppear { focus = .note }
         .onChange(of: voice.transcript) { _, transcript in
-            guard dictation != nil else { return }
-            dictation?.transcript = transcript
-            draft.note = dictation?.text ?? draft.note
-        }
-        .onChange(of: draft.note) { _, note in
-            guard let dictation, note != dictation.text else { return }
-            // Typing takes over; later transcript updates would overwrite the edit.
-            spoken.append(dictation.speech)
-            self.dictation = nil
-            editedDictation = true
-            if let voiceToken { voice.stop(token: voiceToken) }
-            stopVoice()
+            if let note = speech.heard(transcript) { draft.note = note }
         }
     }
 
-    private var isListening: Bool { voice.isRecording && dictation != nil }
+    private var isListening: Bool { voice.isRecording && speech.isDictating }
+
+    /// Only the user's own edits come through here; speech updates set `draft.note` directly.
+    private var noteText: Binding<String> {
+        Binding(
+            get: { draft.note },
+            set: { note in
+                let previous = draft.note
+                draft.note = note
+                // Typing takes over; later transcript updates would overwrite the edit.
+                if speech.edited(from: previous, to: note) { stopOwnVoice() }
+            }
+        )
+    }
+
+    private func stopOwnVoice() {
+        if let voiceToken { voice.stop(token: voiceToken) }
+        voiceToken = nil
+        stopVoice()
+    }
 
     // MARK: Type
 
@@ -166,7 +171,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
 
     private var noteField: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("What’s wrong?", text: $draft.note, axis: .vertical)
+            TextField("What’s wrong?", text: noteText, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
                 .foregroundStyle(.white.opacity(0.94))
@@ -261,8 +266,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
             return
         }
         voiceError = nil
-        if let dictation { spoken.append(dictation.speech) }
-        dictation = Dictation(base: draft.note)
+        let start = speech.beginDictation(after: draft.note)
         if voice.isRecording {
             // Live narration went on while the user typed; pick it up from here.
             voice.clearTranscript()
@@ -272,27 +276,19 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         Task {
             defer { isStartingVoice = false }
             do {
-                voiceToken = try await startVoice()
+                let token = try await startVoice()
+                // Typing took over while the microphone was starting: it must not keep recording unseen.
+                guard speech.isCurrent(start) else {
+                    if let token { voice.stop(token: token) }
+                    return
+                }
+                voiceToken = token
             } catch {
-                dictation = nil
+                guard speech.isCurrent(start) else { return }
+                speech.dictationFailed()
                 voiceError = error.localizedDescription
             }
             focus = .note
-        }
-    }
-
-    /// Text typed before dictation started, plus everything heard since.
-    private struct Dictation {
-        var base = ""
-        /// Heard before `voice.transcript` was last cleared.
-        var earlierSpeech = ""
-        var transcript = ""
-
-        var speech: String { [earlierSpeech, transcript].filter { !$0.isEmpty }.joined(separator: " ") }
-
-        var text: String {
-            guard !speech.isEmpty, let last = base.last else { return base + speech }
-            return base + (last.isWhitespace ? "" : " ") + speech
         }
     }
 
@@ -352,17 +348,14 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         }
     }
 
-    /// Whisper reads speech about once a second, so the last words are fetched before saving.
+    /// Recognizers run a moment behind, so the last words are fetched before saving.
     private func submit() {
         guard !isSubmitting else { return }
-        guard dictation != nil, voice.isRecording || voice.localModel?.isReady == true else { return finishSubmit() }
+        guard speech.isDictating else { return finishSubmit() }
         isSubmitting = true
         Task {
             await voice.finishPendingSpeech()
-            if dictation != nil {
-                dictation?.transcript = voice.transcript
-                draft.note = dictation?.text ?? draft.note
-            }
+            if let note = speech.heard(voice.transcript) { draft.note = note }
             finishSubmit()
         }
     }
@@ -371,12 +364,87 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         var trimmed = draft
         trimmed.note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
         trimmed.expectedBehavior = draft.expectedBehavior.trimmingCharacters(in: .whitespacesAndNewlines)
-        let speech = (spoken + [dictation?.speech ?? ""]).filter { !$0.isEmpty }.joined(separator: " ")
-        trimmed.isDictated = VoiceFeedbackStructurer.isSpoken(trimmed.note, in: speech)
-        trimmed.rawVoiceTranscript = trimmed.isDictated
-            ? PinDraft.keptTranscript(of: speech, editedByHand: editedDictation)
-            : nil
+        (trimmed.isDictated, trimmed.rawVoiceTranscript) = speech.voiceFields(for: trimmed.note)
         onSubmit(trimmed)
+    }
+}
+
+/// What the composer knows about speech: what is flowing into the note, what earlier dictations heard, and whether
+/// the user changed dictated text by hand.
+struct ComposerSpeech: Equatable {
+    /// Text typed before dictation started, plus everything heard since.
+    struct Dictation: Equatable {
+        var base = ""
+        /// Heard before `voice.transcript` was last cleared.
+        var earlierSpeech = ""
+        var transcript = ""
+
+        var speech: String { [earlierSpeech, transcript].filter { !$0.isEmpty }.joined(separator: " ") }
+
+        var text: String {
+            guard !speech.isEmpty, let last = base.last else { return base + speech }
+            return base + (last.isWhitespace ? "" : " ") + speech
+        }
+    }
+
+    /// Set while speech flows into the note.
+    private(set) var dictation: Dictation?
+    /// What earlier dictations heard, kept after typing takes over.
+    private(set) var spoken: [String] = []
+    /// Set for good once the user edits the note after anything was dictated.
+    private(set) var editedDictation = false
+    /// Advanced whenever a microphone start still under way must no longer take effect.
+    private(set) var startGeneration = 0
+
+    init(listening: Bool = false, earlierSpeech: String = "", transcript: String = "") {
+        dictation = listening ? Dictation(earlierSpeech: earlierSpeech, transcript: transcript) : nil
+    }
+
+    var isDictating: Bool { dictation != nil }
+
+    var allSpeech: String {
+        (spoken + [dictation?.speech ?? ""]).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// New transcript text. Returns the note to show, or nil when no dictation is flowing into it.
+    mutating func heard(_ transcript: String) -> String? {
+        guard dictation != nil else { return nil }
+        dictation?.transcript = transcript
+        return dictation?.text
+    }
+
+    /// The user changed the note by hand. Any change once something was dictated counts as editing it, even with no
+    /// dictation running, so words they removed can't survive in the raw transcript. Returns whether a dictation was
+    /// flowing or starting, which the caller must stop.
+    mutating func edited(from previous: String, to note: String) -> Bool {
+        guard note != previous else { return false }
+        if !allSpeech.isEmpty { editedDictation = true }
+        guard let dictation else { return false }
+        spoken.append(dictation.speech)
+        self.dictation = nil
+        startGeneration += 1
+        return true
+    }
+
+    /// Speech heard from now on follows `note`. Returns the generation of the microphone start this needs.
+    mutating func beginDictation(after note: String) -> Int {
+        if let dictation { spoken.append(dictation.speech) }
+        dictation = Dictation(base: note)
+        startGeneration += 1
+        return startGeneration
+    }
+
+    func isCurrent(_ generation: Int) -> Bool { generation == startGeneration }
+
+    mutating func dictationFailed() {
+        dictation = nil
+    }
+
+    /// Whether `note` came from speech, and the raw transcript worth keeping with it.
+    func voiceFields(for note: String) -> (isDictated: Bool, rawTranscript: String?) {
+        let speech = allSpeech
+        let isDictated = VoiceFeedbackStructurer.isSpoken(note, in: speech)
+        return (isDictated, isDictated ? PinDraft.keptTranscript(of: speech, editedByHand: editedDictation) : nil)
     }
 }
 

@@ -74,8 +74,12 @@ public protocol VoiceTranscribing: ObservableObject {
     func finishPendingSpeech() async
     /// Only what was said in the last `seconds`.
     func recentTranscript(within seconds: TimeInterval) -> String
-    /// Forgets what was heard so far without interrupting recording.
+    /// Forgets what was heard so far without interrupting recording. Words still being decoded carry over, for a
+    /// pin that continues narration.
     func clearTranscript()
+    /// Forgets everything heard so far, including words still being decoded, so speech from a closed or cancelled
+    /// pin can never reach the next one. Recording carries on.
+    func discardTranscript()
 }
 
 extension VoiceTranscribing {
@@ -128,7 +132,11 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     case linearAPIKeyMissing
     case linearAPIKeyDenied
     case linearTeamNotFound(String)
+    /// No team key is set and the workspace doesn't have exactly one team. Carries the keys it does have.
+    case linearTeamKeyRequired([String])
     case linearRequestFailed(String)
+    /// Carries the shortcuts macOS refused, for display.
+    case shortcutsTaken([String])
 
     public var errorDescription: String? {
         switch self {
@@ -142,7 +150,13 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
         case .linearAPIKeyDenied:
             "macOS denied access to the Linear key in Keychain. Allow access, or save it again in Settings."
         case .linearTeamNotFound(let key): "No Linear team with key “\(key)”."
+        case .linearTeamKeyRequired(let keys):
+            keys.isEmpty
+                ? "This Linear key can’t see any team. Enter your team key in Settings."
+                : "Your Linear workspace has several teams. Enter a team key in Settings: \(keys.prefix(5).joined(separator: ", "))."
         case .linearRequestFailed(let reason): "Linear request failed: \(reason)"
+        case .shortcutsTaken(let shortcuts):
+            "Another app is using \(shortcuts.joined(separator: " and ")). Choose a different shortcut in Settings."
         }
     }
 }

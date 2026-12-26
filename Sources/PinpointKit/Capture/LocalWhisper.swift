@@ -14,21 +14,44 @@ public final class WhisperModelManager: ObservableObject {
         case failed(String)
     }
 
+    /// How the model is fetched and loaded; replaced in tests.
+    struct Backend: Sendable {
+        var fetch: @Sendable (WhisperModelVariant, URL, @escaping @Sendable (Double) -> Void) async throws -> Void
+        var load: @Sendable (WhisperModelVariant, URL) async throws -> WhisperRunner
+
+        static let live = Backend(fetch: WhisperModelManager.fetch, load: WhisperModelManager.loadKit)
+    }
+
     @Published public private(set) var status = Status.notDownloaded
     @Published public private(set) var variant: WhisperModelVariant
+    /// Deleting files, after any download or load in progress has stopped.
+    @Published public private(set) var isRemoving = false
     /// Set while `status` is `.ready`.
     private(set) var runner: WhisperRunner?
+    /// The user removed the model; dictation won't fetch it again until they download it. The host persists this.
+    public private(set) var isRemovedByUser: Bool
+    public var onRemovedByUserChange: ((Bool) -> Void)?
 
     private let baseURL: URL
+    private let backend: Backend
     private var work: Task<Void, Never>?
+    private var removal: Task<Void, Never>?
     /// Bumped whenever `work` is replaced, so a superseded download or load can't report back.
     private var generation = 0
-    /// Until the next explicit download, dictation doesn't fetch the model again.
-    private var removedByUser = false
 
-    public init(variant: WhisperModelVariant, baseURL: URL = SessionStore.defaultBaseURL) {
+    public convenience init(
+        variant: WhisperModelVariant,
+        baseURL: URL = SessionStore.defaultBaseURL,
+        removedByUser: Bool = false
+    ) {
+        self.init(variant: variant, baseURL: baseURL, removedByUser: removedByUser, backend: .live)
+    }
+
+    init(variant: WhisperModelVariant, baseURL: URL, removedByUser: Bool = false, backend: Backend) {
         self.variant = variant
         self.baseURL = baseURL
+        self.backend = backend
+        isRemovedByUser = removedByUser
         status = Self.isDownloaded(variant, in: baseURL) ? .loading : .notDownloaded
     }
 
@@ -36,42 +59,77 @@ public final class WhisperModelManager: ObservableObject {
 
     public var isDownloaded: Bool { Self.isDownloaded(variant, in: baseURL) }
 
+    /// Anything of this model on disk, complete or not, that Remove Model would delete.
+    public var hasFilesOnDisk: Bool {
+        FileManager.default.fileExists(atPath: Self.modelFolder(variant, in: baseURL).path)
+            || FileManager.default.fileExists(atPath: Self.tokenizerFolder(variant, in: baseURL).path)
+    }
+
     /// Loads the model in the background if it's on disk, so the first dictation has no cold start.
     public func prepare() {
-        guard runner == nil, work == nil else { return }
+        guard runner == nil, work == nil, removal == nil else { return }
         guard isDownloaded else {
             status = .notDownloaded
             return
         }
-        run { [variant, baseURL] report in
-            try await Self.load(variant, in: baseURL, report: report)
+        run { [variant, baseURL, backend] report in
+            try await Self.load(variant, in: baseURL, backend: backend, report: report)
         }
     }
 
     /// Downloads the model if needed, then loads it. Does nothing while already downloading, loading or ready.
     public func download() {
-        removedByUser = false
+        setRemovedByUser(false)
+        if let removal {
+            Task { [weak self] in
+                await removal.value
+                self?.download()
+            }
+            return
+        }
         guard runner == nil, work == nil else { return }
         if isDownloaded { return prepare() }
         status = .downloading(0)
-        run { [variant, baseURL] report in
-            try await Self.fetch(variant, into: baseURL) { report(.downloading($0)) }
-            return try await Self.load(variant, in: baseURL, report: report)
+        run { [variant, baseURL, backend] report in
+            try await backend.fetch(variant, baseURL) { report(.downloading($0)) }
+            try Task.checkCancellation()
+            return try await Self.load(variant, in: baseURL, backend: backend, report: report)
         }
     }
 
-    public func remove() {
+    /// Stops any download or load, waits for it to let go of its files, then deletes them off the main actor.
+    /// A failure to delete is shown as `.failed`. The model isn't fetched again until the user asks.
+    public func remove() async {
+        if let removal { return await removal.value }
+        let interrupted = work
         cancelWork()
         runner = nil
-        removedByUser = true
-        try? FileManager.default.removeItem(at: Self.modelFolder(variant, in: baseURL))
-        try? FileManager.default.removeItem(at: Self.tokenizerFolder(variant, in: baseURL))
-        status = .notDownloaded
+        setRemovedByUser(true)
+        isRemoving = true
+        let removal = Task { [self, variant, baseURL] in
+            await interrupted?.value
+            let result = await Task.detached(priority: .utility) {
+                Result { try Self.deleteFiles(of: variant, in: baseURL) }
+            }.value
+            isRemoving = false
+            self.removal = nil
+            // Another model was chosen meanwhile; its own files are untouched.
+            guard self.variant == variant else {
+                status = isDownloaded ? .loading : .notDownloaded
+                return prepare()
+            }
+            switch result {
+            case .success: status = .notDownloaded
+            case .failure(let error): status = .failed("Couldn't remove the model: \(error.localizedDescription)")
+            }
+        }
+        self.removal = removal
+        await removal.value
     }
 
     /// For the first dictation: fetches the model unless the user removed it in Settings.
     func downloadIfWanted() {
-        guard !removedByUser else { return }
+        guard !isRemovedByUser else { return }
         download()
     }
 
@@ -83,6 +141,12 @@ public final class WhisperModelManager: ObservableObject {
         variant = newVariant
         status = isDownloaded ? .loading : .notDownloaded
         prepare()
+    }
+
+    private func setRemovedByUser(_ removed: Bool) {
+        guard removed != isRemovedByUser else { return }
+        isRemovedByUser = removed
+        onRemovedByUserChange?(removed)
     }
 
     private func cancelWork() {
@@ -138,10 +202,55 @@ public final class WhisperModelManager: ObservableObject {
         modelsURL(in: baseURL).appendingPathComponent(variant.tokenizerRepo, isDirectory: true)
     }
 
+    /// Where the Hub client keeps this variant's partial downloads and their metadata.
+    nonisolated static func downloadCacheFolder(_ variant: WhisperModelVariant, in baseURL: URL) -> URL {
+        modelsURL(in: baseURL).appendingPathComponent(
+            "\(modelRepo)/.cache/huggingface/download/\(variant.rawValue)",
+            isDirectory: true
+        )
+    }
+
     nonisolated static func isDownloaded(_ variant: WhisperModelVariant, in baseURL: URL) -> Bool {
         FileManager.default.fileExists(
             atPath: modelFolder(variant, in: baseURL).appendingPathComponent(completeMarker).path
         )
+    }
+
+    nonisolated static func deleteFiles(of variant: WhisperModelVariant, in baseURL: URL) throws {
+        let folders = [
+            modelFolder(variant, in: baseURL),
+            tokenizerFolder(variant, in: baseURL),
+            downloadCacheFolder(variant, in: baseURL),
+        ]
+        for folder in folders where FileManager.default.fileExists(atPath: folder.path) {
+            try FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    /// A model that won't load no longer counts as downloaded, and its tokenizer is fetched again, so Try Again
+    /// repairs it instead of failing the same way.
+    nonisolated static func invalidate(_ variant: WhisperModelVariant, in baseURL: URL) {
+        try? FileManager.default.removeItem(at: modelFolder(variant, in: baseURL).appendingPathComponent(completeMarker))
+        try? FileManager.default.removeItem(at: tokenizerFolder(variant, in: baseURL))
+    }
+
+    /// The Hub client falls back to its own resource bundle when the tokenizer config is missing or doesn't name its
+    /// class, and stops the process if that bundle is missing too. Naming the class keeps the fallback out of play
+    /// even in a build packaged without it.
+    nonisolated static func ensureTokenizerClass(_ variant: WhisperModelVariant, in baseURL: URL) throws {
+        let folder = tokenizerFolder(variant, in: baseURL)
+        guard FileManager.default.fileExists(atPath: folder.path) else { return }
+        let file = folder.appendingPathComponent("tokenizer_config.json")
+        var config: [String: Any] = [:]
+        if let data = FileManager.default.contents(atPath: file.path) {
+            guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw PinpointError.voiceUnavailable("the Whisper tokenizer settings are damaged.")
+            }
+            config = parsed
+        }
+        if let name = config["tokenizer_class"] as? String, !name.isEmpty { return }
+        config["tokenizer_class"] = "WhisperTokenizer"
+        try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys]).write(to: file, options: .atomic)
     }
 
     /// WhisperKit's Hub client puts everything under `<downloadBase>/models/<repo>`, so `~/.pinpoint` as the base
@@ -159,17 +268,33 @@ public final class WhisperModelManager: ObservableObject {
             // The tokenizer is tiny; keep the last percent for it.
             progress(min(value.fractionCompleted, 0.99))
         }
+        try Task.checkCancellation()
         _ = try await ModelUtilities.loadTokenizer(for: ModelVariant(variant), tokenizerFolder: baseURL)
         try Task.checkCancellation()
+        try ensureTokenizerClass(variant, in: baseURL)
         try Data().write(to: folder.appendingPathComponent(completeMarker))
     }
 
     private nonisolated static func load(
         _ variant: WhisperModelVariant,
         in baseURL: URL,
+        backend: Backend,
         report: @escaping @Sendable (Status) -> Void
     ) async throws -> WhisperRunner {
+        try Task.checkCancellation()
         report(.loading)
+        do {
+            try ensureTokenizerClass(variant, in: baseURL)
+            let runner = try await backend.load(variant, baseURL)
+            try Task.checkCancellation()
+            return runner
+        } catch where !(error is CancellationError) && !Task.isCancelled {
+            invalidate(variant, in: baseURL)
+            throw error
+        }
+    }
+
+    private nonisolated static func loadKit(_ variant: WhisperModelVariant, in baseURL: URL) async throws -> WhisperRunner {
         let config = WhisperKitConfig(
             model: variant.rawValue,
             downloadBase: baseURL,
@@ -182,7 +307,6 @@ public final class WhisperModelManager: ObservableObject {
             download: false
         )
         let kit = try await WhisperKit(config)
-        try Task.checkCancellation()
         return WhisperRunner(kit: kit, usesVocabulary: variant == .accurate)
     }
 
@@ -215,49 +339,44 @@ struct WhisperDecode: Sendable, Equatable {
     var text: String { WhisperTextFilter.join(segments.map(\.text)) }
 }
 
-/// Owns a loaded WhisperKit pipeline and runs one decode at a time, oldest request first.
-final class WhisperRunner: @unchecked Sendable {
+/// Anything that turns 16 kHz samples into words. `isCurrent` is checked before decoding starts and before the
+/// result is handed back, so audio from a cancelled or discarded recording is never decoded or delivered.
+protocol WhisperTranscribing: Sendable {
+    func transcribe(_ samples: [Float], isCurrent: @escaping @Sendable () -> Bool) async -> WhisperDecode?
+}
+
+/// Owns a loaded WhisperKit pipeline and runs one decode at a time.
+final class WhisperRunner: WhisperTranscribing, @unchecked Sendable {
     /// Names Whisper mostly gets wrong otherwise. A prompt biases spelling without forcing words in.
     static let vocabulary = "Videntic, Sira, Pinpoint, GitHub, Linear, T3, MCP, API, modal, dropdown, sidebar, localhost, staging."
 
-    private let kit: WhisperKit
-    private let promptTokens: [Int]
-    private let lock = NSLock()
-    private var tail: Task<Void, Never>?
+    private let scheduler: DecodeScheduler<WhisperDecode>
 
     /// - Parameter usesVocabulary: Only for models it helps; `base.en` returns nothing at all with a prompt.
     init(kit: WhisperKit, usesVocabulary: Bool) {
-        self.kit = kit
         let tokenizer = usesVocabulary ? kit.tokenizer : nil
-        promptTokens = tokenizer.map { tokenizer in
+        let promptTokens = tokenizer.map { tokenizer in
             tokenizer.encode(text: " " + Self.vocabulary).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
         } ?? []
+        nonisolated(unsafe) let kit = kit
+        scheduler = DecodeScheduler { samples in await Self.decode(samples, kit: kit, promptTokens: promptTokens) }
     }
 
-    /// Call only for audio with speech in it. Nil when decoding failed.
-    func transcribe(_ samples: [Float]) async -> WhisperDecode? {
-        let decode: Task<WhisperDecode?, Never> = lock.withLock {
-            let previous = tail
-            let decode = Task { [self] in
-                await previous?.value
-                return await decodeNow(samples)
-            }
-            tail = Task { _ = await decode.value }
-            return decode
-        }
-        return await decode.value
+    /// Call only for audio with speech in it. Nil when decoding failed, was cancelled or was superseded.
+    func transcribe(_ samples: [Float], isCurrent: @escaping @Sendable () -> Bool) async -> WhisperDecode? {
+        await scheduler.run(samples, isCurrent: isCurrent)
     }
 
-    private func decodeNow(_ samples: [Float]) async -> WhisperDecode? {
-        let decode = await decodeNow(samples, prompt: promptTokens)
+    private static func decode(_ samples: [Float], kit: WhisperKit, promptTokens: [Int]) async -> WhisperDecode? {
+        let decode = await decode(samples, kit: kit, prompt: promptTokens)
         // A prompt occasionally makes Whisper skip real speech; the plain decode is the safer second opinion.
-        guard !promptTokens.isEmpty, let decode, WhisperTextFilter.clean(decode.text, hadSpeech: true).isEmpty else {
-            return decode
-        }
-        return await decodeNow(samples, prompt: [])
+        guard !promptTokens.isEmpty, !Task.isCancelled, let decode,
+              WhisperTextFilter.clean(decode.text, hadSpeech: true).isEmpty
+        else { return decode }
+        return await Self.decode(samples, kit: kit, prompt: [])
     }
 
-    private func decodeNow(_ samples: [Float], prompt promptTokens: [Int]) async -> WhisperDecode? {
+    private static func decode(_ samples: [Float], kit: WhisperKit, prompt promptTokens: [Int]) async -> WhisperDecode? {
         var options = DecodingOptions(
             task: .transcribe,
             language: "en",
@@ -273,6 +392,109 @@ final class WhisperRunner: @unchecked Sendable {
         guard let results = try? await kit.transcribe(audioArray: samples, decodeOptions: options) else { return nil }
         let segments = results.flatMap(\.segments).map { WhisperDecode.Segment(start: Double($0.start), text: $0.text) }
         return WhisperDecode(segments: segments)
+    }
+}
+
+/// Runs one job at a time and keeps at most one waiting. A newer request replaces the waiting one, which gets nil,
+/// so audio from a pin that is already gone never queues ahead of the current recording. Cancelling a caller's task
+/// withdraws its request, or cancels its job if it is running.
+final class DecodeScheduler<Output: Sendable>: @unchecked Sendable {
+    typealias Job = @Sendable ([Float]) async -> Output?
+
+    private final class Request: @unchecked Sendable {
+        let samples: [Float]
+        let isCurrent: @Sendable () -> Bool
+        var continuation: CheckedContinuation<Output?, Never>?
+        var isCancelled = false
+
+        init(samples: [Float], isCurrent: @escaping @Sendable () -> Bool) {
+            self.samples = samples
+            self.isCurrent = isCurrent
+        }
+    }
+
+    private let lock = NSLock()
+    private let job: Job
+    private var running: (request: Request, task: Task<Void, Never>)?
+    private var waiting: Request?
+
+    init(job: @escaping Job) {
+        self.job = job
+    }
+
+    func run(_ samples: [Float], isCurrent: @escaping @Sendable () -> Bool) async -> Output? {
+        let request = Request(samples: samples, isCurrent: isCurrent)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let replaced: Request? = lock.withLock {
+                    request.continuation = continuation
+                    if request.isCancelled { return request }
+                    guard running != nil else {
+                        start(request)
+                        return nil
+                    }
+                    defer { waiting = request }
+                    return waiting
+                }
+                replaced.map(Self.reject)
+            }
+        } onCancel: {
+            let withdrawn: Request? = lock.withLock {
+                request.isCancelled = true
+                if waiting === request {
+                    waiting = nil
+                    return request
+                }
+                if running?.request === request { running?.task.cancel() }
+                return nil
+            }
+            withdrawn.map(Self.reject)
+        }
+    }
+
+    /// Hands back nil, once.
+    private static func reject(_ request: Request) {
+        request.continuation?.resume(returning: nil)
+        request.continuation = nil
+    }
+
+    /// Call with `lock` held.
+    private func start(_ request: Request) {
+        let task = Task { [job] in
+            let wanted = request.isCurrent() && !Task.isCancelled
+            let output = wanted ? await job(request.samples) : nil
+            finish(request, with: output)
+        }
+        running = (request, task)
+    }
+
+    private func finish(_ request: Request, with output: Output?) {
+        let deliverable = request.isCurrent() && !Task.isCancelled ? output : nil
+        lock.withLock {
+            request.continuation?.resume(returning: request.isCancelled ? nil : deliverable)
+            request.continuation = nil
+            running = nil
+            if let next = waiting {
+                waiting = nil
+                start(next)
+            }
+        }
+    }
+}
+
+/// A counter that a decode compares against before it starts and before it delivers. Read off the main actor.
+final class DecodeGeneration: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = 0
+
+    var value: Int { lock.withLock { current } }
+
+    func advance() {
+        lock.withLock { current += 1 }
+    }
+
+    func isCurrent(_ generation: Int) -> @Sendable () -> Bool {
+        { [self] in value == generation }
     }
 }
 
@@ -373,16 +595,19 @@ final class WhisperLiveTranscription {
     private static let leadIn = AudioBufferStore.sampleRate / 4
 
     let store: AudioBufferStore
-    private let runner: WhisperRunner
+    private let runner: any WhisperTranscribing
     private let deliver: (Update) -> Void
-    private var segmentStart = 0
-    private var decodedEnd = 0
-    /// Bumped by `clear()`, so a decode under way can't bring back words that were cleared.
-    private var epoch = 0
+    /// Where the open segment, and so the next decode, starts.
+    private(set) var segmentStart = 0
+    /// Everything before this has been decoded or deliberately skipped.
+    private(set) var decodedEnd = 0
+    /// Advanced by `clear()`, `discard()` and `cancel()`, so a decode under way can't bring back words.
+    private let generation = DecodeGeneration()
     private var chain: Task<Void, Never>?
+    private var decodes: [UUID: Task<Void, Never>] = [:]
     private var loop: Task<Void, Never>?
 
-    init(store: AudioBufferStore, runner: WhisperRunner, deliver: @escaping (Update) -> Void) {
+    init(store: AudioBufferStore, runner: any WhisperTranscribing, deliver: @escaping (Update) -> Void) {
         self.store = store
         self.runner = runner
         self.deliver = deliver
@@ -398,10 +623,20 @@ final class WhisperLiveTranscription {
         }
     }
 
-    /// Words not decoded yet still reach the transcript, after the clear.
+    /// Carries on into a new pin: words already heard are dropped, but words not decoded yet still reach the
+    /// transcript, after the clear.
     func clear() {
-        epoch += 1
+        generation.advance()
         segmentStart = decodedEnd
+    }
+
+    /// Forgets everything recorded so far, decoded or not, and drops any decode under way. Nothing said before this
+    /// call can reach the transcript again.
+    func discard() {
+        generation.advance()
+        let end = store.endIndex
+        decodedEnd = end
+        segmentStart = end
     }
 
     /// Decodes whatever hasn't been, giving up after `timeout`. Keeps listening.
@@ -416,23 +651,31 @@ final class WhisperLiveTranscription {
         await flush(timeout: timeout)
     }
 
+    /// Stops listening and cancels every decode, queued or running.
     func cancel() {
         loop?.cancel()
         loop = nil
-        epoch += 1
+        generation.advance()
+        decodes.values.forEach { $0.cancel() }
+        decodes.removeAll()
+        chain = nil
     }
 
     private func enqueue(force: Bool) -> Task<Void, Never> {
         let previous = chain
+        let id = UUID()
         let decode = Task { [weak self] in
             await previous?.value
             await self?.decodeOnce(force: force)
+            self?.decodes[id] = nil
         }
+        decodes[id] = decode
         chain = decode
         return decode
     }
 
     private func decodeOnce(force: Bool) async {
+        guard !Task.isCancelled else { return }
         let end = store.endIndex
         guard end - decodedEnd >= (force ? 1 : Self.decodeStride) else { return }
         let (start, window) = store.samples(from: max(segmentStart, end - Self.maxWindow), to: end)
@@ -444,8 +687,10 @@ final class WhisperLiveTranscription {
             segmentStart = max(start, end - Self.leadIn)
             return
         }
-        let epoch = epoch
-        guard let decode = await runner.transcribe(window), epoch == self.epoch else { return }
+        let current = generation.value
+        guard let decode = await runner.transcribe(window, isCurrent: generation.isCurrent(current)),
+              generation.value == current, !Task.isCancelled
+        else { return }
         let plan = LiveSegmentPlanner.plan(
             decode,
             hadSpeech: hadSpeech,

@@ -4,34 +4,33 @@ import SwiftUI
 /// Everything Settings asks its host to do. Thrown errors are shown next to the control that caused them.
 public struct SettingsActions {
     public var onSaveSettings: @MainActor (PinpointSettings) throws -> Void
+    public var onRecordingShortcut: @MainActor (Bool) -> Void
     public var onSaveLinearKey: @MainActor (String) async throws -> Void
     public var onClearLinearKey: @MainActor () async throws -> Void
-    public var onResolveKeySource: @MainActor () async -> KeySource
-    public var onDetectDopplerKey: @MainActor () async -> KeySource
+    public var onResolveKeyStatus: @MainActor () async -> LinearKeyStatus
     public var onMeasureDiskUsage: @MainActor () async -> Int
     public var onPruneSessions: @MainActor (_ cutoff: Date) async throws -> Int
     public var onOpenDataFolder: @MainActor () -> Void
 
     /// - Parameters:
-    ///   - onSaveSettings: Called on every change; also apply `maxUnpinnedKeyframes` to the live `SessionStore`.
-    ///   - onResolveKeySource: Keychain and environment only; return `.none` when no key is found.
-    ///   - onDetectDopplerKey: Like `onResolveKeySource`, then Doppler. Only on the user's request: it can take seconds.
+    ///   - onSaveSettings: Called on every change; also apply it to whatever is running, hotkeys included.
+    ///   - onRecordingShortcut: True while the user is pressing a new shortcut; global hotkeys must be off meanwhile.
     ///   - onPruneSessions: Returns how many sessions were deleted.
     public init(
         onSaveSettings: @escaping @MainActor (PinpointSettings) throws -> Void,
+        onRecordingShortcut: @escaping @MainActor (Bool) -> Void,
         onSaveLinearKey: @escaping @MainActor (String) async throws -> Void,
         onClearLinearKey: @escaping @MainActor () async throws -> Void,
-        onResolveKeySource: @escaping @MainActor () async -> KeySource,
-        onDetectDopplerKey: @escaping @MainActor () async -> KeySource,
+        onResolveKeyStatus: @escaping @MainActor () async -> LinearKeyStatus,
         onMeasureDiskUsage: @escaping @MainActor () async -> Int,
         onPruneSessions: @escaping @MainActor (_ cutoff: Date) async throws -> Int,
         onOpenDataFolder: @escaping @MainActor () -> Void
     ) {
         self.onSaveSettings = onSaveSettings
+        self.onRecordingShortcut = onRecordingShortcut
         self.onSaveLinearKey = onSaveLinearKey
         self.onClearLinearKey = onClearLinearKey
-        self.onResolveKeySource = onResolveKeySource
-        self.onDetectDopplerKey = onDetectDopplerKey
+        self.onResolveKeyStatus = onResolveKeyStatus
         self.onMeasureDiskUsage = onMeasureDiskUsage
         self.onPruneSessions = onPruneSessions
         self.onOpenDataFolder = onOpenDataFolder
@@ -50,21 +49,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     public func show(
         settings: PinpointSettings,
         permissions: PermissionsManager,
-        voiceModel: WhisperModelManager? = nil,
+        voiceModel: WhisperModelManager,
         actions: SettingsActions
     ) {
         permissions.refresh()
         if window == nil {
-            let window = EditableWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
-                styleMask: [.titled, .closable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = "Pinpoint Settings"
-            window.contentMinSize = NSSize(width: 480, height: 420)
-            window.contentMaxSize = NSSize(width: 480, height: 900)
-            window.isReleasedWhenClosed = false
+            let size = NSSize(width: 640, height: 480)
+            let window = EditableWindow.onCanvas(title: "Pinpoint Settings", size: size, minSize: size)
+            window.contentMaxSize = NSSize(width: size.width, height: 900)
             window.delegate = self
             let host = NSHostingView(rootView: SettingsView(
                 settings: settings,
@@ -90,41 +82,85 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+enum SettingsSection: CaseIterable {
+    case aiApps, shortcuts, voiceAndCapture, linear
+
+    var title: String {
+        switch self {
+        case .aiApps: "AI Apps"
+        case .shortcuts: "Shortcuts"
+        case .voiceAndCapture: "Voice & Capture"
+        case .linear: "Linear"
+        }
+    }
+}
+
 public struct SettingsView: View {
     @State private var settings: PinpointSettings
-    @ObservedObject private var permissions: PermissionsManager
-    private let voiceModel: WhisperModelManager?
-    private let actions: SettingsActions
+    @State private var section: SettingsSection
+    @State private var keyStatus: LinearKeyStatus?
     @State private var saveError: String?
+    @StateObject private var connections: AgentConnections
+    @ObservedObject private var permissions: PermissionsManager
+    @ObservedObject private var voiceModel: WhisperModelManager
+    private let actions: SettingsActions
 
     public init(
         settings: PinpointSettings,
         permissions: PermissionsManager,
-        voiceModel: WhisperModelManager? = nil,
+        voiceModel: WhisperModelManager,
         actions: SettingsActions
     ) {
+        self.init(
+            settings: settings,
+            permissions: permissions,
+            voiceModel: voiceModel,
+            actions: actions,
+            connector: .forCurrentUser(),
+            section: .aiApps
+        )
+    }
+
+    init(
+        settings: PinpointSettings,
+        permissions: PermissionsManager,
+        voiceModel: WhisperModelManager,
+        actions: SettingsActions,
+        connector: AgentConnector,
+        section: SettingsSection
+    ) {
         _settings = State(initialValue: settings)
+        _section = State(initialValue: section)
+        _connections = StateObject(wrappedValue: AgentConnections(connector: connector))
         self.permissions = permissions
         self.voiceModel = voiceModel
         self.actions = actions
     }
 
     public var body: some View {
-        Form {
-            VoiceSection(settings: $settings, model: voiceModel)
-            LinearSection(settings: $settings, actions: actions)
-            T3Section()
-            StorageSection(settings: $settings, actions: actions)
-            ShortcutsSection()
-            PermissionStatusSection(permissions: permissions)
+        HStack(spacing: 0) {
+            navigation
+            RowDivider(isVertical: true).ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) { content }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 8)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .id(section)
         }
-        .formStyle(.grouped)
+        .font(.system(size: 13))
+        .foregroundStyle(PinpointTheme.ink)
+        .tint(PinpointTheme.control)
+        .background(PinpointTheme.canvas.ignoresSafeArea())
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let saveError {
-                InlineError(message: saveError)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.bar)
+                VStack(alignment: .leading, spacing: 0) {
+                    RowDivider()
+                    InlineError(message: saveError).padding(12)
+                }
+                .background(PinpointTheme.canvas)
             }
         }
         .onChange(of: settings) { _, settings in
@@ -135,242 +171,323 @@ public struct SettingsView: View {
                 saveError = error.localizedDescription
             }
         }
+        .task { keyStatus = await actions.onResolveKeyStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
+            connections.refresh()
+        }
+    }
+
+    private var navigation: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(SettingsSection.allCases, id: \.self) { item in
+                NavigationRow(title: item.title, status: status(of: item), isSelected: item == section) { section = item }
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+        .frame(width: 165)
+    }
+
+    private func status(of section: SettingsSection) -> String {
+        switch section {
+        case .aiApps:
+            let count = connections.connectedCount
+            return count == 0 ? "None connected" : "\(count) connected"
+        case .shortcuts:
+            let count = settings.hotKeys.customizedCount
+            return count == 0 ? "Default" : "\(count) customized"
+        case .voiceAndCapture:
+            return switch voiceModel.status {
+            case .notDownloaded: "Apple Speech"
+            case .downloading(let fraction): "Downloading \(Int(fraction * 100))%"
+            case .loading: "Preparing Whisper"
+            case .ready: "Whisper ready"
+            case .failed: "Whisper failed"
+            }
+        case .linear:
+            return switch keyStatus?.source {
+            case nil: "Checking"
+            case .keychain: "Key saved"
+            case .environment: "Key from environment"
+            case .keychainDenied: "Key locked"
+            case .some(.none): "No key"
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch section {
+        case .aiApps: AIAppsSettings(connections: connections)
+        case .shortcuts: ShortcutSettings(bindings: $settings.hotKeys, onRecording: actions.onRecordingShortcut)
+        case .voiceAndCapture:
+            VoiceSettings(settings: $settings, model: voiceModel)
+            PermissionSettings(permissions: permissions)
+            StorageSettings(settings: $settings, actions: actions)
+        case .linear: LinearSettings(settings: $settings, keyStatus: $keyStatus, actions: actions)
         }
     }
 }
 
-private struct InlineError: View {
-    let message: String
+// MARK: - Building blocks
+
+private struct NavigationRow: View {
+    let title: String
+    let status: String
+    let isSelected: Bool
+    let action: () -> Void
 
     var body: some View {
-        Label(message, systemImage: "exclamationmark.triangle.fill")
-            .font(.system(size: 11))
-            .foregroundStyle(PinpointTheme.warning)
+        HoverReader { isHovered in
+            Button(action: action) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 13, weight: .medium))
+                    Text(status)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(PinpointTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .background(
+                    isSelected ? PinpointTheme.selection : isHovered ? PinpointTheme.hover : .clear,
+                    in: .rect(cornerRadius: PinpointTheme.controlRadius, style: .continuous)
+                )
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+        }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// A heading with one card of rows under it.
+private struct SettingsGroup<Accessory: View, Rows: View>: View {
+    let title: String
+    @ViewBuilder let accessory: Accessory
+    @ViewBuilder let rows: Rows
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                accessory
+            }
+            .frame(height: 28)
+            VStack(spacing: 0) { rows }
+                .background(PinpointTheme.card, in: .rect(cornerRadius: PinpointTheme.cardRadius, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: PinpointTheme.cardRadius, style: .continuous)
+                        .strokeBorder(PinpointTheme.divider, lineWidth: 1)
+                }
+        }
+    }
+}
+
+private extension SettingsGroup where Accessory == EmptyView {
+    init(title: String, @ViewBuilder rows: () -> Rows) {
+        self.init(title: title, accessory: { EmptyView() }, rows: rows)
+    }
+}
+
+private struct SettingsRow<Control: View>: View {
+    let title: String
+    @ViewBuilder let control: Control
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title)
+            Spacer(minLength: 0)
+            control
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(minHeight: 48)
+    }
+}
+
+private struct SettingsButton: View {
+    let title: String
+    let prominence: TactileButtonStyle.Prominence
+    let action: () -> Void
+
+    init(_ title: String, _ prominence: TactileButtonStyle.Prominence = .quiet, action: @escaping () -> Void) {
+        self.title = title
+        self.prominence = prominence
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Text(title).padding(.horizontal, 12).frame(height: 32)
+        }
+        .buttonStyle(TactileButtonStyle(prominence))
+        .fixedSize()
+    }
+}
+
+private struct Note: View {
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(PinpointTheme.inkSecondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-// MARK: - Voice
+private struct FieldChrome: ViewModifier {
+    let isFocused: Bool
 
-private struct VoiceSection: View {
-    @Binding var settings: PinpointSettings
-    let model: WhisperModelManager?
-
-    var body: some View {
-        Section {
-            Toggle("Listen as soon as you press ⌘⇧P", isOn: $settings.autoListenOnPin)
-            if let model {
-                Picker("Local Whisper model", selection: $settings.whisperModel) {
-                    ForEach(WhisperModelVariant.allCases, id: \.self) { variant in
-                        Text("\(variant.label) · \(variant.approximateSize)").tag(variant)
-                    }
-                }
-                WhisperModelRow(model: model)
+    func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(PinpointTheme.canvas, in: .rect(cornerRadius: PinpointTheme.controlRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: PinpointTheme.controlRadius, style: .continuous)
+                    .strokeBorder(isFocused ? PinpointTheme.emberBorder : PinpointTheme.divider, lineWidth: 1)
             }
-        } header: {
-            Text("Voice")
-        } footer: {
-            Text("Dictation runs on this Mac. Until the model is ready, Apple’s on-device recognizer stands in.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-        }
     }
 }
 
-private struct WhisperModelRow: View {
-    @ObservedObject var model: WhisperModelManager
+// MARK: - AI Apps
 
-    var body: some View {
-        LabeledContent("Model") {
-            HStack(spacing: 10) {
-                switch model.status {
-                case .notDownloaded:
-                    Text("Not downloaded").foregroundStyle(.secondary)
-                    Button("Download Model", action: model.download)
-                case .downloading(let fraction):
-                    ProgressView(value: fraction).frame(width: 90)
-                    Text("Downloading \(Int(fraction * 100))%…")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                case .loading:
-                    ProgressView().controlSize(.small)
-                    Text("Preparing…").foregroundStyle(.secondary)
-                case .ready:
-                    Label("Ready · \(model.variant.approximateSize)", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(PinpointTheme.success)
-                    Button("Remove Model", action: model.remove)
-                case .failed(let message):
-                    Text(message)
-                        .foregroundStyle(PinpointTheme.warning)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Try Again", action: model.download)
-                }
-            }
-            .font(.system(size: 12))
+/// Which AI apps are here and connected. Reads and writes their settings off the main thread.
+@MainActor
+final class AgentConnections: ObservableObject {
+    @Published private(set) var statuses: [AgentApp: AgentConnectionStatus] = [:]
+    @Published private(set) var isBusy = false
+    @Published private(set) var errorMessage: String?
+    /// Claude Desktop reads its settings only when it opens.
+    @Published private(set) var needsClaudeRestart = false
+
+    let connector: AgentConnector
+
+    init(connector: AgentConnector) {
+        self.connector = connector
+        statuses = Self.statuses(connector)
+    }
+
+    var connectedCount: Int { statuses.values.count { $0 == .connected } }
+
+    /// Claude Desktop is always offered; the rest only when they are here.
+    var visibleApps: [AgentApp] {
+        AgentApp.allCases.filter { $0 == .claudeDesktop || statuses[$0] ?? .notInstalled != .notInstalled }
+    }
+
+    func refresh() {
+        run { _ in }
+    }
+
+    func connect(_ app: AgentApp) { change(app) { try $0.connect(app) } }
+
+    func disconnect(_ app: AgentApp) { change(app) { try $0.disconnect(app) } }
+
+    private func change(_ app: AgentApp, _ work: @escaping @Sendable (AgentConnector) throws -> Void) {
+        guard !isBusy else { return }
+        errorMessage = nil
+        run(work) { [weak self] in
+            if app == .claudeDesktop { self?.needsClaudeRestart = true }
         }
+    }
+
+    private func run(
+        _ work: @escaping @Sendable (AgentConnector) throws -> Void,
+        onSuccess: @escaping @MainActor () -> Void = {}
+    ) {
+        isBusy = true
+        Task { [connector] in
+            let (failure, statuses) = await Task.detached(priority: .userInitiated) {
+                var failure: String?
+                do { try work(connector) } catch { failure = error.localizedDescription }
+                return (failure, Self.statuses(connector))
+            }.value
+            self.statuses = statuses
+            isBusy = false
+            if let failure { errorMessage = failure } else { onSuccess() }
+        }
+    }
+
+    private nonisolated static func statuses(_ connector: AgentConnector) -> [AgentApp: AgentConnectionStatus] {
+        Dictionary(uniqueKeysWithValues: AgentApp.allCases.map { ($0, connector.status(of: $0)) })
     }
 }
 
-// MARK: - Linear
-
-private struct LinearSection: View {
-    @Binding var settings: PinpointSettings
-    let actions: SettingsActions
-
-    @State private var key = ""
-    @State private var teamKey = ""
-    @State private var source: KeySource?
-    @State private var error: String?
-    @FocusState private var isTeamKeyFocused: Bool
-
-    private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    var body: some View {
-        Section("Linear") {
-            LabeledContent("API key") {
-                KeySourceBadge(source: source)
-            }
-            HStack(spacing: 8) {
-                SecureField("API key", text: $key, prompt: Text("lin_api_…"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(save)
-                Button("Save", action: save).disabled(trimmedKey.isEmpty)
-                Button("Clear", action: clear)
-                    .disabled(source != .keychain)
-                    .help("Remove the key saved in Keychain")
-            }
-            if let error { InlineError(message: error) }
-            if source == KeySource.none || source == .keychainDenied {
-                HStack {
-                    Spacer()
-                    Button("Detect via Doppler", action: detectDoppler)
-                        .help("Run `doppler secrets get LINEAR_API_KEY` once to find a key")
-                }
-            }
-
-            LabeledContent("Team key") {
-                TextField("Team key", text: $teamKey, prompt: Text(PinpointSettings().linearTeamKey))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .fontDesign(.monospaced)
-                    .frame(width: 80)
-                    .focused($isTeamKeyFocused)
-                    .onSubmit(commitTeamKey)
-                    .onChange(of: isTeamKeyFocused) { _, focused in if !focused { commitTeamKey() } }
-            }
-            Toggle("Group all pins into one issue by default", isOn: $settings.groupLinearIssues)
-        }
-        .onAppear { teamKey = settings.linearTeamKey }
-        .onDisappear(perform: commitTeamKey)
-        .task { source = await actions.onResolveKeySource() }
-    }
-
-    private func save() {
-        guard !trimmedKey.isEmpty else { return }
-        let newKey = trimmedKey
-        update { try await actions.onSaveLinearKey(newKey) }
-    }
-
-    private func clear() {
-        update { try await actions.onClearLinearKey() }
-    }
-
-    private func detectDoppler() {
-        source = nil
-        Task { source = await actions.onDetectDopplerKey() }
-    }
-
-    private func update(_ change: @escaping @MainActor () async throws -> Void) {
-        Task {
-            do {
-                try await change()
-                key = ""
-                error = nil
-            } catch {
-                self.error = error.localizedDescription
-            }
-            source = await actions.onResolveKeySource()
-        }
-    }
-
-    private func commitTeamKey() {
-        let cleaned = teamKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        teamKey = cleaned.isEmpty ? PinpointSettings().linearTeamKey : cleaned
-        settings.linearTeamKey = teamKey
-    }
-}
-
-private struct KeySourceBadge: View {
-    let source: KeySource?
-
-    var body: some View {
-        if let source {
-            let tone = source == .none || source == .keychainDenied ? PinpointTheme.warning : PinpointTheme.success
-            Text(label(source))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(tone)
-                .padding(.horizontal, 8)
-                .frame(height: 20)
-                .background(tone.opacity(0.11), in: .capsule)
-                .overlay {
-                    Capsule().strokeBorder(tone.opacity(0.22), lineWidth: 0.75)
-                }
-        } else {
-            ProgressView().controlSize(.small)
-        }
-    }
-
-    private func label(_ source: KeySource) -> String {
-        switch source {
-        case .keychain: "Keychain"
-        case .environment: "Env Var"
-        case .doppler: "Doppler"
-        case .keychainDenied: "Keychain access denied"
-        case .none: "Not configured"
-        }
-    }
-}
-
-// MARK: - T3 Code
-
-private struct T3Section: View {
+private struct AIAppsSettings: View {
+    @ObservedObject var connections: AgentConnections
     @State private var didCopy = false
 
-    private var executable: String {
-        Bundle.main.executablePath ?? "/Applications/Pinpoint.app/Contents/MacOS/Pinpoint"
-    }
-
     var body: some View {
-        Section {
-            LabeledContent("Command") {
-                Text("\(executable) --mcp")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .multilineTextAlignment(.trailing)
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(title: "Let your AI read your pins") {
+                ForEach(connections.visibleApps) { app in
+                    row(app)
+                    RowDivider()
+                }
+                HStack(spacing: 12) {
+                    Image(systemName: "curlybraces")
+                        .font(.system(size: 14))
+                        .foregroundStyle(PinpointTheme.inkSecondary)
+                        .frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+                    Text("Any other MCP app")
+                    Spacer(minLength: 0)
+                    SettingsButton(didCopy ? "Copied" : "Copy Config", .ghost, action: copyConfig)
+                        .help("Copy the MCP server settings to paste into another app")
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 52)
             }
-            HStack {
-                Spacer()
-                Button(didCopy ? "Copied" : "Copy MCP Config", systemImage: didCopy ? "checkmark" : "doc.on.doc", action: copy)
+            if let message = connections.errorMessage {
+                InlineError(message: message)
+            } else if connections.needsClaudeRestart {
+                Note("Restart Claude Desktop to finish.")
             }
-        } header: {
-            Text("T3 Code")
-        } footer: {
-            Text("Paste the config into T3 Code’s MCP servers to let agents read your sessions.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
         }
     }
 
-    private func copy() {
-        let config = ["mcpServers": ["pinpoint": MCPServerConfig(command: executable, args: ["--mcp"])]]
+    private func row(_ app: AgentApp) -> some View {
+        let status = connections.statuses[app] ?? .notInstalled
+        return HStack(spacing: 12) {
+            AppIcon(bundleURL: connections.connector.bundleURL(for: app))
+            Text(app.name).fontWeight(.medium)
+            Spacer(minLength: 0)
+            switch status {
+            case .notInstalled:
+                Note("Not installed").padding(.trailing, 12)
+            case .available:
+                SettingsButton("Connect", app == .claudeDesktop ? .strong : .quiet) { connections.connect(app) }
+                    .accessibilityLabel("Connect \(app.name)")
+            case .needsUpdate:
+                SettingsButton("Update") { connections.connect(app) }
+                    .help("Connected to another copy of Pinpoint")
+                    .accessibilityLabel("Update \(app.name)")
+            case .connected:
+                Note("Connected")
+                SettingsButton("Disconnect", .ghost) { connections.disconnect(app) }
+                    .accessibilityLabel("Disconnect \(app.name)")
+            }
+        }
+        .disabled(connections.isBusy)
+        .padding(.horizontal, 12)
+        .frame(height: 52)
+    }
+
+    private func copyConfig() {
+        let server = MCPServerConfig(command: connections.connector.executablePath, args: AgentConnector.arguments)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let json = try? encoder.encode(config) else { return }
+        guard let json = try? encoder.encode(["mcpServers": [AgentConnector.serverName: server]]) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(String(decoding: json, as: UTF8.self), forType: .string)
         didCopy = true
@@ -386,9 +503,236 @@ private struct T3Section: View {
     }
 }
 
+/// The app's own icon, or a terminal for command line tools.
+private struct AppIcon: View {
+    let bundleURL: URL?
+
+    var body: some View {
+        Group {
+            if let bundleURL {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: bundleURL.path(percentEncoded: false)))
+                    .resizable()
+                    .interpolation(.high)
+            } else {
+                Image(systemName: "apple.terminal")
+                    .font(.system(size: 15))
+                    .foregroundStyle(PinpointTheme.inkSecondary)
+            }
+        }
+        .frame(width: 24, height: 24)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Shortcuts
+
+/// Captures the next key press for one action. Works only while Settings is in front.
+@MainActor
+final class ShortcutRecorder: ObservableObject {
+    @Published private(set) var action: HotKeyAction?
+    @Published private(set) var problem: String?
+
+    private var monitor: MainActorCleanup?
+    private var onRecording: (Bool) -> Void = { _ in }
+
+    func start(
+        _ action: HotKeyAction,
+        in bindings: @escaping () -> HotKeyBindings,
+        onRecording: @escaping (Bool) -> Void,
+        onCapture: @escaping (HotKeyBinding) -> Void
+    ) {
+        stop()
+        self.action = action
+        self.onRecording = onRecording
+        onRecording(true)
+        nonisolated(unsafe) let token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            receive(HotKeyCapture.evaluate(event, for: action, in: bindings()), onCapture: onCapture)
+            return nil
+        }
+        monitor = MainActorCleanup { if let token { NSEvent.removeMonitor(token) } }
+    }
+
+    /// A rejected shortcut explains why and keeps listening for another.
+    func receive(_ capture: HotKeyCapture, onCapture: (HotKeyBinding) -> Void) {
+        switch capture {
+        case .cancelled: stop()
+        case .rejected(let reason): problem = reason
+        case .accepted(let binding):
+            stop()
+            onCapture(binding)
+        }
+    }
+
+    func stop() {
+        problem = nil
+        guard action != nil else { return }
+        action = nil
+        monitor = nil
+        onRecording(false)
+    }
+}
+
+private struct ShortcutSettings: View {
+    @Binding var bindings: HotKeyBindings
+    let onRecording: (Bool) -> Void
+    @StateObject private var recorder = ShortcutRecorder()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(title: "Shortcuts") {
+                SettingsButton("Reset", .ghost) {
+                    recorder.stop()
+                    bindings = HotKeyBindings()
+                }
+                .disabled(bindings.customizedCount == 0)
+                .help("Go back to the default shortcuts")
+            } rows: {
+                ForEach(HotKeyAction.allCases, id: \.self) { action in
+                    if action != HotKeyAction.allCases.first { RowDivider() }
+                    SettingsRow(title: action.label) { recorderButton(action) }
+                }
+            }
+            if let problem = recorder.problem { InlineError(message: problem) }
+        }
+        .onDisappear(perform: recorder.stop)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in recorder.stop() }
+    }
+
+    private func recorderButton(_ action: HotKeyAction) -> some View {
+        let isRecording = recorder.action == action
+        return HoverReader { isHovered in
+            Button {
+                if isRecording { return recorder.stop() }
+                recorder.start(action, in: { bindings }, onRecording: onRecording) { bindings[action] = $0 }
+            } label: {
+                Group {
+                    if isRecording {
+                        Text("Press shortcut…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(PinpointTheme.inkSecondary)
+                    } else {
+                        ShortcutBadge(bindings[action].displayString, fontSize: 12, opacity: 0.85)
+                    }
+                }
+                .frame(width: 128, height: 32)
+                .background(
+                    isHovered || isRecording ? PinpointTheme.hover : PinpointTheme.selection,
+                    in: .rect(cornerRadius: PinpointTheme.controlRadius, style: .continuous)
+                )
+                .overlay {
+                    if isRecording {
+                        RoundedRectangle(cornerRadius: PinpointTheme.controlRadius, style: .continuous)
+                            .strokeBorder(PinpointTheme.ember, lineWidth: 1)
+                    }
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+        }
+        .help(isRecording ? "Esc to cancel" : "Click, then press a new shortcut")
+        .accessibilityLabel("\(action.label), \(isRecording ? "press shortcut" : bindings[action].displayString)")
+    }
+}
+
+// MARK: - Voice
+
+private struct VoiceSettings: View {
+    @Binding var settings: PinpointSettings
+    @ObservedObject var model: WhisperModelManager
+
+    var body: some View {
+        SettingsGroup(title: "Voice") {
+            SettingsRow(title: "Listen while pinning") {
+                Toggle("Listen while pinning", isOn: $settings.autoListenOnPin)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+            RowDivider()
+            SettingsRow(title: "Whisper model") {
+                Picker("Whisper model", selection: $settings.whisperModel) {
+                    ForEach(WhisperModelVariant.allCases, id: \.self) { variant in
+                        Text("\(variant.label) (\(variant.approximateSize))").tag(variant)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .help("Dictation never leaves this Mac. Apple’s on-device recognizer stands in until the model is ready.")
+            }
+            RowDivider()
+            modelRow
+        }
+    }
+
+    @ViewBuilder
+    private var modelRow: some View {
+        if model.isRemoving {
+            statusRow("Removing…")
+        } else {
+            switch model.status {
+            case .notDownloaded:
+                statusRow("Not downloaded") { SettingsButton("Download", action: model.download) }
+            case .downloading(let fraction):
+                statusRow("Downloading \(Int(fraction * 100))%") {
+                    ProgressView(value: fraction).frame(width: 80).tint(PinpointTheme.ink)
+                    removeButton("Cancel")
+                }
+            case .loading: statusRow("Preparing…")
+            case .ready: statusRow("Ready") { removeButton("Remove") }
+            case .failed(let message):
+                HStack(spacing: 12) {
+                    InlineError(message: message)
+                    Spacer(minLength: 0)
+                    if model.hasFilesOnDisk { removeButton("Remove") }
+                    SettingsButton("Retry", action: model.download)
+                }
+                .padding(12)
+            }
+        }
+    }
+
+    private func statusRow(_ status: String, @ViewBuilder control: () -> some View = { EmptyView() }) -> some View {
+        SettingsRow(title: "Status") {
+            Note(status).monospacedDigit()
+            control()
+        }
+    }
+
+    private func removeButton(_ title: String) -> some View {
+        SettingsButton(title, .ghost) { Task { await model.remove() } }
+    }
+}
+
+private struct PermissionSettings: View {
+    @ObservedObject var permissions: PermissionsManager
+
+    var body: some View {
+        SettingsGroup(title: "Permissions") {
+            row(.screenRecording, permissions.screenRecording, grant: permissions.requestScreenRecording)
+            RowDivider()
+            row(.accessibility, permissions.accessibility, grant: permissions.openAccessibilitySettings)
+            RowDivider()
+            row(.microphone, permissions.microphone) { permissions.openSettings(for: .microphone) }
+            RowDivider()
+            row(.speechRecognition, permissions.speechRecognition) { permissions.openSettings(for: .speechRecognition) }
+        }
+    }
+
+    private func row(_ permission: Permission, _ status: PermissionStatus, grant: @escaping () -> Void) -> some View {
+        SettingsRow(title: permission.label) {
+            switch status {
+            case .granted: Note("Allowed")
+            case .denied: SettingsButton("Grant", action: grant).accessibilityLabel("Grant \(permission.label)")
+            case .notDetermined: Note("Asked when first used")
+            }
+        }
+    }
+}
+
 // MARK: - Storage
 
-private struct StorageSection: View {
+private struct StorageSettings: View {
     private static let pruneDays = 14
 
     @Binding var settings: PinpointSettings
@@ -402,36 +746,29 @@ private struct StorageSection: View {
     @State private var error: String?
 
     var body: some View {
-        Section("Capture & storage") {
-            LabeledContent("Background screenshots kept") {
-                HStack(spacing: 10) {
-                    Slider(value: $keyframes, in: 10...60, step: 5) { isEditing in
-                        if !isEditing { settings.maxUnpinnedKeyframes = Int(keyframes) }
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(title: "Storage") {
+                SettingsRow(title: "Background screenshots") {
+                    Slider(value: $keyframes, in: 10...60) { isEditing in
+                        if !isEditing { settings.maxUnpinnedKeyframes = Int(keyframes.rounded()) }
                     }
                     .labelsHidden()
-                    .frame(width: 150)
-                    Text("\(Int(keyframes))")
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, alignment: .trailing)
+                    .frame(width: 128)
+                    Text("\(Int(keyframes.rounded()))")
+                        .monospacedDigit()
+                        .foregroundStyle(PinpointTheme.inkSecondary)
+                        .frame(width: 20, alignment: .trailing)
+                }
+                .help("How many screenshots a session keeps for the “before” view")
+                RowDivider()
+                SettingsRow(title: diskUsage.map { "\(PinpointTheme.byteCount($0)) used" } ?? "Measuring…") {
+                    SettingsButton("Open Folder", .ghost, action: actions.onOpenDataFolder)
+                    SettingsButton("Prune", .destructive) { isConfirmingPrune = true }
+                        .disabled(isPruning)
+                        .help("Delete sessions older than \(Self.pruneDays) days")
                 }
             }
-            LabeledContent("Used in ~/.pinpoint") {
-                if let diskUsage {
-                    Text(PinpointTheme.byteCount(diskUsage))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            HStack {
-                Button("Prune Sessions Older Than \(Self.pruneDays) Days…") { isConfirmingPrune = true }
-                    .disabled(isPruning)
-                Spacer()
-                Button("Open Data Folder", action: actions.onOpenDataFolder)
-            }
-            if let result { Text(result).font(.system(size: 11)).foregroundStyle(.secondary) }
+            if let result { Note(result) }
             if let error { InlineError(message: error) }
         }
         .onAppear { keyframes = Double(settings.maxUnpinnedKeyframes) }
@@ -440,7 +777,7 @@ private struct StorageSection: View {
             "Delete sessions older than \(Self.pruneDays) days?",
             isPresented: $isConfirmingPrune
         ) {
-            Button("Delete Old Sessions", role: .destructive, action: prune)
+            Button("Delete", role: .destructive, action: prune)
         } message: {
             Text("Their pins and screenshots are deleted from this Mac. Linear issues are not affected.")
         }
@@ -464,44 +801,100 @@ private struct StorageSection: View {
     }
 }
 
-// MARK: - Shortcuts and permissions
+// MARK: - Linear
 
-private struct ShortcutsSection: View {
+private struct LinearSettings: View {
+    private static let keyPage = URL(string: "https://linear.app/settings/account/security")!
+
+    @Binding var settings: PinpointSettings
+    @Binding var keyStatus: LinearKeyStatus?
+    let actions: SettingsActions
+
+    private enum Field { case key, team }
+
+    @State private var key = ""
+    @State private var teamKey = ""
+    @State private var error: String?
+    @FocusState private var focus: Field?
+
+    private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var body: some View {
-        Section("Shortcuts") {
-            LabeledContent("Start or end a session") { KeycapPill("⌘⇧R") }
-            LabeledContent("Pin an issue, during a session") { KeycapPill("⌘⇧P") }
-            LabeledContent("End and review, during a session") { KeycapPill("⌘⇧E") }
-        }
-    }
-}
-
-private struct PermissionStatusSection: View {
-    @ObservedObject var permissions: PermissionsManager
-
-    var body: some View {
-        Section("Permissions") {
-            row(.screenRecording, permissions.screenRecording, grant: permissions.requestScreenRecording)
-            row(.accessibility, permissions.accessibility, grant: permissions.openAccessibilitySettings)
-            row(.microphone, permissions.microphone) { permissions.openSettings(for: .microphone) }
-            row(.speechRecognition, permissions.speechRecognition) { permissions.openSettings(for: .speechRecognition) }
-        }
-    }
-
-    private func row(_ permission: Permission, _ status: PermissionStatus, grant: @escaping () -> Void) -> some View {
-        LabeledContent(permission.label) {
-            switch status {
-            case .granted:
-                Label("Granted", systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(PinpointTheme.success)
-            case .denied:
-                Button("Grant", action: grant).accessibilityLabel("Grant \(permission.label)")
-            case .notDetermined:
-                Text("Asked on first dictation")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(title: "Linear") {
+                SettingsButton("Get Key ↗", .ghost) { NSWorkspace.shared.open(Self.keyPage) }
+                    .help("Create a personal API key in Linear")
+            } rows: {
+                SettingsRow(title: "API key") {
+                    SecureField("API key", text: $key, prompt: Text(keyStatus?.maskedKey ?? "lin_api_…"))
+                        .labelsHidden()
+                        .font(.system(size: 12, design: .monospaced))
+                        .focused($focus, equals: .key)
+                        .onSubmit(save)
+                        .modifier(FieldChrome(isFocused: focus == .key))
+                        .frame(width: 208)
+                    if trimmedKey.isEmpty, keyStatus?.source == .keychain {
+                        SettingsButton("Clear", .ghost, action: clear)
+                            .help("Remove the key from your Keychain")
+                    } else {
+                        SettingsButton("Save", .strong, action: save).disabled(trimmedKey.isEmpty)
+                    }
+                }
+                RowDivider()
+                SettingsRow(title: "Team key") {
+                    TextField("Team key", text: $teamKey, prompt: Text("Auto"))
+                        .labelsHidden()
+                        .font(.system(size: 12, design: .monospaced))
+                        .focused($focus, equals: .team)
+                        .onSubmit { teamKey = Self.cleaned(teamKey) }
+                        .modifier(FieldChrome(isFocused: focus == .team))
+                        .frame(width: 96)
+                        .help("The letters before an issue number. Leave empty if your workspace has one team.")
+                }
+                RowDivider()
+                SettingsRow(title: "Group pins into one issue") {
+                    Toggle("Group pins into one issue", isOn: $settings.groupLinearIssues)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
             }
+            if let message = error ?? deniedMessage { InlineError(message: message) }
         }
+        .onAppear { teamKey = settings.linearTeamKey }
+        // Saved while typing, so closing the window right after loses nothing.
+        .onChange(of: teamKey) { _, key in settings.linearTeamKey = Self.cleaned(key) }
+        .onChange(of: focus) { old, _ in if old == .team { teamKey = Self.cleaned(teamKey) } }
+    }
+
+    private var deniedMessage: String? {
+        keyStatus?.source == .keychainDenied ? PinpointError.linearAPIKeyDenied.errorDescription : nil
+    }
+
+    private func save() {
+        let newKey = trimmedKey
+        guard !newKey.isEmpty else { return }
+        update { try await actions.onSaveLinearKey(newKey) }
+    }
+
+    private func clear() {
+        update { try await actions.onClearLinearKey() }
+    }
+
+    private func update(_ change: @escaping @MainActor () async throws -> Void) {
+        Task {
+            do {
+                try await change()
+                key = ""
+                error = nil
+            } catch {
+                self.error = error.localizedDescription
+            }
+            keyStatus = await actions.onResolveKeyStatus()
+        }
+    }
+
+    private static func cleaned(_ teamKey: String) -> String {
+        teamKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     }
 }

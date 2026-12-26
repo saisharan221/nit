@@ -13,8 +13,11 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 echo "==> Building release binary (arm64)"
-swift build -c release --arch arm64 --scratch-path "$SCRATCH" --product Pinpoint
-BIN_DIR="$(swift build -c release --arch arm64 --scratch-path "$SCRATCH" --show-bin-path)"
+# This build system looks for package resources in Contents/Resources, where they can be signed. The default one looks
+# only beside Contents, which codesign rejects, and otherwise in the build directory of the Mac that built the app.
+BUILD=(swift build -c release --arch arm64 --build-system swiftbuild --scratch-path "$SCRATCH")
+"${BUILD[@]}" --product Pinpoint
+BIN_DIR="$("${BUILD[@]}" --show-bin-path)"
 ARCHS="$(lipo -archs "$BIN_DIR/Pinpoint")"
 if [[ "$ARCHS" != "arm64" ]]; then
     echo "Expected an arm64-only binary, got: $ARCHS" >&2
@@ -25,6 +28,12 @@ echo "==> Assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Pinpoint" "$APP/Contents/MacOS/Pinpoint"
+cp -R "$BIN_DIR"/*.bundle "$APP/Contents/Resources/"
+# Local Whisper crashes without it.
+if [[ ! -d "$APP/Contents/Resources/swift-transformers_Hub.bundle" ]]; then
+    echo "swift-transformers_Hub.bundle not found in $BIN_DIR" >&2
+    exit 1
+fi
 
 # Swift 6.2+ back-deploys Span to macOS 14 and 15 through this library; later macOS ships it in /usr/lib/swift,
 # which stays first in the search path. Bundled so the app runs on Macs without the Command Line Tools.

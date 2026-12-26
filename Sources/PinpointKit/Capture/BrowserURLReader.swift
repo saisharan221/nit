@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// Reads the active tab's URL from the browsers Pinpoint knows, already sanitized.
 /// Returns nil on any failure (Automation not granted, no window, slow browser) and never waits past `deadline`.
@@ -123,52 +124,108 @@ private final class ScriptRunner: @unchecked Sendable {
     }
 }
 
-/// Finds the page address in a browser's focused window through Accessibility: the web area's `AXURL`, the window's
-/// `AXDocument`, or else the address field. Bounded by node count and time so a busy browser can't stall it.
+/// What the address search needs from an accessibility element; faked in tests.
+protocol AddressNode {
+    /// Reads everything asked for in one round trip to the browser.
+    func values(_ attributes: [String]) -> [String: Any]
+    func children(limit: Int) -> [Self]
+}
+
+/// Finds the page address in a browser's focused window through Accessibility: the window's `AXDocument`, the web
+/// area's `AXURL`, or else the address bar. Page content is never read, so text typed into a web form can't be
+/// mistaken for an address. Does nothing during Secure Input. Bounded by node count and time so a busy browser
+/// can't stall it.
 enum AccessibilityURLReader {
     private static let budget: TimeInterval = 0.05
     private static let maxNodes = 250
     private static let maxDepth = 14
+    static let maxChildren = 40
     private static let queue = DispatchQueue(label: "com.pinpoint.browser-url.ax", qos: .userInitiated)
 
     static func url(of bundleID: String) async -> String? {
-        guard AXIsProcessTrusted(),
+        guard !IsSecureEventInputEnabled(), AXIsProcessTrusted(),
               let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
         else { return nil }
         let pid = app.processIdentifier
         return await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: read(pid: pid)) }
+            queue.async {
+                let deadline = Date().addingTimeInterval(budget)
+                let app = AXAddressNode(element: AXUIElementCreateApplication(pid), deadline: deadline)
+                let window = app.focusedWindow
+                continuation.resume(returning: window.flatMap {
+                    address(in: $0, isExpired: { Date() >= deadline }, isSecureInput: { IsSecureEventInputEnabled() })
+                })
+            }
         }
     }
 
-    private static func read(pid: pid_t) -> String? {
-        let deadline = Date().addingTimeInterval(budget)
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, Float(budget))
-        guard let window = element(kAXFocusedWindowAttribute, of: app) ?? element(kAXMainWindowAttribute, of: app)
-        else { return nil }
-        if let document = value("AXDocument", of: window) as? String, let url = addressURL(from: document) { return url }
+    /// Breadth-first: the address bar is near the top, the web area a little deeper.
+    static func address<Node: AddressNode>(
+        in window: Node,
+        isExpired: () -> Bool,
+        isSecureInput: () -> Bool
+    ) -> String? {
+        guard !isSecureInput(), !isExpired() else { return nil }
+        if let url = window.values(["AXDocument"])["AXDocument"].flatMap(addressURL(fromValue:)) { return url }
 
-        // Breadth-first: the address field is near the top, the web area a little deeper.
-        var queue: [(AXUIElement, Int)] = [(window, 0)]
-        var addressField: String?
-        var visited = 0
-        while !queue.isEmpty, visited < maxNodes, Date() < deadline {
-            let (node, depth) = queue.removeFirst()
-            visited += 1
-            AXUIElementSetMessagingTimeout(node, Float(budget))
-            let role = value(kAXRoleAttribute, of: node) as? String
-            if role == "AXWebArea", let url = value("AXURL", of: node).flatMap(urlString), let address = addressURL(from: url) {
-                return address
+        var queue: [(node: Node, depth: Int)] = [(window, 0)]
+        var next = 0
+        var addressBar: String?
+        while next < queue.count, next < maxNodes, !isExpired() {
+            let (node, depth) = queue[next]
+            next += 1
+            let values = node.values(BrowserField.attributes)
+            let field = BrowserField(values)
+            if field.role == "AXWebArea" {
+                guard !isExpired() else { break }
+                if let url = node.values(["AXURL"])["AXURL"].flatMap(addressURL(fromValue:)) {
+                    return isSecureInput() ? nil : url
+                }
+                continue
             }
-            if addressField == nil, role == "AXTextField" || role == "AXComboBox",
-               let text = value(kAXValueAttribute, of: node) as? String {
-                addressField = addressURL(from: text)
+            if field.isTextInput {
+                guard addressBar == nil, field.isAddressBar, !isExpired() else { continue }
+                addressBar = node.values([kAXValueAttribute])[kAXValueAttribute].flatMap(addressURL(fromValue:))
+                continue
             }
-            guard depth < maxDepth, let children = value(kAXChildrenAttribute, of: node) as? [AXUIElement] else { continue }
-            queue.append(contentsOf: children.map { ($0, depth + 1) })
+            guard depth < maxDepth, !isExpired() else { continue }
+            queue.append(contentsOf: node.children(limit: maxChildren).map { ($0, depth + 1) })
         }
-        return addressField
+        return isSecureInput() ? nil : addressBar
+    }
+
+    /// What identifies a text field, without reading what is typed in it.
+    struct BrowserField {
+        static let attributes = [
+            kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute,
+        ]
+        private static let markers = ["address", "location", "url", "search"]
+
+        let role: String?
+        let subrole: String?
+        let labels: [String]
+
+        init(_ values: [String: Any]) {
+            role = values[kAXRoleAttribute] as? String
+            subrole = values[kAXSubroleAttribute] as? String
+            labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute].compactMap { values[$0] as? String }
+        }
+
+        var isTextInput: Bool { ["AXTextField", "AXComboBox", "AXSecureTextField", "AXTextArea"].contains(role ?? "") }
+
+        /// Only a field that says it is the address bar, never one that might hold a secret.
+        var isAddressBar: Bool {
+            guard role == "AXTextField" || role == "AXComboBox",
+                  !SecretRedactor.isSensitiveField(role: role, subrole: subrole, title: labels.joined(separator: " "))
+            else { return false }
+            return subrole == "AXSearchField" || labels.contains { label in
+                Self.markers.contains { label.localizedCaseInsensitiveContains($0) }
+            }
+        }
+    }
+
+    private static func addressURL(fromValue value: Any) -> String? {
+        ((value as? URL)?.absoluteString ?? value as? String).flatMap(addressURL(from:))
     }
 
     /// A full URL, or what an address bar shows (`github.com/org/repo`) made into one. Nil for search text.
@@ -188,19 +245,48 @@ enum AccessibilityURLReader {
         else { return nil }
         return url.absoluteString
     }
+}
 
-    private static func urlString(_ value: CFTypeRef) -> String? {
-        if CFGetTypeID(value) == CFURLGetTypeID() { return (value as! URL).absoluteString }
-        return value as? String
+/// A live accessibility element that never waits past `deadline`.
+private struct AXAddressNode: AddressNode {
+    let element: AXUIElement
+    let deadline: Date
+
+    var focusedWindow: AXAddressNode? {
+        for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            guard let value = values([attribute])[attribute] as CFTypeRef?,
+                  CFGetTypeID(value) == AXUIElementGetTypeID()
+            else { continue }
+            return AXAddressNode(element: value as! AXUIElement, deadline: deadline)
+        }
+        return nil
     }
 
-    private static func element(_ attribute: String, of element: AXUIElement) -> AXUIElement? {
-        guard let value = value(attribute, of: element), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return (value as! AXUIElement)
+    func values(_ attributes: [String]) -> [String: Any] {
+        guard limitWait() else { return [:] }
+        var result: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &result) == .success,
+              let values = result as? [AnyObject], values.count == attributes.count
+        else { return [:] }
+        // A missing attribute comes back as an AXValue holding its error.
+        let found = zip(attributes, values).filter { CFGetTypeID($1) != AXValueGetTypeID() }
+        return Dictionary(uniqueKeysWithValues: found.map { ($0, $1 as Any) })
     }
 
-    private static func value(_ attribute: String, of element: AXUIElement) -> CFTypeRef? {
-        var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success ? value : nil
+    func children(limit: Int) -> [AXAddressNode] {
+        guard limitWait() else { return [] }
+        var result: CFArray?
+        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, limit, &result) == .success,
+              let children = result as? [AXUIElement]
+        else { return [] }
+        return children.map { AXAddressNode(element: $0, deadline: deadline) }
+    }
+
+    /// Caps the next call at the time left. Returns false when there is none.
+    private func limitWait() -> Bool {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0.001 else { return false }
+        AXUIElementSetMessagingTimeout(element, Float(remaining))
+        return true
     }
 }

@@ -111,8 +111,16 @@ public struct LinearClient: LinearShipping {
         return found
     }
 
+    /// Without a key, a workspace's only team is the obvious choice; several need the user to pick.
     private func findTeam(key: String, authorization: String) async throws -> Team {
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if key.isEmpty {
+            let data: TeamsData = try await send(Self.request(Self.allTeamsQuery, variables: [:], authorization: authorization))
+            guard data.teams.nodes.count == 1 else {
+                throw PinpointError.linearTeamKeyRequired(data.teams.nodes.map(\.key))
+            }
+            return data.teams.nodes[0]
+        }
         let data: TeamsData = try await send(
             Self.request(Self.teamQuery, variables: ["key": key], authorization: authorization)
         )
@@ -204,6 +212,7 @@ public struct LinearClient: LinearShipping {
     static let teamQuery = """
         query Team($key: String!) { teams(filter: { key: { eq: $key } }) { nodes { id key name } } }
         """
+    static let allTeamsQuery = "query AllTeams { teams(first: 50) { nodes { id key name } } }"
     static let fileUploadMutation = """
         mutation FileUpload($contentType: String!, $filename: String!, $size: Int!) { \
         fileUpload(contentType: $contentType, filename: $filename, size: $size) { \

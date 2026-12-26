@@ -1,12 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// Disciplined monochrome design system for Pinpoint.
+/// Pinpoint's visual tokens.
 ///
-/// Peripheral capture chrome (HUD, overlay, quick composer) lives in quiet smoked-obsidian dark glass.
-/// Editorial surfaces (menubar popover, review document, settings) use calm macOS semantic neutrals.
-/// A single restrained warm-ember accent is reserved strictly for live recording dots, whisper-thin
-/// highlight borders, and active dictation states.
+/// Capture chrome (HUD, overlay, composer) is always dark glass, because it floats over arbitrary screens. Windows and
+/// the menubar use soft neutrals: cards on a canvas, separated by dividers instead of borders. The one warm accent
+/// marks what is live, focused or highlighted, and red appears only on buttons that delete.
 enum PinpointTheme {
     // MARK: - Accent (restrained warm ember — never chunky saturated buttons)
 
@@ -19,7 +18,6 @@ enum PinpointTheme {
 
     /// Deep warm-graphite obsidian glass tint layered over `.hudWindow` / `.ultraThickMaterial`.
     static let obsidian = Color(red: 0.082, green: 0.082, blue: 0.090)
-    static let obsidianElevated = Color(red: 0.135, green: 0.135, blue: 0.145)
     static let darkHairline = Color.white.opacity(0.09)
     static let darkHairlineFocused = Color.white.opacity(0.24)
     static let darkDivider = Color.white.opacity(0.08)
@@ -30,16 +28,23 @@ enum PinpointTheme {
         endPoint: .bottom
     )
 
-    // MARK: - Editorial Neutrals (MenuBar, Review, Settings)
+    // MARK: - Windows & menubar
 
-    static let surface = Color.primary.opacity(0.038)
-    static let surfaceElevated = Color.primary.opacity(0.06)
-    static let surfaceHover = Color.primary.opacity(0.075)
-    static let hairline = Color.primary.opacity(0.085)
-    static let hairlineFocused = Color.primary.opacity(0.22)
-    static let mutedPill = Color.primary.opacity(0.065)
-    static let mutedPillSelected = Color.primary.opacity(0.12)
-    static let canvasBackdrop = Color(red: 0.075, green: 0.075, blue: 0.082)
+    static let canvas = adaptive(light: hex(0xFAFAFA), dark: hex(0x161618))
+    static let card = adaptive(light: hex(0xFFFFFF), dark: hex(0x1F1F23))
+    static let ink = adaptive(light: hex(0x171717), dark: hex(0xF4F4F5))
+    static let inkSecondary = adaptive(light: hex(0x71717A), dark: hex(0xA1A1AA))
+    static let divider = adaptive(light: hex(0xE4E4E7), dark: .white.withAlphaComponent(0.08))
+    /// Behind screenshots.
+    static let mat = adaptive(light: hex(0xF4F4F5), dark: hex(0x121214))
+    static let hover = ink.opacity(0.045)
+    static let selection = ink.opacity(0.075)
+    /// Switches and checkboxes: dark enough that their white knob or check shows in both appearances.
+    static let control = adaptive(light: hex(0x3F3F46), dark: hex(0x7C7C86))
+    static let danger = adaptive(light: hex(0xB4413C), dark: hex(0xE58A84))
+
+    static let cardRadius: CGFloat = 10
+    static let controlRadius: CGFloat = 8
 
     // MARK: - Semantic Status (high contrast in both light and dark appearances)
 
@@ -52,19 +57,17 @@ enum PinpointTheme {
         dark: NSColor(srgbRed: 0.95, green: 0.68, blue: 0.30, alpha: 1)
     )
 
-    // MARK: - Muted Pin Type Dots (subtle indicator inside monochrome pills)
-
-    static let polishDot = adaptive(
-        light: NSColor(srgbRed: 0.74, green: 0.46, blue: 0.12, alpha: 1),
-        dark: NSColor(srgbRed: 0.92, green: 0.68, blue: 0.34, alpha: 1)
-    )
-    static let ideaDot = adaptive(
-        light: NSColor(srgbRed: 0.24, green: 0.44, blue: 0.72, alpha: 1),
-        dark: NSColor(srgbRed: 0.52, green: 0.70, blue: 0.94, alpha: 1)
-    )
-
     private static func adaptive(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light })
+    }
+
+    private static func hex(_ value: Int) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat(value >> 16 & 0xFF) / 255,
+            green: CGFloat(value >> 8 & 0xFF) / 255,
+            blue: CGFloat(value & 0xFF) / 255,
+            alpha: 1
+        )
     }
 
     // MARK: - Formatters
@@ -96,29 +99,12 @@ enum PinpointTheme {
 }
 
 extension PinType {
-    /// Compact editorial label for muted pill selectors (`Bug · Polish · Idea`).
+    /// For chips and rows, where the full label is too long.
     var shortLabel: String {
         switch self {
         case .bug: "Bug"
         case .uxPolish: "Polish"
         case .idea: "Idea"
-        }
-    }
-
-    /// Subtle dot tint inside monochrome chips.
-    var dotColor: Color {
-        switch self {
-        case .bug: PinpointTheme.ember
-        case .uxPolish: PinpointTheme.polishDot
-        case .idea: PinpointTheme.ideaDot
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .bug: "ladybug.fill"
-        case .uxPolish: "paintbrush.pointed.fill"
-        case .idea: "lightbulb.fill"
         }
     }
 }
@@ -138,14 +124,12 @@ struct ShortcutBadge: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if keys.first?.isLetter == true {
-                Text(keys)
-            } else {
-                // SF Mono draws ⌘ and ⇧ wider than its own cell, so they overlap unless each key gets a slot.
-                ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
-                    Text(String(key)).frame(width: fontSize)
-                }
+            // SF Mono draws ⌘ and ⇧ wider than its own cell, so they overlap unless each symbol gets a slot.
+            let symbols = keys.prefix { !$0.isLetter && !$0.isNumber }
+            ForEach(Array(symbols.enumerated()), id: \.offset) { _, key in
+                Text(String(key)).frame(width: fontSize)
             }
+            Text(keys.dropFirst(symbols.count)).padding(.leading, symbols.isEmpty ? 0 : fontSize * 0.2)
         }
         .font(.system(size: fontSize, weight: .medium, design: .monospaced))
         .opacity(opacity)
@@ -153,21 +137,18 @@ struct ShortcutBadge: View {
     }
 }
 
-/// Understated keycap pill used in whisper guides and shortcut tables.
 struct KeycapPill: View {
     let keys: String
 
     init(_ keys: String) { self.keys = keys }
 
     var body: some View {
-        ShortcutBadge(keys, fontSize: 10.5, opacity: 0.85)
-            .padding(.horizontal, 6)
-            .frame(height: 20)
-            .background(PinpointTheme.mutedPill, in: .rect(cornerRadius: 5, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
-            }
+        ShortcutBadge(keys, fontSize: 11, opacity: 0.8)
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(PinpointTheme.selection, in: .rect(cornerRadius: 6, style: .continuous))
+            .accessibilityHidden(false)
+            .accessibilityLabel(keys)
     }
 }
 
@@ -404,80 +385,55 @@ struct LiveAudioWaveform: View {
     }
 }
 
-// MARK: - Muted Pin Type Selector
+// MARK: - Pin type
 
-/// Monochrome muted pill (`Bug · Polish · Idea`) shared by the quick composer and the review window.
+/// One choice of pin type, in the composer and the review window.
 struct TypeChip: View {
     let type: PinType
     let isSelected: Bool
     var onDarkSurface: Bool = false
     let action: () -> Void
 
-    @State private var isHovered = false
-
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(isSelected ? type.dotColor : mutedDotColor)
-                    .frame(width: 5.5, height: 5.5)
+        HoverReader { isHovered in
+            Button(action: action) {
                 Text(type.shortLabel)
-                    .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(labelColor)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(label(isHovered: isHovered))
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .background(fill(isHovered: isHovered), in: .rect(cornerRadius: 7, style: .continuous))
+                    .contentShape(.rect)
             }
-            .padding(.horizontal, 9)
-            .frame(height: 24)
-            .background(pillFill, in: .capsule)
-            .overlay {
-                Capsule().strokeBorder(pillBorder, lineWidth: 0.75)
-            }
-            .contentShape(.capsule)
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
         .accessibilityLabel(type.label)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private var mutedDotColor: Color {
-        onDarkSurface ? .white.opacity(0.28) : .primary.opacity(0.22)
+    private func label(isHovered: Bool) -> Color {
+        if onDarkSurface { return .white.opacity(isSelected ? 0.95 : isHovered ? 0.80 : 0.58) }
+        return isSelected || isHovered ? PinpointTheme.ink : PinpointTheme.inkSecondary
     }
 
-    private var labelColor: Color {
-        if onDarkSurface {
-            return isSelected ? .white.opacity(0.95) : .white.opacity(isHovered ? 0.78 : 0.56)
-        }
-        return isSelected ? .primary : .secondary
-    }
-
-    private var pillFill: Color {
-        if onDarkSurface {
-            if isSelected { return .white.opacity(0.13) }
-            return isHovered ? .white.opacity(0.07) : .white.opacity(0.03)
-        }
-        if isSelected { return PinpointTheme.mutedPillSelected }
-        return isHovered ? PinpointTheme.surfaceHover : PinpointTheme.surface
-    }
-
-    private var pillBorder: Color {
-        if onDarkSurface {
-            return isSelected ? .white.opacity(0.16) : .white.opacity(0.06)
-        }
-        return isSelected ? PinpointTheme.hairlineFocused.opacity(0.6) : PinpointTheme.hairline
+    private func fill(isHovered: Bool) -> Color {
+        if onDarkSurface { return .white.opacity(isSelected ? 0.14 : isHovered ? 0.06 : 0) }
+        return isSelected ? PinpointTheme.selection : isHovered ? PinpointTheme.hover : .clear
     }
 }
 
-// MARK: - Tactile Monochrome Button Styles
+// MARK: - Buttons
 
 /// Instant pressed feedback and no dimming when the window isn't key (the floating HUD never is).
 struct TactileButtonStyle: ButtonStyle {
     enum Prominence {
-        /// Clean monochrome hero action (inverted ink/surface).
+        /// The one main action: canvas on ink.
         case strong
-        /// Subtle translucent neutral button with whisper hairline border.
         case quiet
         /// Transparent until hovered.
         case ghost
+        /// A ghost that deletes.
+        case destructive
     }
 
     let prominence: Prominence
@@ -510,7 +466,7 @@ struct TactileButtonStyle: ButtonStyle {
                 .overlay {
                     if let stroke = border(isHovered: isHovered) {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(stroke, lineWidth: 0.75)
+                            .strokeBorder(stroke, lineWidth: 1)
                     }
                 }
                 .contentShape(.rect(cornerRadius: cornerRadius))
@@ -523,11 +479,15 @@ struct TactileButtonStyle: ButtonStyle {
     private func foreground(isHovered: Bool) -> Color {
         switch prominence {
         case .strong:
-            onDarkSurface ? Color(white: 0.08) : Color(nsColor: .windowBackgroundColor)
+            onDarkSurface ? Color(white: 0.08) : PinpointTheme.canvas
         case .quiet:
-            onDarkSurface ? .white.opacity(isHovered ? 0.96 : 0.80) : .primary
+            onDarkSurface ? .white.opacity(isHovered ? 0.96 : 0.80) : PinpointTheme.ink
         case .ghost:
-            onDarkSurface ? .white.opacity(isHovered ? 0.94 : 0.64) : (isHovered ? .primary : .secondary)
+            onDarkSurface
+                ? .white.opacity(isHovered ? 0.94 : 0.64)
+                : (isHovered ? PinpointTheme.ink : PinpointTheme.inkSecondary)
+        case .destructive:
+            PinpointTheme.danger
         }
     }
 
@@ -537,28 +497,30 @@ struct TactileButtonStyle: ButtonStyle {
             if onDarkSurface {
                 return .white.opacity(isPressed ? 0.84 : isHovered ? 0.98 : 0.92)
             }
-            return .primary.opacity(isPressed ? 0.82 : isHovered ? 0.89 : 0.96)
+            return PinpointTheme.ink.opacity(isPressed ? 0.80 : isHovered ? 0.88 : 1)
         case .quiet:
             if onDarkSurface {
                 return .white.opacity(isPressed ? 0.14 : isHovered ? 0.11 : 0.065)
             }
-            return .primary.opacity(isPressed ? 0.12 : isHovered ? 0.085 : 0.05)
+            return isPressed || isHovered ? PinpointTheme.selection : PinpointTheme.card
         case .ghost:
             if onDarkSurface {
                 return .white.opacity(isPressed ? 0.12 : isHovered ? 0.085 : 0)
             }
-            return .primary.opacity(isPressed ? 0.10 : isHovered ? 0.06 : 0)
+            return isPressed ? PinpointTheme.selection : isHovered ? PinpointTheme.hover : .clear
+        case .destructive:
+            return PinpointTheme.danger.opacity(isPressed ? 0.16 : isHovered ? 0.10 : 0)
         }
     }
 
     private func border(isHovered: Bool) -> Color? {
         switch prominence {
-        case .strong, .ghost:
+        case .strong, .ghost, .destructive:
             nil
         case .quiet:
             onDarkSurface
                 ? .white.opacity(isHovered ? 0.14 : 0.08)
-                : .primary.opacity(isHovered ? 0.12 : 0.075)
+                : PinpointTheme.divider
         }
     }
 }
@@ -570,10 +532,10 @@ struct IconButtonStyle: ButtonStyle {
         HoverReader { isHovered in
             configuration.label
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(isHovered ? .primary : .secondary)
+                .foregroundStyle(isHovered ? PinpointTheme.ink : PinpointTheme.inkSecondary)
                 .frame(width: size, height: size)
                 .background(
-                    .primary.opacity(configuration.isPressed ? 0.12 : isHovered ? 0.075 : 0),
+                    configuration.isPressed ? PinpointTheme.selection : isHovered ? PinpointTheme.hover : .clear,
                     in: .rect(cornerRadius: 6, style: .continuous)
                 )
                 .contentShape(.rect)
@@ -590,7 +552,30 @@ struct HoverReader<Content: View>: View {
     }
 }
 
-// MARK: - Window & Glass Primitives
+// MARK: - Windows
+
+/// A one point line between rows and regions.
+struct RowDivider: View {
+    var isVertical = false
+
+    var body: some View {
+        Rectangle()
+            .fill(PinpointTheme.divider)
+            .frame(width: isVertical ? 1 : nil, height: isVertical ? nil : 1)
+    }
+}
+
+struct InlineError: View {
+    let message: String
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 12))
+            .foregroundStyle(PinpointTheme.warning)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+}
 
 /// Behind-window glass that stays vibrant in windows that never become active.
 struct GlassBackground: NSViewRepresentable {
@@ -642,6 +627,23 @@ enum EditingShortcuts {
 }
 
 final class EditableWindow: NSWindow {
+    /// A window whose canvas runs up behind the traffic lights.
+    static func onCanvas(title: String, size: NSSize, minSize: NSSize, styleMask: NSWindow.StyleMask = []) -> EditableWindow {
+        let window = EditableWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: styleMask.union([.titled, .closable, .resizable, .fullSizeContentView]),
+            backing: .buffered,
+            defer: false
+        )
+        window.title = title
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.backgroundColor = NSColor(PinpointTheme.canvas)
+        window.contentMinSize = minSize
+        window.isReleasedWhenClosed = false
+        return window
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         super.performKeyEquivalent(with: event) || EditingShortcuts.perform(event, in: self)
     }

@@ -3,7 +3,7 @@ import Security
 
 public enum KeySource: String, Sendable {
     /// `keychainDenied`: nothing usable was found, and macOS refused to read the saved key.
-    case keychain, environment, doppler, keychainDenied, none
+    case keychain, environment, keychainDenied, none
 }
 
 /// Where the Linear key came from, or why there is none.
@@ -26,6 +26,24 @@ public enum LinearKeyResolution: Equatable, Sendable {
     }
 }
 
+/// What Settings shows about the key: where it is, and enough of it to recognize.
+public struct LinearKeyStatus: Equatable, Sendable {
+    public let source: KeySource
+    /// For example "lin_api_••••••••1a2b". Nil when there is no key.
+    public let maskedKey: String?
+
+    public init(_ resolution: LinearKeyResolution) {
+        source = resolution.source
+        maskedKey = resolution.key.map(Self.mask)
+    }
+
+    /// Keeps the last four characters, and nothing at all of a key too short to spare them.
+    static func mask(_ key: String) -> String {
+        let prefix = key.hasPrefix("lin_api_") ? "lin_api_" : ""
+        return prefix + "••••••••" + (key.count >= 20 ? String(key.suffix(4)) : "")
+    }
+}
+
 /// What a Keychain read returned.
 enum KeychainRead: Equatable {
     case found(String)
@@ -33,7 +51,7 @@ enum KeychainRead: Equatable {
     case missing
 }
 
-/// Stores the Linear API key in the login Keychain and resolves it from fallbacks.
+/// Stores the Linear API key in the login Keychain, with the environment as a fallback.
 public enum KeychainHelper {
     public static let defaultService = "com.videntic.pinpoint"
     public static let linearAccount = "LINEAR_API_KEY"
@@ -89,63 +107,19 @@ public enum KeychainHelper {
 
     // MARK: Resolution
 
-    /// Keychain, then the `LINEAR_API_KEY` environment variable, then Doppler if allowed. A denied Keychain read
-    /// stops there, so a different account's key is never used behind the user's back. Only ask Doppler on an
-    /// explicit user action: it runs a subprocess that can block for up to 4 seconds, so call off the main actor.
-    public static func resolveLinearAPIKey(allowDoppler: Bool = false) -> LinearKeyResolution {
-        resolve(
-            keychain: { readLinearAPIKey() },
-            environment: ProcessInfo.processInfo.environment,
-            doppler: allowDoppler ? { readFromDoppler() } : nil
-        )
+    /// Keychain, then the `LINEAR_API_KEY` environment variable. A denied Keychain read stops there, so a different
+    /// account's key is never used behind the user's back. The Keychain can block on a prompt; call off the main actor.
+    public static func resolveLinearAPIKey() -> LinearKeyResolution {
+        resolve(keychain: { readLinearAPIKey() }, environment: ProcessInfo.processInfo.environment)
     }
 
-    /// Where the key would come from, for Settings.
-    public static func linearKeySource(allowDoppler: Bool = false) -> KeySource {
-        resolveLinearAPIKey(allowDoppler: allowDoppler).source
-    }
-
-    static func resolve(
-        keychain: () -> KeychainRead,
-        environment: [String: String],
-        doppler: (() -> String?)?
-    ) -> LinearKeyResolution {
+    static func resolve(keychain: () -> KeychainRead, environment: [String: String]) -> LinearKeyResolution {
         switch keychain() {
         case .found(let key): return .found(key: key, source: .keychain)
         case .denied: return .denied
         case .missing: break
         }
-        if let key = trimmed(environment[linearAccount]) { return .found(key: key, source: .environment) }
-        if let key = trimmed(doppler?()) { return .found(key: key, source: .doppler) }
-        return .missing
-    }
-
-    private static func readFromDoppler() -> String? {
-        let candidates = ["/opt/homebrew/bin/doppler", "/usr/local/bin/doppler"]
-        guard let path = candidates.first(where: FileManager.default.isExecutableFile) else { return nil }
-        return output(of: path, ["secrets", "get", linearAccount, "--plain"], timeout: 4)
-    }
-
-    /// Stdout of a short command, or nil if it fails or outlives `timeout`.
-    /// Only for output smaller than a pipe buffer (64 KB), which is read after exit.
-    static func output(of executable: String, _ arguments: [String], timeout: TimeInterval) -> String? {
-        let process = Process()
-        let stdout = Pipe()
-        let exited = DispatchSemaphore(value: 0)
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = stdout
-        process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { _ in exited.signal() }
-        guard (try? process.run()) != nil else { return nil }
-        guard exited.wait(timeout: .now() + timeout) == .success else {
-            kill(process.processIdentifier, SIGKILL)
-            return nil
-        }
-        guard process.terminationStatus == 0 else { return nil }
-        return String(data: stdout.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+        return trimmed(environment[linearAccount]).map { .found(key: $0, source: .environment) } ?? .missing
     }
 
     private static func trimmed(_ key: String?) -> String? {

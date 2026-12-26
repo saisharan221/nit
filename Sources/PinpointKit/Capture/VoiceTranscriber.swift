@@ -27,6 +27,8 @@ public final class VoiceTranscriber: VoiceTranscribing {
     private var engineObservation: MainActorCleanup?
     private var dictation = DictationBuffer()
     private var ownership = RecordingOwnership()
+    /// Set while a pin waits for Apple's recognizer to finish the words it already has.
+    private let finalResult = FinalResultWaiter()
 
     /// Bumped by `start()` and `stop()`, so a start that was waiting on a permission prompt can tell it was superseded.
     private var attempt = 0
@@ -41,6 +43,8 @@ public final class VoiceTranscriber: VoiceTranscribing {
     private static let wordLimit = 600
     private static let maxQuickFailures = 3
     private static let tailTimeout: Duration = .seconds(2)
+    /// How long a pin waits for Apple's recognizer to finish the last words before saving without them.
+    static let speechFlushTimeout: Duration = .milliseconds(1500)
     nonisolated static let onDeviceUnavailable = "On-device speech recognition isn't available for this language in macOS Settings."
     static let contextualStrings = [
         "Videntic", "Sira", "Pinpoint", "GitHub", "Linear", "T3", "MCP", "API", "modal", "dropdown", "sidebar",
@@ -114,9 +118,17 @@ public final class VoiceTranscriber: VoiceTranscribing {
         }
     }
 
-    /// Whisper decodes about once a second; this reads what was said since, for a pin about to be saved.
+    /// Whisper decodes about once a second; this reads what was said since, for a pin about to be saved. Apple's
+    /// recognizer revises its last words until the audio ends, so a dictation the pin owns is ended and its final
+    /// result awaited, also when the user just stopped it. Live narration keeps running, since it outlives the pin.
     public func finishPendingSpeech() async {
-        await whisper?.flush(timeout: Self.tailTimeout)
+        if let whisper { return await whisper.flush(timeout: Self.tailTimeout) }
+        guard !isContinuous, let task else { return }
+        await finalResult.wait(upTo: Self.speechFlushTimeout) { [sink, request] in
+            sink?.route(to: nil)
+            request?.endAudio()
+            task.finish()
+        }
     }
 
     public func recentTranscript(within seconds: TimeInterval) -> String {
@@ -130,6 +142,21 @@ public final class VoiceTranscriber: VoiceTranscribing {
         }
         dictation.clear()
         transcript = ""
+    }
+
+    public func discardTranscript() {
+        whisper?.discard()
+        dictation = DictationBuffer(wordLimit: Self.wordLimit)
+        transcript = ""
+        guard whisper == nil, task != nil else { return }
+        // Apple's recognizer re-reads its current utterance, and delivers late words after a stop; neither may come
+        // back. A recording that carries on gets a fresh request.
+        task?.cancel()
+        task = nil
+        if isRecording, let recognizer, sink != nil {
+            attempt += 1
+            recognize(connectRequest(), with: recognizer, attempt: attempt)
+        }
     }
 
     // MARK: Permissions
@@ -175,7 +202,8 @@ public final class VoiceTranscriber: VoiceTranscribing {
             throw PinpointError.voiceUnavailable("no microphone was found.")
         }
         let id = recording
-        let store = AudioBufferStore()
+        // Apple's recognizer reads the audio itself; only Whisper needs the samples kept.
+        let store = runner == nil ? nil : AudioBufferStore()
         let sink = AudioTapSink(inputFormat: format, store: store, onLevel: Self.levelHandler { [weak self] level in
             guard let self, self.recording == id, self.isRecording else { return }
             self.levelMeter.receive(level)
@@ -193,7 +221,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
         isContinuous = continuous
         isRecording = true
         usesLocalWhisper = runner != nil
-        if let runner {
+        if let runner, let store {
             activeAttempt = attempt
             let live = WhisperLiveTranscription(store: store, runner: runner) { [weak self] update in
                 guard let self, self.recording == id else { return }
@@ -266,13 +294,16 @@ public final class VoiceTranscriber: VoiceTranscribing {
         return true
     }
 
-    /// The engine stops itself when the audio device changes, e.g. when headphones disconnect.
+    /// The engine stops itself when the audio device changes, e.g. when headphones disconnect. Tearing an engine
+    /// down while it is still delivering this notification can deadlock, so the stop happens on a later turn.
     private func observeInterruptions(of engine: AVAudioEngine) {
+        let id = ObjectIdentifier(engine)
         nonisolated(unsafe) let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.isRecording, self.engine?.isRunning != true else { return }
+            Task { @MainActor [weak self] in
+                guard let self, let engine = self.engine, ObjectIdentifier(engine) == id, self.isRecording, !engine.isRunning
+                else { return }
                 self.stop()
                 self.errorMessage = "The microphone changed. Start dictation again."
             }
@@ -281,6 +312,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
     }
 
     private func releaseAudio() {
+        finalResult.resolve()
         engineObservation = nil
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
@@ -304,8 +336,12 @@ public final class VoiceTranscriber: VoiceTranscribing {
         case .text(let text, let endsUtterance, let isFinal):
             dictation.update(text, endsUtterance: endsUtterance)
             transcript = dictation.text
-            if isFinal, !continueRecognition() { finishTask() }
+            guard isFinal else { return }
+            // The pin asked for these last words and is about to close; recording ends with them.
+            if finalResult.isWaiting { return finishTask() }
+            if !continueRecognition() { finishTask() }
         case .failed(let message):
+            if finalResult.isWaiting { return finishTask() }
             if continueRecognition() { return }
             // Stopping in silence also reports an error, which isn't worth showing.
             if isRecording { errorMessage = "Dictation stopped: \(message)" }
@@ -317,6 +353,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
         stop()
         task = nil
         recognizer = nil
+        finalResult.resolve()
     }
 
     // Built outside the main actor because audio and speech frameworks call these on their own threads, where a
@@ -371,6 +408,45 @@ struct RecordingOwnership {
 
     mutating func end() {
         current = nil
+    }
+}
+
+/// Waits for a recognizer's final result after its audio ends, up to a timeout, so the last words of a dictation
+/// aren't cut off by saving too early.
+@MainActor
+final class FinalResultWaiter {
+    private var waiters: [UUID: AsyncStream<Bool>.Continuation] = [:]
+
+    var isWaiting: Bool { !waiters.isEmpty }
+
+    /// Runs `endAudio`, then returns true once `resolve()` is called, or false after `timeout`.
+    @discardableResult
+    func wait(upTo timeout: Duration, after endAudio: () -> Void) async -> Bool {
+        let id = UUID()
+        let (result, continuation) = AsyncStream.makeStream(of: Bool.self)
+        waiters[id] = continuation
+        endAudio()
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            continuation.yield(false)
+            continuation.finish()
+        }
+        defer {
+            timer.cancel()
+            waiters[id] = nil
+        }
+        for await arrived in result { return arrived }
+        return false
+    }
+
+    /// The final result arrived, or there won't be one.
+    func resolve() {
+        let pending = waiters.values
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.yield(true)
+            waiter.finish()
+        }
     }
 }
 

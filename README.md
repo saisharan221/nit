@@ -1,7 +1,7 @@
 # Pinpoint
 
 A featherweight macOS menubar app for QA. Browse normally, pin what looks wrong, and hand the whole session to an agent
-or Linear with screenshots, notes and repro steps attached. macOS 14+, Apple silicon, no third-party dependencies.
+or Linear with screenshots, notes and repro steps attached. macOS 14+, Apple silicon.
 
 ## Install locally
 
@@ -20,18 +20,24 @@ of sending audio to Apple. Local builds are ad-hoc signed, so macOS may ask for 
 | `⌘⇧R` | Start or end a session |
 | `⌘⇧P` | Freeze the screen, drag one or more numbered boxes, type or dictate a note |
 | `⌘⇧E` | End the session and review every pin |
+| `⌘⇧V` | Turn Live Voice on or off |
 
-`⌘⇧P` and `⌘⇧E` belong to Pinpoint only while a session is live; when idle, use **Quick Pin** in the menubar.
+Change any of them in **Settings → Shortcuts**. All but the first belong to Pinpoint only while a session is live; when
+idle, use **Quick Pin** in the menubar.
 
 Turn on **Live Voice** in the floating pill to narrate while you browse. Your next pin starts with what you just said and
 keeps listening while you draw. "It should…" becomes the expected behavior, and your exact words are kept alongside.
 
-From review, **Copy for T3** puts the Markdown brief on your clipboard, or ship the selected pins to Linear.
+From review, **Copy Brief** puts the Markdown brief on your clipboard, or ship the selected pins to Linear.
 Sessions live in `~/.pinpoint/sessions/` and never leave your Mac unless you export them.
 
-## Connect T3 Code (MCP)
+## Connect your AI app
 
-Add a stdio server; there is no daemon, and the app doesn't need to be open:
+Open **Settings → AI Apps** and click **Connect** next to Claude Desktop, Claude Code, Cursor, Codex, Windsurf, VS Code or
+Gemini CLI. Pinpoint adds itself to that app's config, leaves everything else in the file alone, and installs a small skill
+that tells agents when to use it. **Disconnect** undoes it. Restart the app if Pinpoint doesn't show up.
+
+For any other MCP app, **Copy Config** gives you the stdio server; there is no daemon, and Pinpoint doesn't need to be open:
 
 ```json
 { "mcpServers": { "pinpoint": { "command": "/Applications/Pinpoint.app/Contents/MacOS/Pinpoint", "args": ["--mcp"] } } }
@@ -43,9 +49,9 @@ Then ask an agent to "fix the bugs in my latest Pinpoint session". Tools: `pinpo
 
 ## Connect Linear
 
-Paste a personal API key (Linear → Settings → Security & access) into Pinpoint's Settings; it is stored in your Keychain.
-Without one, Pinpoint falls back to `LINEAR_API_KEY`, then Doppler, which it runs only when you click **Detect via
-Doppler** or ship with no other key. The default team is `VID`.
+In **Settings → Linear**, click **Get Key ↗**, create a personal API key and paste it in; it is stored in your Keychain.
+Without one, Pinpoint uses `LINEAR_API_KEY` from its environment. Leave the team key empty if your workspace has one team;
+with several, enter the one to file into.
 
 ## Release a DMG to the team
 

@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
@@ -370,17 +371,131 @@ public struct SessionSummary: Codable, Identifiable, Equatable, Sendable {
 }
 
 public struct PinpointSettings: Codable, Equatable, Sendable {
-    public var linearTeamKey = "VID"
+    /// Empty picks the workspace's only team.
+    public var linearTeamKey = ""
     public var maxUnpinnedKeyframes = 30
     public var keyframeMinIntervalSeconds = 2.5
     public var maxKeyframeWidth = 1280
     public var jpegQuality = 0.55
     public var groupLinearIssues = false
-    /// Pressing ⌘⇧P starts listening right away, so the note fills in while you drag.
+    /// Pinning starts listening right away, so the note fills in while you drag.
     public var autoListenOnPin = true
     public var whisperModel = WhisperModelVariant.accurate
+    /// The user removed the local model, so dictation must not download it again on its own.
+    public var whisperModelRemoved = false
+    public var hotKeys = HotKeyBindings()
 
     public init() {}
+
+    /// By hand so settings saved by an older version load, with defaults for whatever they lack.
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = Self()
+        linearTeamKey = try values.decodeIfPresent(String.self, forKey: .linearTeamKey) ?? defaults.linearTeamKey
+        maxUnpinnedKeyframes = try values.decodeIfPresent(Int.self, forKey: .maxUnpinnedKeyframes)
+            ?? defaults.maxUnpinnedKeyframes
+        keyframeMinIntervalSeconds = try values.decodeIfPresent(Double.self, forKey: .keyframeMinIntervalSeconds)
+            ?? defaults.keyframeMinIntervalSeconds
+        maxKeyframeWidth = try values.decodeIfPresent(Int.self, forKey: .maxKeyframeWidth) ?? defaults.maxKeyframeWidth
+        jpegQuality = try values.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? defaults.jpegQuality
+        groupLinearIssues = try values.decodeIfPresent(Bool.self, forKey: .groupLinearIssues) ?? defaults.groupLinearIssues
+        autoListenOnPin = try values.decodeIfPresent(Bool.self, forKey: .autoListenOnPin) ?? defaults.autoListenOnPin
+        whisperModel = try values.decodeIfPresent(WhisperModelVariant.self, forKey: .whisperModel) ?? defaults.whisperModel
+        whisperModelRemoved = try values.decodeIfPresent(Bool.self, forKey: .whisperModelRemoved)
+            ?? defaults.whisperModelRemoved
+        hotKeys = try values.decodeIfPresent(HotKeyBindings.self, forKey: .hotKeys) ?? defaults.hotKeys
+    }
+}
+
+/// A global shortcut: a physical key plus Carbon modifier flags.
+public struct HotKeyBinding: Codable, Equatable, Sendable {
+    public let keyCode: UInt32
+    public let modifiers: UInt32
+    /// What the key types on the user's own layout, for display only.
+    public let key: String
+
+    public init(keyCode: UInt32, modifiers: UInt32, key: String) {
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+        self.key = key
+    }
+
+    /// ⌘, ⌥ or ⌃ is required: anything less would swallow ordinary typing in every app.
+    public var isValid: Bool { !key.isEmpty && modifiers & UInt32(cmdKey | optionKey | controlKey) != 0 }
+
+    /// For example "⌘⇧R".
+    public var displayString: String {
+        let symbols = [(controlKey, "⌃"), (optionKey, "⌥"), (cmdKey, "⌘"), (shiftKey, "⇧")]
+        return symbols.filter { modifiers & UInt32($0.0) != 0 }.map(\.1).joined() + key
+    }
+
+    /// Whether both are the same keys to press; the label doesn't matter.
+    func matches(_ other: HotKeyBinding) -> Bool { keyCode == other.keyCode && modifiers == other.modifiers }
+}
+
+/// The user's shortcut for every action.
+public struct HotKeyBindings: Codable, Equatable, Sendable {
+    public var toggleSession = commandShift(kVK_ANSI_R, "R")
+    public var pinIssue = commandShift(kVK_ANSI_P, "P")
+    public var endSession = commandShift(kVK_ANSI_E, "E")
+    public var toggleVoice = commandShift(kVK_ANSI_V, "V")
+
+    public init() {}
+
+    /// A missing, unreadable or modifier-less shortcut falls back to its default instead of losing every setting.
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func binding(_ key: CodingKeys, default fallback: HotKeyBinding) -> HotKeyBinding {
+            guard let saved = try? values.decodeIfPresent(HotKeyBinding.self, forKey: key), saved.isValid else { return fallback }
+            return saved
+        }
+        toggleSession = binding(.toggleSession, default: toggleSession)
+        pinIssue = binding(.pinIssue, default: pinIssue)
+        endSession = binding(.endSession, default: endSession)
+        toggleVoice = binding(.toggleVoice, default: toggleVoice)
+    }
+
+    public subscript(action: HotKeyAction) -> HotKeyBinding {
+        get { self[keyPath: Self.keyPath(action)] }
+        set { self[keyPath: Self.keyPath(action)] = newValue }
+    }
+
+    /// The other action already using these keys.
+    public func conflict(for binding: HotKeyBinding, assigning action: HotKeyAction) -> HotKeyAction? {
+        HotKeyAction.allCases.first { $0 != action && self[$0].matches(binding) }
+    }
+
+    public var customizedCount: Int {
+        let defaults = HotKeyBindings()
+        return HotKeyAction.allCases.count { !self[$0].matches(defaults[$0]) }
+    }
+
+    private static func keyPath(_ action: HotKeyAction) -> WritableKeyPath<Self, HotKeyBinding> {
+        switch action {
+        case .toggleSession: \.toggleSession
+        case .pinIssue: \.pinIssue
+        case .endSession: \.endSession
+        case .toggleVoice: \.toggleVoice
+        }
+    }
+
+    private static func commandShift(_ keyCode: Int, _ key: String) -> HotKeyBinding {
+        HotKeyBinding(keyCode: UInt32(keyCode), modifiers: UInt32(cmdKey | shiftKey), key: key)
+    }
+}
+
+public enum HotKeyAction: Sendable, CaseIterable {
+    case toggleSession, pinIssue, endSession, toggleVoice
+
+    /// For settings and conflict messages.
+    public var label: String {
+        switch self {
+        case .toggleSession: "Start or end session"
+        case .pinIssue: "Pin issue"
+        case .endSession: "End and review"
+        case .toggleVoice: "Toggle voice"
+        }
+    }
 }
 
 /// Local Whisper models, run on the Neural Engine. Downloaded once into `~/.pinpoint/models`.

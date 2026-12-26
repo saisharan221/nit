@@ -90,6 +90,7 @@ public final class EventTracker: EventTracking {
                 kind: event.type == .rightMouseDown ? .rightClick : .click,
                 canInspect: AXIsProcessTrusted() && !isSecureInput,
                 isSecureInput: isSecureInput,
+                frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                 at: Date()
             ))
         }
@@ -250,7 +251,10 @@ public final class EventTracker: EventTracking {
     private enum Signal: Sendable {
         case started(TrackedApp)
         case activated(TrackedApp, Date)
-        case clicked(app: TrackedApp?, location: CGPoint, kind: ActionKind, canInspect: Bool, isSecureInput: Bool, at: Date)
+        case clicked(
+            app: TrackedApp?, location: CGPoint, kind: ActionKind, canInspect: Bool, isSecureInput: Bool,
+            frontmostBundleID: String?, at: Date
+        )
     }
 
     private func process(_ signal: Signal) async {
@@ -269,7 +273,7 @@ public final class EventTracker: EventTracking {
             if let bundleID = app.bundleID, let currentURL { lastURLs[bundleID] = currentURL }
             record(.appSwitch, appName: app.name, windowTitle: windowTitle, url: currentURL, at: date)
 
-        case .clicked(let activeApp, let location, let kind, let canInspect, let isSecureInput, let date):
+        case .clicked(let activeApp, let location, let kind, let canInspect, let isSecureInput, let frontmost, let date):
             async let activeURL = readURL(of: activeApp)
             let element = canInspect ? await ElementInspector.element(at: location) : nil
             // The Dock, menu bar extras and background windows take clicks without being the active app.
@@ -278,12 +282,19 @@ public final class EventTracker: EventTracking {
                 return
             }
             let clickedApp = clickedProcess.flatMap(TrackedApp.init)
-            guard let app = clickedApp ?? activeApp else { return }
+            guard let app = Self.clickTarget(clicked: clickedApp, active: activeApp, frontmostBundleID: frontmost) else { return }
             let title = await Self.windowTitle(pid: app.pid)
             let url = await app == activeApp ? activeURL : readURL(of: app)
             guard !Task.isCancelled else { return }
             recordClick(kind, in: app, windowTitle: title, url: url, element: element, at: date, isSecureInput: isSecureInput)
         }
+    }
+
+    /// The app a click belongs to. When the clicked element is unknown, as it always is during Secure Input, a system
+    /// dialog in front means the click answered that dialog, not the app under test.
+    static func clickTarget(clicked: TrackedApp?, active: TrackedApp?, frontmostBundleID: String?) -> TrackedApp? {
+        if let clicked { return clicked }
+        return TrackedApp.systemDialogBundleIDs.contains(frontmostBundleID ?? "") ? nil : active
     }
 
     /// A click on a sensitive field or during Secure Input triggers no background screenshot, not even through a

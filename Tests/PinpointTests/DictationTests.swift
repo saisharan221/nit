@@ -44,6 +44,7 @@ private final class FakeVoice: VoiceTranscribing {
     func finishPendingSpeech() async {}
     func recentTranscript(within seconds: TimeInterval) -> String { transcript }
     func clearTranscript() { transcript = "" }
+    func discardTranscript() { transcript = "" }
 }
 
 private func tone(seconds: Double, amplitude: Float, sampleRate: Int = AudioBufferStore.sampleRate) -> [Float] {
@@ -278,7 +279,7 @@ private final class LevelLog: @unchecked Sendable {
 
 @MainActor
 @Suite struct WhisperModelFileTests {
-    @Test func keepsEverythingUnderPinpointModels() throws {
+    @Test func keepsEverythingUnderPinpointModels() async throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }
         let folder = WhisperModelManager.modelFolder(.accurate, in: base)
@@ -294,7 +295,7 @@ private final class LevelLog: @unchecked Sendable {
         try Data().write(to: folder.appendingPathComponent(".pinpoint-complete"))
         #expect(model.isDownloaded)
 
-        model.remove()
+        await model.remove()
         #expect(!FileManager.default.fileExists(atPath: folder.path))
         #expect(model.status == .notDownloaded)
     }
