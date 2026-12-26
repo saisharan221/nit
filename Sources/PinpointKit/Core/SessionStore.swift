@@ -1,0 +1,315 @@
+import Foundation
+
+/// Sole owner of `~/.pinpoint/`. Disk is the only source of truth: every mutation loads, changes and atomically
+/// rewrites `session.json`, so a crash loses nothing and the separate `--mcp` process always reads current data.
+public actor SessionStore {
+    public static let defaultBaseURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".pinpoint", isDirectory: true)
+
+    public nonisolated let baseURL: URL
+    private var maxUnpinnedKeyframes: Int
+    private let fileManager = FileManager.default
+
+    private static let bundleName = "bundle.md"
+    private nonisolated var sessionsURL: URL { baseURL.appendingPathComponent("sessions", isDirectory: true) }
+    private nonisolated var latestJSONURL: URL { baseURL.appendingPathComponent("latest.json") }
+    private nonisolated var latestMarkdownURL: URL { baseURL.appendingPathComponent("latest.md") }
+
+    public init(
+        baseURL: URL = SessionStore.defaultBaseURL,
+        maxUnpinnedKeyframes: Int = PinpointSettings().maxUnpinnedKeyframes
+    ) {
+        self.baseURL = baseURL
+        self.maxUnpinnedKeyframes = max(1, maxUnpinnedKeyframes)
+    }
+
+    public func setMaxUnpinnedKeyframes(_ count: Int) {
+        maxUnpinnedKeyframes = max(1, count)
+    }
+
+    /// Resolve any model `relativePath` with `directory(for: id).appendingPathComponent(path)`.
+    public nonisolated func directory(for sessionID: String) -> URL {
+        sessionsURL.appendingPathComponent(sessionID, isDirectory: true)
+    }
+
+    // MARK: Recording
+
+    public func createSession(startedAt: Date = Date()) throws -> QASession {
+        let session = QASession(id: Self.makeID(for: startedAt), startedAt: startedAt)
+        let directory = directory(for: session.id)
+        try storage {
+            for folder in ["keyframes", "pins"] {
+                // Owner-only: sessions contain screenshots.
+                try fileManager.createDirectory(
+                    at: directory.appendingPathComponent(folder),
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            }
+        }
+        try write(session)
+        return session
+    }
+
+    /// Saves a keyframe, then evicts the oldest unpinned keyframes beyond the cap.
+    @discardableResult
+    public func saveKeyframe(_ frame: CapturedFrame, sessionID: String) throws -> KeyframeRef {
+        var session = try loadSession(id: sessionID)
+        let directory = directory(for: sessionID)
+        let number = (session.keyframes.compactMap { Self.fileNumber(in: $0.relativePath) }.max() ?? 0) + 1
+        let keyframe = KeyframeRef(
+            timestamp: frame.capturedAt,
+            relativePath: String(format: "keyframes/kf-%03d.jpg", number),
+            appName: frame.appName,
+            url: frame.url,
+            byteSize: frame.jpegData.count
+        )
+        try write(frame.jpegData, to: directory.appendingPathComponent(keyframe.relativePath))
+        session.keyframes.append(keyframe)
+
+        let evicted = session.keyframes.filter { !$0.isPinned }.dropLast(maxUnpinnedKeyframes)
+        let evictedIDs = Set(evicted.map(\.id))
+        session.keyframes.removeAll { evictedIDs.contains($0.id) }
+        try write(session)
+        for old in evicted {
+            try? fileManager.removeItem(at: directory.appendingPathComponent(old.relativePath))
+        }
+        return keyframe
+    }
+
+    /// Persists a pin and its PNGs, assigning `index` and asset paths. Keeps the caller's `beforeKeyframePath` if it
+    /// still exists, else uses the last keyframe taken at or before `pin.createdAt`; either way it is exempt from eviction.
+    @discardableResult
+    public func addPin(
+        _ pin: PinItem,
+        annotatedPNG: Data?,
+        croppedPNG: Data?,
+        sessionID: String
+    ) throws -> PinItem {
+        var session = try loadSession(id: sessionID)
+        let directory = directory(for: sessionID)
+        var pin = pin
+        pin.index = (session.pins.map(\.index).max() ?? 0) + 1
+
+        func save(_ png: Data?, _ suffix: String) throws -> String? {
+            guard let png else { return nil }
+            let path = String(format: "pins/pin-%03d-%@.png", pin.index, suffix)
+            try write(png, to: directory.appendingPathComponent(path))
+            return path
+        }
+        pin.annotatedImagePath = try save(annotatedPNG, "annotated")
+        pin.croppedImagePath = try save(croppedPNG, "crop")
+
+        let before = session.keyframes.firstIndex { $0.relativePath == pin.beforeKeyframePath }
+            ?? session.keyframes.lastIndex { $0.timestamp <= pin.createdAt }
+        pin.beforeKeyframePath = before.map { session.keyframes[$0].relativePath }
+        if let before { session.keyframes[before].isPinned = true }
+
+        session.pins.append(pin)
+        try write(session)
+        return pin
+    }
+
+    // MARK: Editing
+
+    /// Atomic read-modify-write for anything without a dedicated method, e.g. `recentEvents` or Linear links.
+    @discardableResult
+    public func updateSession(
+        _ id: String,
+        _ mutate: @Sendable (inout QASession) throws -> Void
+    ) throws -> QASession {
+        var session = try loadSession(id: id)
+        try mutate(&session)
+        try write(session)
+        return session
+    }
+
+    /// Replaces the stored pin with the same `id`; no-op if it was removed.
+    @discardableResult
+    public func updatePin(_ pin: PinItem, sessionID: String) throws -> QASession {
+        try updateSession(sessionID) { session in
+            guard let index = session.pins.firstIndex(where: { $0.id == pin.id }) else { return }
+            session.pins[index] = pin
+        }
+    }
+
+    /// Removes a pin and its PNGs. Other pins keep their indexes.
+    @discardableResult
+    public func removePin(id: UUID, sessionID: String) throws -> QASession {
+        let removed = try loadSession(id: sessionID).pins.first { $0.id == id }
+        let session = try updateSession(sessionID) { $0.pins.removeAll { $0.id == id } }
+        for path in [removed?.annotatedImagePath, removed?.croppedImagePath].compactMap(\.self) {
+            try? fileManager.removeItem(at: directory(for: sessionID).appendingPathComponent(path))
+        }
+        return session
+    }
+
+    // MARK: Finalizing
+
+    /// Ends the session, writes `bundle.md`, and refreshes `latest.json` / `latest.md`. Safe to call again after review
+    /// edits: the original end time is kept, and an older session never displaces a newer one as latest.
+    /// `markdown` receives the ended session and its absolute directory.
+    @discardableResult
+    public func finalizeSession(
+        id: String,
+        endedAt: Date = Date(),
+        markdown: @Sendable (QASession, URL) throws -> String
+    ) throws -> QASession {
+        var session = try loadSession(id: id)
+        session.endedAt = session.endedAt ?? endedAt
+        session.bundleMarkdownPath = Self.bundleName
+        let directory = directory(for: id)
+        let bundle = Data(try markdown(session, directory).utf8)
+        try write(bundle, to: directory.appendingPathComponent(Self.bundleName))
+        try write(session)
+
+        if let latest = try? latestSession(), latest.startedAt > session.startedAt { return session }
+        try writeLatest(session, bundle: bundle)
+        return session
+    }
+
+    // MARK: Reading
+
+    public func loadSession(id: String) throws -> QASession {
+        let url = try validatedDirectory(for: id).appendingPathComponent("session.json")
+        guard fileManager.fileExists(atPath: url.path) else { throw PinpointError.sessionNotFound(id) }
+        return try storage { try JSONDecoder.pinpoint.decode(QASession.self, from: Data(contentsOf: url)) }
+    }
+
+    /// The newest finalized session, or nil if there is none.
+    public func latestSession() throws -> QASession? {
+        guard let data = try? Data(contentsOf: latestJSONURL),
+              let summary = try? JSONDecoder.pinpoint.decode(SessionSummary.self, from: data),
+              let session = try? loadSession(id: summary.id)
+        else { return newestFinalizedSession() }
+        return session
+    }
+
+    public func latestMarkdown() -> String? {
+        try? String(contentsOf: latestMarkdownURL, encoding: .utf8)
+    }
+
+    /// Newest first, including a live session (`endedAt == nil`). Unreadable sessions are skipped.
+    public func listSessions(limit: Int = 10) -> [SessionSummary] {
+        sessionIDs().lazy
+            .compactMap { try? self.loadSession(id: $0) }
+            .prefix(max(0, limit))
+            .map(summary)
+    }
+
+    public func totalDiskUsage() -> Int {
+        Self.size(of: baseURL)
+    }
+
+    // MARK: Deleting
+
+    public func deleteSession(id: String) throws {
+        let directory = try validatedDirectory(for: id)
+        guard fileManager.fileExists(atPath: directory.path) else { throw PinpointError.sessionNotFound(id) }
+        try storage { try fileManager.removeItem(at: directory) }
+        try repairLatest()
+    }
+
+    /// Deletes sessions started before `cutoff`, returning how many. Pass the live session as `activeSessionID`.
+    @discardableResult
+    public func pruneSessions(olderThan cutoff: Date, activeSessionID: String? = nil) throws -> Int {
+        let expired = sessionIDs().filter { id in
+            guard id != activeSessionID else { return false }
+            return startDate(ofSession: id) < cutoff
+        }
+        for id in expired { try deleteSession(id: id) }
+        return expired.count
+    }
+
+    // MARK: - Private
+
+    /// Points `latest.*` at the newest remaining session after a deletion.
+    private func repairLatest() throws {
+        guard let session = try latestSession() else {
+            try? fileManager.removeItem(at: latestJSONURL)
+            try? fileManager.removeItem(at: latestMarkdownURL)
+            return
+        }
+        let bundleURL = directory(for: session.id).appendingPathComponent(Self.bundleName)
+        try writeLatest(session, bundle: storage { try Data(contentsOf: bundleURL) })
+    }
+
+    private func writeLatest(_ session: QASession, bundle: Data) throws {
+        try write(bundle, to: latestMarkdownURL)
+        try write(storage { try JSONEncoder.pinpoint.encode(summary(session)) }, to: latestJSONURL)
+    }
+
+    private func newestFinalizedSession() -> QASession? {
+        sessionIDs().lazy
+            .compactMap { try? self.loadSession(id: $0) }
+            .first { $0.bundleMarkdownPath != nil }
+    }
+
+    /// Newest first; IDs start with a sortable timestamp.
+    private func sessionIDs() -> [String] {
+        ((try? fileManager.contentsOfDirectory(atPath: sessionsURL.path)) ?? [])
+            .filter(Self.isValidID)
+            .sorted(by: >)
+    }
+
+    private func startDate(ofSession id: String) -> Date {
+        if let session = try? loadSession(id: id) { return session.startedAt }
+        // Corrupt session: fall back to file dates so it can still be pruned.
+        let attributes = try? fileManager.attributesOfItem(atPath: directory(for: id).path)
+        return attributes?[.modificationDate] as? Date ?? .distantFuture
+    }
+
+    private func summary(_ session: QASession) -> SessionSummary {
+        let directory = directory(for: session.id)
+        return SessionSummary(session: session, directory: directory, totalBytes: Self.size(of: directory))
+    }
+
+    private func write(_ session: QASession) throws {
+        let data = try storage { try JSONEncoder.pinpoint.encode(session) }
+        try write(data, to: validatedDirectory(for: session.id).appendingPathComponent("session.json"))
+    }
+
+    private func write(_ data: Data, to url: URL) throws {
+        try storage { try data.write(to: url, options: .atomic) }
+    }
+
+    private func storage<T>(_ body: () throws -> T) throws -> T {
+        do { return try body() } catch { throw PinpointError.storageFailed(error.localizedDescription) }
+    }
+
+    /// IDs arrive from MCP clients and the CLI, so reject anything that could escape `sessions/`.
+    private func validatedDirectory(for id: String) throws -> URL {
+        guard Self.isValidID(id) else { throw PinpointError.sessionNotFound(id) }
+        return directory(for: id)
+    }
+
+    private static func isValidID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.allSatisfy { byte in
+            switch byte {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"),
+                 UInt8(ascii: "a")...UInt8(ascii: "z"),
+                 UInt8(ascii: "A")...UInt8(ascii: "Z"),
+                 UInt8(ascii: "-"): true
+            default: false
+            }
+        }
+    }
+
+    private static func makeID(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return "\(formatter.string(from: date))-\(UUID().uuidString.prefix(6).lowercased())"
+    }
+
+    private static func fileNumber(in path: String) -> Int? {
+        Int(path.filter(\.isNumber))
+    }
+
+    private static func size(of directory: URL) -> Int {
+        let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.fileSizeKey])
+        return files?.reduce(0) { total, file in
+            total + ((try? (file as? URL)?.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        } ?? 0
+    }
+}

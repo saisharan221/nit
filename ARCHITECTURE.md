@@ -1,0 +1,93 @@
+# Pinpoint — Architecture & Performance Spec (v1)
+
+## 1. Product Goal
+**Pinpoint** is a featherweight native macOS menubar app ("Jam, but built for AI agents and continuous testing").
+Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` to start a live session → press `⌘⇧P` whenever you spot a bug to freeze-frame, highlight a box, and type or speak expected vs. actual behavior → press `⌘⇧E` (or click **End**) to review every pin and ship them as **Agent-Ready Markdown** or **Linear `VID-*` tickets** (with embedded annotated screenshots) in one click.
+
+## 2. Hard Performance & Simplicity Budgets
+- **Zero third-party dependencies:** Apple frameworks only (`SwiftUI`, `AppKit`, `ScreenCaptureKit`, `Carbon`, `AVFoundation`, `Speech`, `ImageIO`, `UniformTypeIdentifiers`, `Security`).
+- **SwiftPM executable (`swift-tools-version: 6.0`, macOS 14+, arm64):** Compiles cleanly in seconds with zero Xcode project files.
+- **Memory:** `< 25 MB` idle, `< 80 MB` active session. **Never retain `CGImage` / `IOSurface` frames** in long-lived arrays or SwiftUI `@State` — immediately encode to JPEG/PNG off the main thread and release bitmaps. Only the single active freeze-frame lives in memory while the pin overlay is open, and is nilled immediately on dismiss.
+- **CPU:** `< 0.5%` idle, `< 3%` active session. **No tight polling loops** — event-driven keyframe capture on clicks and app switches, throttled to `>= 2.5s`.
+- **Disk:** `~1–3 MB` per 10-minute session:
+  - Background keyframes: downscaled max width `1440px`, JPEG quality `0.65` (~60–120 KB each), rolling cap of `30` unpinned keyframes (oldest unpinned keyframes pruned automatically; pinned keyframes promoted and kept).
+  - Pin assets: full-res annotated PNG (with crisp highlight box + callout badge) + tight cropped PNG of the highlighted area + reference to the immediate pre-pin keyframe.
+- **Pin latency:** `< 150ms` from `⌘⇧P` to frozen screen ready to drag-select.
+- **Non-intrusive HUD:** Floating pill uses `NSPanel` with `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`, `level = .floating`, `sharingType = .none` (never appears in screenshots), `collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`.
+- **Privacy & Redaction:**
+  - Never record raw keystrokes in password/secure fields (`IsSecureEventInputEnabled()`, `AXSecureTextField`, or password-like AX attributes).
+  - Never record raw typed text at all in v1 — only safe high-level interaction events (click target AX role/title, window title, sanitized URL with query tokens stripped, app switches).
+  - Global hotkeys use Carbon `RegisterEventHotKey` so shortcuts work even before Accessibility is granted.
+
+## 3. Storage Layout (`~/.pinpoint/`)
+```text
+~/.pinpoint/
+  sessions/
+    <YYYYMMDD-HHmmss>-<shortId>/
+      session.json           # Session metadata, repro trail, pins
+      keyframes/
+        kf-001.jpg           # Rolling compressed JPEG keyframes (max 30 unpinned)
+      pins/
+        pin-001-annotated.png
+        pin-001-crop.png
+```
+
+## 4. Module Ownership & File Structure
+```text
+Package.swift
+Sources/Pinpoint/
+  Core/                         # Wave 1 (Foundation & Contracts)
+    Models.swift                # Codable Session, Pin, ActionEvent, KeyframeRef, TelemetryPlaceholder
+    Protocols.swift             # ScreenCapturing, EventTracking, VoiceTranscribing, LinearShipping
+    SessionStore.swift          # Actor-isolated disk storage, rolling keyframe pruning, JSON persistence
+    PermissionsManager.swift    # Screen Recording, Accessibility, Mic/Speech status + System Settings links
+    SecretRedactor.swift        # URL query param / bearer token / secret scrubbing utilities
+  Capture/                      # Wave 2A (Capture & System Engine)
+    ScreenCapturer.swift        # ScreenCaptureKit SCScreenshotManager (off-main encode, annotate, crop)
+    EventTracker.swift          # Global click/app-switch tracker + AX element label + ring buffer (60 events)
+    BrowserURLReader.swift      # Fast AppleScript URL reader for Chrome/Arc/Safari/Brave/Edge/Dia
+    HotKeyManager.swift         # Carbon RegisterEventHotKey (⌘⇧R session, ⌘⇧P pin, ⌘⇧E end)
+    VoiceTranscriber.swift      # Native Apple SFSpeechRecognizer push-to-talk / toggle dictation
+  UI/                           # Wave 2B (Craft macOS UI)
+    MenuBarView.swift           # Menubar popover (Start/End, Pin, Permissions badges, Recent sessions)
+    FloatingHUDController.swift # Non-activating floating pill (LIVE dot, timer, pin count, Pin/End)
+    PinOverlayController.swift  # Fullscreen freeze-frame borderless overlay + drag-to-box selection
+    PinComposerView.swift       # Floating popover next to selection (Note, Expected, Type, Mic, ⌘↵)
+    SessionReviewView.swift     # End-session review window (pin sidebar, annotated/crop viewer, repro trail, export bar)
+    SettingsView.swift          # Linear API key (env/Doppler/Keychain), team key (default VID), storage prune
+  Export/                       # Wave 2C (Agent Export, T3 MCP, Linear & Packaging)
+    MarkdownExporter.swift      # Clean Agent-Ready Markdown bundle (repro steps, URLs, absolute image paths)
+    MCPServer.swift             # Zero-daemon stdio JSON-RPC MCP server (`Pinpoint --mcp`) + CLI (`--latest`, `--list`)
+    LinearClient.swift          # Linear GraphQL client: fileUpload (multipart/PUT), team lookup, issueCreate
+    KeychainHelper.swift        # Secure Keychain + env + Doppler fallback for LINEAR_API_KEY
+  App/                          # Wave 3 (Wiring)
+    SessionController.swift     # @MainActor coordinator tying Capture + Store + HUD + Overlay + Export
+    PinpointApp.swift           # @main entry: checks CLI/MCP flags (`--mcp`, `--latest`, `--list`) BEFORE launching NSApplication, else MenuBarExtra + AppDelegate + hotkeys
+Tests/PinpointTests/
+  CoreTests.swift
+  CaptureTests.swift
+  ExportTests.swift
+scripts/
+  build-app.sh                  # Builds release binary + Pinpoint.app bundle + Info.plist + ad-hoc/DevID sign
+  install-local.sh              # Copies dist/Pinpoint.app -> /Applications/Pinpoint.app and opens it
+  notarize-dmg.sh               # Developer ID sign + create DMG + notarytool submit + staple (team release)
+```
+
+## 5. v1.1 Extension Point (No Dead Server Code in v1)
+`Pin` already carries optional `consoleErrors: [String]` and `failedRequests: [FailedRequestSummary]` fields (default empty in v1). When we add the ~50-line internal `app.videntic` localhost telemetry hook in v1.1, it populates those arrays directly with zero schema migration.
+
+## 6. T3 Code Integration (Zero-Daemon MCP + 1-Click Copy + CLI)
+- **Primary unlock:** Every finished session writes `bundle.md` inside its folder and updates `~/.pinpoint/latest.json` + `~/.pinpoint/latest.md` atomically.
+- **Built-in stdio MCP mode (`Pinpoint --mcp`):** Handled in `main.swift` BEFORE launching AppKit/SwiftUI so it starts in `< 20ms` with zero Dock icon or GUI window. Exposes 3 read-only tools over JSON-RPC 2.0 stdio:
+  1. `pinpoint_list_sessions` (limit: Int = 10) — recent QA sessions with ID, timestamps, pin count, summary titles.
+  2. `pinpoint_get_latest_session` (includeImages: Bool = true) — returns the full agent-ready Markdown brief + absolute paths + optional MCP `image` content blocks (annotated PNGs downscaled <= 1280px JPEG/PNG base64 so T3 models see every pin visually without blowing context).
+  3. `pinpoint_get_session` (sessionId: String, includeImages: Bool = true) — fetches a specific session by ID.
+- **Built-in CLI mode:** `Pinpoint --latest` prints `~/.pinpoint/latest.md` to stdout; `Pinpoint --list` prints recent sessions as JSON.
+- **1-Click `Copy for T3` button** in the Review window copies the clean Markdown brief (with absolute image paths) straight to the clipboard for instant `⌘V` into any open T3 thread.
+- After build & verification, orchestrator registers `pinpoint` in T3 Code via `t3_mcp_server_update` pointing to `/Applications/Pinpoint.app/Contents/MacOS/Pinpoint --mcp`.
+
+## 7. Linear Ticket Strategy
+- Default team key: `VID` (configurable in Settings).
+- Key resolution order: macOS Keychain (saved in Settings) → `LINEAR_API_KEY` env var → optional `doppler secrets get LINEAR_API_KEY --plain` lookup when triggered by user.
+- Upload flow: `fileUpload` mutation → `PUT` PNG bytes to signed URL with returned headers → `issueCreate` with `![Annotated screenshot](<assetUrl>)` embedded in Markdown description.
+- Supports **1 issue per selected pin** (default) OR **1 grouped session issue**.
