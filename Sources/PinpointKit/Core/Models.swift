@@ -143,7 +143,14 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public let appName: String
     public let windowTitle: String?
     public let url: String?
-    public var selectionRect: NormalizedRect?
+    /// Numbered highlight boxes in drawing order; empty for a full-screen pin.
+    public var selectionRects: [NormalizedRect] {
+        didSet { selectionRect = selectionRects.first }
+    }
+    /// Always the first box. Stored so it stays in the JSON for readers that predate `selectionRects`.
+    public private(set) var selectionRect: NormalizedRect?
+    /// Exactly what was dictated, before any cleanup. Nil when the pin was typed.
+    public var rawVoiceTranscript: String?
     /// Asset paths are relative to the session directory.
     public var annotatedImagePath: String?
     public var croppedImagePath: String?
@@ -155,6 +162,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public var linearIssueURL: String?
     public var isSelectedForExport: Bool
 
+    /// - Parameter selectionRect: Shorthand for a single box; ignored when `selectionRects` isn't empty.
     public init(
         id: UUID = UUID(),
         index: Int = 0,
@@ -167,6 +175,8 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         windowTitle: String? = nil,
         url: String? = nil,
         selectionRect: NormalizedRect? = nil,
+        selectionRects: [NormalizedRect] = [],
+        rawVoiceTranscript: String? = nil,
         annotatedImagePath: String? = nil,
         croppedImagePath: String? = nil,
         beforeKeyframePath: String? = nil,
@@ -187,7 +197,9 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         self.appName = appName
         self.windowTitle = windowTitle
         self.url = url
-        self.selectionRect = selectionRect
+        self.selectionRects = selectionRects.isEmpty ? [selectionRect].compactMap(\.self) : selectionRects
+        self.selectionRect = self.selectionRects.first
+        self.rawVoiceTranscript = rawVoiceTranscript
         self.annotatedImagePath = annotatedImagePath
         self.croppedImagePath = croppedImagePath
         self.beforeKeyframePath = beforeKeyframePath
@@ -197,6 +209,35 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         self.linearIssueIdentifier = linearIssueIdentifier
         self.linearIssueURL = linearIssueURL
         self.isSelectedForExport = isSelectedForExport
+    }
+
+    /// By hand only because sessions saved before `selectionRects` existed have just `selectionRect`.
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try values.decode(UUID.self, forKey: .id),
+            index: try values.decode(Int.self, forKey: .index),
+            createdAt: try values.decode(Date.self, forKey: .createdAt),
+            type: try values.decode(PinType.self, forKey: .type),
+            title: try values.decode(String.self, forKey: .title),
+            note: try values.decode(String.self, forKey: .note),
+            expectedBehavior: try values.decode(String.self, forKey: .expectedBehavior),
+            appName: try values.decode(String.self, forKey: .appName),
+            windowTitle: try values.decodeIfPresent(String.self, forKey: .windowTitle),
+            url: try values.decodeIfPresent(String.self, forKey: .url),
+            selectionRect: try values.decodeIfPresent(NormalizedRect.self, forKey: .selectionRect),
+            selectionRects: try values.decodeIfPresent([NormalizedRect].self, forKey: .selectionRects) ?? [],
+            rawVoiceTranscript: try values.decodeIfPresent(String.self, forKey: .rawVoiceTranscript),
+            annotatedImagePath: try values.decodeIfPresent(String.self, forKey: .annotatedImagePath),
+            croppedImagePath: try values.decodeIfPresent(String.self, forKey: .croppedImagePath),
+            beforeKeyframePath: try values.decodeIfPresent(String.self, forKey: .beforeKeyframePath),
+            reproSteps: try values.decode([ActionEvent].self, forKey: .reproSteps),
+            consoleErrors: try values.decode([String].self, forKey: .consoleErrors),
+            failedRequests: try values.decode([FailedRequestSummary].self, forKey: .failedRequests),
+            linearIssueIdentifier: try values.decodeIfPresent(String.self, forKey: .linearIssueIdentifier),
+            linearIssueURL: try values.decodeIfPresent(String.self, forKey: .linearIssueURL),
+            isSelectedForExport: try values.decode(Bool.self, forKey: .isSelectedForExport)
+        )
     }
 
     /// `title`, else the first line of `note`, else e.g. "Bug 3".
@@ -276,8 +317,8 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
     public var linearTeamKey = "VID"
     public var maxUnpinnedKeyframes = 30
     public var keyframeMinIntervalSeconds = 2.5
-    public var maxKeyframeWidth = 1440
-    public var jpegQuality = 0.65
+    public var maxKeyframeWidth = 1280
+    public var jpegQuality = 0.55
     public var groupLinearIssues = false
 
     public init() {}

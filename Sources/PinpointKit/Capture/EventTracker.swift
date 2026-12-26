@@ -1,0 +1,370 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+
+/// Records a privacy-safe repro trail: clicks, app switches and browser navigations. Never keystrokes and never
+/// `AXValue`, so typed text can't end up in it. Clicks have no element label until Accessibility is granted.
+@MainActor
+public final class EventTracker: EventTracking {
+    public var onSignificantAction: (@Sendable (ActionEvent) -> Void)?
+
+    static let capacity = 60
+    private static let navigationSettleDelay: Duration = .seconds(1)
+
+    private var events: [ActionEvent] = []
+    private var observations: [MainActorCleanup] = []
+    private var settleTask: Task<Void, Never>?
+    private let urlReader: BrowserURLReader
+
+    /// The app under test: the last active app that isn't Pinpoint.
+    private var currentApp: TrackedApp?
+    private var lastURLs: [String: String] = [:]
+
+    public init(urlReader: BrowserURLReader = BrowserURLReader()) {
+        self.urlReader = urlReader
+    }
+
+    // MARK: Lifecycle
+
+    /// Starts a fresh trail.
+    public func start() {
+        stop()
+        events.removeAll()
+        lastURLs.removeAll()
+        currentApp = NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
+
+        let (signals, continuation) = AsyncStream.makeStream(of: Signal.self, bufferingPolicy: .bufferingNewest(Self.capacity))
+        if let currentApp { continuation.yield(.started(currentApp)) }
+
+        // One consumer, so events are recorded in the order they happened even when a lookup is slow.
+        let consumer = Task { [weak self] in
+            for await signal in signals {
+                guard !Task.isCancelled else { return }
+                await self?.process(signal)
+            }
+        }
+        observations.append(MainActorCleanup {
+            continuation.finish()
+            consumer.cancel()
+        })
+
+        let center = NSWorkspace.shared.notificationCenter
+        nonisolated(unsafe) let observer = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let key = NSWorkspace.applicationUserInfoKey
+            guard let app = (notification.userInfo?[key] as? NSRunningApplication).flatMap(TrackedApp.init) else { return }
+            MainActor.assumeIsolated {
+                // Returning from Pinpoint's own windows isn't a switch.
+                guard let self, app != self.currentApp else { return }
+                self.currentApp = app
+                continuation.yield(.activated(app, Date()))
+            }
+        }
+        observations.append(MainActorCleanup {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        })
+
+        // Global monitors only see other apps' events, so clicks on Pinpoint's HUD are never recorded.
+        let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let location = event.cgEvent?.location ?? CGEvent(source: nil)?.location else { return }
+            continuation.yield(.clicked(
+                app: self?.currentApp,
+                location: location,
+                kind: event.type == .rightMouseDown ? .rightClick : .click,
+                canInspect: AXIsProcessTrusted() && !IsSecureEventInputEnabled(),
+                at: Date()
+            ))
+        }
+        if let monitor {
+            nonisolated(unsafe) let monitor = monitor
+            observations.append(MainActorCleanup { NSEvent.removeMonitor(monitor) })
+        }
+    }
+
+    /// Stops observing. The trail stays readable until the next `start()`.
+    public func stop() {
+        observations.removeAll()
+        settleTask?.cancel()
+        settleTask = nil
+    }
+
+    // MARK: Reading
+
+    public func snapshotRecentEvents(limit: Int) -> [ActionEvent] {
+        Array(events.suffix(max(0, limit)))
+    }
+
+    public func currentContext() async -> (appName: String, windowTitle: String?, url: String?) {
+        let frontmost = NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
+        guard let app = frontmost ?? currentApp else { return ("Unknown", nil, nil) }
+        async let title = Self.windowTitle(pid: app.pid)
+        async let url = readURL(of: app)
+        return await (app.name, title.map(Self.cleaned), url)
+    }
+
+    // MARK: Recording
+
+    /// The only way into the buffer: everything is scrubbed here, before it is stored or handed to
+    /// `onSignificantAction`. Public so the session controller can add its own steps, e.g. `.pin`.
+    @discardableResult
+    public func record(
+        _ kind: ActionKind,
+        appName: String,
+        windowTitle: String? = nil,
+        url: String? = nil,
+        elementRole: String? = nil,
+        elementTitle: String? = nil,
+        at timestamp: Date = Date()
+    ) -> ActionEvent {
+        let title = elementTitle.flatMap { title in
+            SecretRedactor.isSensitiveField(role: elementRole, subrole: nil, title: title)
+                ? ElementInspector.sensitiveLabel
+                : Self.cleaned(title)
+        }.flatMap { $0.isEmpty ? nil : $0 }
+        let appName = Self.cleaned(appName)
+        let url = url.map(SecretRedactor.sanitizeURL)
+        let event = ActionEvent(
+            timestamp: timestamp,
+            kind: kind,
+            appName: appName,
+            windowTitle: windowTitle.map(Self.cleaned),
+            url: url,
+            elementRole: elementRole,
+            elementTitle: title,
+            summary: Self.summary(kind, appName: appName, url: url, role: elementRole, title: title)
+        )
+        events.append(event)
+        if events.count > Self.capacity { events.removeFirst(events.count - Self.capacity) }
+        onSignificantAction?(event)
+        return event
+    }
+
+    private static func summary(_ kind: ActionKind, appName: String, url: String?, role: String?, title: String?) -> String {
+        let roleName = role.flatMap { ElementInspector.roleNames[$0] }
+        let target = switch (title, roleName) {
+        case (ElementInspector.sensitiveLabel?, _): "a sensitive field in \(appName)"
+        case (let title?, let roleName?): "“\(title)” \(roleName) in \(appName)"
+        case (let title?, nil): "“\(title)” in \(appName)"
+        case (nil, let roleName?): "a \(roleName) in \(appName)"
+        case (nil, nil): "in \(appName)"
+        }
+        return switch kind {
+        case .click: "Clicked \(target)"
+        case .rightClick: "Right-clicked \(target)"
+        case .appSwitch: "Switched to \(appName)"
+        case .navigation: "Navigated to \(url ?? "a new page")"
+        case .textEdit: "Edited \(target)"
+        case .pin: "Pinned an issue in \(appName)"
+        }
+    }
+
+    /// One line, secrets removed before truncating so a cut can't hide one from the redactor.
+    nonisolated static func cleaned(_ text: String) -> String {
+        let line = SecretRedactor.redact(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+        return line.count > 120 ? line.prefix(119) + "…" : line
+    }
+
+    // MARK: Processing
+
+    private struct TrackedApp: Equatable, Sendable {
+        let pid: pid_t
+        let name: String
+        let bundleID: String?
+
+        /// Nil for Pinpoint itself.
+        init?(_ app: NSRunningApplication) {
+            guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+            pid = app.processIdentifier
+            name = app.localizedName ?? app.bundleIdentifier ?? "Unknown"
+            bundleID = app.bundleIdentifier
+        }
+    }
+
+    private enum Signal: Sendable {
+        case started(TrackedApp)
+        case activated(TrackedApp, Date)
+        case clicked(app: TrackedApp?, location: CGPoint, kind: ActionKind, canInspect: Bool, at: Date)
+    }
+
+    private func process(_ signal: Signal) async {
+        switch signal {
+        case .started(let app):
+            // Baseline for navigation detection; also raises the Automation prompt now rather than mid-pin.
+            let url = await readURL(of: app)
+            guard !Task.isCancelled else { return }
+            noteURL(url, of: app, windowTitle: nil, at: Date())
+
+        case .activated(let app, let date):
+            async let title = Self.windowTitle(pid: app.pid)
+            async let url = readURL(of: app)
+            let (windowTitle, currentURL) = await (title, url)
+            guard !Task.isCancelled else { return }
+            if let bundleID = app.bundleID, let currentURL { lastURLs[bundleID] = currentURL }
+            record(.appSwitch, appName: app.name, windowTitle: windowTitle, url: currentURL, at: date)
+
+        case .clicked(let activeApp, let location, let kind, let canInspect, let date):
+            async let activeURL = readURL(of: activeApp)
+            let element = canInspect ? await ElementInspector.element(at: location) : nil
+            // The Dock, menu bar extras and background windows take clicks without being the active app.
+            let clickedApp = element
+                .flatMap { NSRunningApplication(processIdentifier: $0.pid) }
+                .flatMap(TrackedApp.init)
+            guard let app = clickedApp ?? activeApp else { return }
+            let title = await Self.windowTitle(pid: app.pid)
+            let url = await app == activeApp ? activeURL : readURL(of: app)
+            guard !Task.isCancelled else { return }
+
+            noteURL(url, of: app, windowTitle: title, at: date)
+            record(
+                kind,
+                appName: app.name,
+                windowTitle: title,
+                url: url,
+                elementRole: element?.role,
+                elementTitle: element?.title,
+                at: date
+            )
+            scheduleNavigationCheck(app)
+        }
+    }
+
+    /// Records a navigation if the browser moved since its URL was last seen.
+    private func noteURL(_ url: String?, of app: TrackedApp, windowTitle: String?, at date: Date) {
+        guard let url, let bundleID = app.bundleID, let previous = lastURLs.updateValue(url, forKey: bundleID),
+              previous != url
+        else { return }
+        record(.navigation, appName: app.name, windowTitle: windowTitle, url: url, at: date)
+    }
+
+    /// One look after the page a click opened has had time to load, instead of polling.
+    private func scheduleNavigationCheck(_ app: TrackedApp) {
+        guard BrowserURLReader.isSupported(bundleID: app.bundleID) else { return }
+        settleTask?.cancel()
+        settleTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.navigationSettleDelay)
+            guard !Task.isCancelled, let url = await self?.readURL(of: app) else { return }
+            let title = await Self.windowTitle(pid: app.pid)
+            guard !Task.isCancelled else { return }
+            self?.noteURL(url, of: app, windowTitle: title, at: Date())
+        }
+    }
+
+    private func readURL(of app: TrackedApp?) async -> String? {
+        guard let bundleID = app?.bundleID, BrowserURLReader.isSupported(bundleID: bundleID) else { return nil }
+        return await urlReader.url(forBundleID: bundleID)
+    }
+
+    /// Title of the app's frontmost window. Uses the window server, which needs only the Screen Recording permission
+    /// Pinpoint already requires and can't be stalled by a hung app.
+    private nonisolated static func windowTitle(pid: pid_t) async -> String? {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[CFString: Any]] ?? []
+        return windows.lazy
+            .filter { $0[kCGWindowOwnerPID] as? pid_t == pid && $0[kCGWindowLayer] as? Int == 0 }
+            .compactMap { $0[kCGWindowName] as? String }
+            .first { !$0.isEmpty }
+    }
+}
+
+/// Finds a safe, human-readable label for the element under a click. Reads titles and descriptions, never `AXValue`.
+enum ElementInspector {
+    struct Element: Sendable {
+        let pid: pid_t
+        let role: String?
+        let title: String?
+    }
+
+    static let sensitiveLabel = "Sensitive field"
+
+    static let roleNames = [
+        "AXButton": "button", "AXLink": "link", "AXMenuItem": "menu item", "AXMenuBarItem": "menu",
+        "AXMenuButton": "menu button", "AXPopUpButton": "pop-up button", "AXCheckBox": "checkbox",
+        "AXRadioButton": "radio button", "AXTab": "tab", "AXDisclosureTriangle": "disclosure triangle",
+        "AXSwitch": "switch", "AXSlider": "slider", "AXTextField": "text field", "AXTextArea": "text area",
+        "AXComboBox": "combo box", "AXSecureTextField": "secure field", "AXImage": "image", "AXDockItem": "Dock item",
+    ]
+
+    private static let textInputRoles: Set = ["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField"]
+    /// Clicks usually land on text or an icon inside a control; this many ancestors are checked to find it.
+    private static let maxDepth = 6
+    private static let queue = DispatchQueue(label: "com.pinpoint.accessibility", qos: .userInitiated)
+
+    /// Accessibility calls block on the target app, so they run off the main thread with a short timeout.
+    static func element(at location: CGPoint) async -> Element? {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: inspect(location)) }
+        }
+    }
+
+    private static func inspect(_ location: CGPoint) -> Element? {
+        let systemWide = AXUIElementCreateSystemWide()
+        // Set on the system-wide element, this applies to every call this process makes.
+        AXUIElementSetMessagingTimeout(systemWide, 0.2)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(location.x), Float(location.y), &hit) == .success,
+              let hit
+        else { return nil }
+        var pid: pid_t = 0
+        AXUIElementGetPid(hit, &pid)
+
+        var candidates: [(role: String?, title: String?)] = []
+        var next: AXUIElement? = hit
+        while let element = next, candidates.count < maxDepth {
+            let role = string(kAXRoleAttribute, of: element)
+            let labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute]
+                .compactMap { string($0, of: element) }
+            let title = safeLabel(role: role, subrole: string(kAXSubroleAttribute, of: element), labels: labels)
+            if title == sensitiveLabel { return Element(pid: pid, role: role, title: title) }
+            candidates.append((role, title))
+            // Labels above a text input describe the page, not the field.
+            if textInputRoles.contains(role ?? "") || role == "AXWindow" || role == "AXWebArea" { break }
+            next = parent(of: element)
+        }
+        let best = candidates.first { $0.title != nil && roleNames[$0.role ?? ""] != nil }
+            ?? candidates.first { roleNames[$0.role ?? ""] != nil }
+            ?? candidates.first
+        return Element(pid: pid, role: best?.role, title: best?.title)
+    }
+
+    /// The first non-empty label, or `sensitiveLabel` if any of them suggests the field holds a secret.
+    static func safeLabel(role: String?, subrole: String?, labels: [String]) -> String? {
+        if SecretRedactor.isSensitiveField(role: role, subrole: subrole, title: labels.joined(separator: " ")) {
+            return sensitiveLabel
+        }
+        return labels.lazy.map(EventTracker.cleaned).first { !$0.isEmpty }
+    }
+
+    private static func string(_ attribute: String, of element: AXUIElement) -> String? {
+        value(attribute, of: element) as? String
+    }
+
+    private static func parent(of element: AXUIElement) -> AXUIElement? {
+        guard let parent = value(kAXParentAttribute, of: element), CFGetTypeID(parent) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return (parent as! AXUIElement)
+    }
+
+    private static func value(_ attribute: String, of element: AXUIElement) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success ? value : nil
+    }
+}
+
+/// Runs `cleanup` on the main thread when released, so owners tear down in `deinit` without touching main-actor state.
+final class MainActorCleanup: Sendable {
+    private let cleanup: @MainActor @Sendable () -> Void
+
+    init(_ cleanup: @escaping @MainActor @Sendable () -> Void) {
+        self.cleanup = cleanup
+    }
+
+    deinit {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { cleanup() }
+        } else {
+            DispatchQueue.main.async(execute: cleanup)
+        }
+    }
+}

@@ -1,0 +1,332 @@
+import AVFoundation
+import Speech
+
+/// Dictation with Apple's recognizer, on-device whenever the language supports it.
+/// `transcript` can still receive its final, punctuated wording shortly after `stop()`.
+///
+/// A continuous recording is for narrating a whole session: it survives silences and recognizer time limits, and keeps
+/// only the latest words.
+@MainActor
+public final class VoiceTranscriber: VoiceTranscribing {
+    @Published public private(set) var isRecording = false
+    public private(set) var isContinuous = false
+    @Published public private(set) var transcript = ""
+    @Published public private(set) var errorMessage: String?
+
+    private var engine: AVAudioEngine?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var recognizer: SFSpeechRecognizer?
+    private var engineObservation: MainActorCleanup?
+    private var dictation = DictationBuffer()
+
+    /// Bumped by `start()` and `stop()`, so a start that was waiting on a permission prompt can tell it was superseded.
+    private var attempt = 0
+    /// The attempt whose results may update `transcript`.
+    private var activeAttempt = 0
+    private var recognitionStartedAt = Date.distantPast
+    private var quickFailures = 0
+
+    /// About four minutes of nonstop speech, more than one pin ever needs.
+    private static let continuousWordLimit = 600
+    private static let maxQuickFailures = 3
+
+    public init() {}
+
+    /// Asks for permission on first use. On failure, sets `errorMessage` and throws the same error.
+    public func start() async throws {
+        try await start(continuous: false)
+    }
+
+    public func start(continuous: Bool) async throws {
+        guard !isRecording else { return }
+        attempt += 1
+        let current = attempt
+        task?.cancel()
+        task = nil
+        errorMessage = nil
+        transcript = ""
+        dictation = DictationBuffer(wordLimit: continuous ? Self.continuousWordLimit : nil)
+        quickFailures = 0
+        do {
+            try await Self.requestPermissions()
+            guard current == attempt else { return }
+            try beginRecording(attempt: current, continuous: continuous)
+        } catch {
+            guard current == attempt else { return }
+            releaseAudio()
+            task?.cancel()
+            task = nil
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func stop() {
+        attempt += 1
+        guard isRecording else { return }
+        isRecording = false
+        isContinuous = false
+        releaseAudio()
+        // Not `cancel()`, which would discard the last words.
+        task?.finish()
+    }
+
+    public func recentTranscript(within seconds: TimeInterval) -> String {
+        dictation.text(since: Date().addingTimeInterval(-seconds))
+    }
+
+    public func clearTranscript() {
+        dictation.clear()
+        transcript = ""
+    }
+
+    // MARK: Permissions
+
+    private nonisolated static func requestPermissions() async throws {
+        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            try requireUsageDescription("NSSpeechRecognitionUsageDescription")
+            await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { _ in continuation.resume() }
+            }
+        }
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+            throw PinpointError.permissionDenied(.speechRecognition)
+        }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            try requireUsageDescription("NSMicrophoneUsageDescription")
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            throw PinpointError.permissionDenied(.microphone)
+        }
+    }
+
+    /// macOS kills a process that asks for these permissions without the matching Info.plist text.
+    private nonisolated static func requireUsageDescription(_ key: String) throws {
+        guard Bundle.main.object(forInfoDictionaryKey: key) != nil else {
+            throw PinpointError.voiceUnavailable("run Pinpoint from its app bundle to use the microphone.")
+        }
+    }
+
+    // MARK: Recording
+
+    private func beginRecording(attempt: Int, continuous: Bool) throws {
+        guard let recognizer = SFSpeechRecognizer() ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.isAvailable
+        else { throw PinpointError.voiceUnavailable("speech recognition isn't available right now.") }
+
+        // A new engine each time: a reused one keeps the format of a microphone that may since have been unplugged.
+        let engine = AVAudioEngine()
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw PinpointError.voiceUnavailable("no microphone was found.")
+        }
+        self.engine = engine
+        self.recognizer = recognizer
+        let request = connectRequest(to: engine, recognizer: recognizer)
+
+        engine.prepare()
+        do { try engine.start() } catch {
+            throw PinpointError.voiceUnavailable("the microphone couldn't be started.")
+        }
+        observeInterruptions(of: engine)
+
+        isContinuous = continuous
+        isRecording = true
+        recognize(request, with: recognizer, attempt: attempt)
+    }
+
+    /// Routes the microphone into a new request, replacing the previous one.
+    private func connectRequest(
+        to engine: AVAudioEngine,
+        recognizer: SFSpeechRecognizer
+    ) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.taskHint = .dictation
+        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        input.installTap(
+            onBus: 0,
+            bufferSize: 1024,
+            format: input.outputFormat(forBus: 0),
+            block: Self.tap(feeding: request)
+        )
+        self.request?.endAudio()
+        self.request = request
+        return request
+    }
+
+    private func recognize(
+        _ request: SFSpeechAudioBufferRecognitionRequest,
+        with recognizer: SFSpeechRecognizer,
+        attempt: Int
+    ) {
+        activeAttempt = attempt
+        recognitionStartedAt = Date()
+        task = recognizer.recognitionTask(with: request, resultHandler: Self.resultHandler { [weak self] update in
+            self?.handle(update, attempt: attempt)
+        })
+    }
+
+    /// The recognizer gives up after a long silence or its own time limit. Narration carries on with a new task on the
+    /// same microphone, unless tasks keep dying right away. Returns whether it did.
+    private func continueNarration() -> Bool {
+        guard isRecording, isContinuous, let engine, let recognizer else { return false }
+        quickFailures = Date().timeIntervalSince(recognitionStartedAt) < 1 ? quickFailures + 1 : 0
+        guard quickFailures < Self.maxQuickFailures else { return false }
+        attempt += 1
+        dictation.endUtterance()
+        recognize(connectRequest(to: engine, recognizer: recognizer), with: recognizer, attempt: attempt)
+        return true
+    }
+
+    /// The engine stops itself when the audio device changes, e.g. when headphones disconnect.
+    private func observeInterruptions(of engine: AVAudioEngine) {
+        nonisolated(unsafe) let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isRecording, self.engine?.isRunning != true else { return }
+                self.stop()
+                self.errorMessage = "The microphone changed. Start dictation again."
+            }
+        }
+        engineObservation = MainActorCleanup { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private func releaseAudio() {
+        engineObservation = nil
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+        request?.endAudio()
+        request = nil
+    }
+
+    // MARK: Results
+
+    private enum Update: Sendable {
+        case text(String, endsUtterance: Bool, isFinal: Bool)
+        case failed(String)
+    }
+
+    private func handle(_ update: Update, attempt: Int) {
+        guard attempt == activeAttempt, task != nil else { return }
+        switch update {
+        case .text(let text, let endsUtterance, let isFinal):
+            dictation.update(text, endsUtterance: endsUtterance)
+            transcript = dictation.text
+            if isFinal, !continueNarration() { finishTask() }
+        case .failed(let message):
+            if continueNarration() { return }
+            // Stopping in silence also reports an error, which isn't worth showing.
+            if isRecording { errorMessage = "Dictation stopped: \(message)" }
+            finishTask()
+        }
+    }
+
+    private func finishTask() {
+        stop()
+        task = nil
+        recognizer = nil
+    }
+
+    // Built outside the main actor because audio and speech frameworks call these on their own threads, where a
+    // main-actor closure would trap.
+
+    private nonisolated static func tap(feeding request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
+        { buffer, _ in request.append(buffer) }
+    }
+
+    private nonisolated static func resultHandler(
+        _ deliver: @escaping @MainActor @Sendable (Update) -> Void
+    ) -> (SFSpeechRecognitionResult?, (any Error)?) -> Void {
+        { result, error in
+            let update: Update
+            if let result {
+                update = .text(
+                    result.bestTranscription.formattedString,
+                    endsUtterance: result.speechRecognitionMetadata != nil,
+                    isFinal: result.isFinal
+                )
+            } else if let error {
+                update = .failed(error.localizedDescription)
+            } else {
+                return
+            }
+            DispatchQueue.main.async { deliver(update) }
+        }
+    }
+}
+
+/// Joins utterances into one transcript. After a pause, the recognizer can restart its running text from scratch,
+/// which would otherwise erase everything said before it.
+struct DictationBuffer {
+    private struct Word {
+        let text: Substring
+        let heardAt: Date
+    }
+
+    /// Oldest words beyond this are dropped. Nil keeps everything.
+    let wordLimit: Int?
+    private var committed: [Word] = []
+    private var utterance: [Word] = []
+    /// Leading words of the current utterance hidden by `clear()`; the recognizer keeps repeating them.
+    private var clearedWords = 0
+    private var utteranceEnded = false
+
+    init(wordLimit: Int? = nil) {
+        self.wordLimit = wordLimit
+    }
+
+    var text: String { Self.joined(words) }
+
+    func text(since date: Date) -> String {
+        Self.joined(words.drop { $0.heardAt < date })
+    }
+
+    private var words: [Word] {
+        let all = committed + utterance.dropFirst(clearedWords)
+        return wordLimit.map { all.suffix($0) } ?? all
+    }
+
+    mutating func update(_ newText: String, endsUtterance: Bool = false, at now: Date = Date()) {
+        let newWords = newText.split(whereSeparator: \.isWhitespace)
+        // Final results are sometimes empty; keep what was heard.
+        guard let opening = newWords.first else { return }
+        let sameOpening = Self.letters(opening) == Self.letters(utterance.first?.text ?? "")
+        let shrank = newWords.count * 2 < utterance.count
+        if utteranceEnded ? (shrank || !sameOpening) : (shrank && !sameOpening) { endUtterance() }
+        // Partial results reword what is already there, so a word keeps the time its position was first heard.
+        utterance = newWords.enumerated().map { index, word in
+            Word(text: word, heardAt: index < utterance.count ? utterance[index].heardAt : now)
+        }
+        utteranceEnded = endsUtterance
+    }
+
+    /// Whatever comes next starts a new utterance.
+    mutating func endUtterance() {
+        committed = words
+        utterance = []
+        clearedWords = 0
+        utteranceEnded = false
+    }
+
+    mutating func clear() {
+        committed = []
+        clearedWords = utterance.count
+    }
+
+    private static func joined(_ words: some Sequence<Word>) -> String {
+        words.map(\.text).joined(separator: " ")
+    }
+
+    private static func letters(_ word: Substring) -> String {
+        word.lowercased().filter(\.isLetter)
+    }
+}

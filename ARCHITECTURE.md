@@ -10,7 +10,7 @@ Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` to start a l
 - **Memory:** `< 25 MB` idle, `< 80 MB` active session. **Never retain `CGImage` / `IOSurface` frames** in long-lived arrays or SwiftUI `@State` — immediately encode to JPEG/PNG off the main thread and release bitmaps. Only the single active freeze-frame lives in memory while the pin overlay is open, and is nilled immediately on dismiss.
 - **CPU:** `< 0.5%` idle, `< 3%` active session. **No tight polling loops** — event-driven keyframe capture on clicks and app switches, throttled to `>= 2.5s`.
 - **Disk:** `~1–3 MB` per 10-minute session:
-  - Background keyframes: downscaled max width `1440px`, JPEG quality `0.65` (~60–120 KB each), rolling cap of `30` unpinned keyframes (oldest unpinned keyframes pruned automatically; pinned keyframes promoted and kept).
+  - Background keyframes: downscaled max width `1280px`, JPEG quality `0.55` (~60–120 KB each), rolling cap of `30` unpinned keyframes (oldest unpinned keyframes pruned automatically; pinned keyframes promoted and kept).
   - Pin assets: full-res annotated PNG (with crisp highlight box + callout badge) + tight cropped PNG of the highlighted area + reference to the immediate pre-pin keyframe.
 - **Pin latency:** `< 150ms` from `⌘⇧P` to frozen screen ready to drag-select.
 - **Non-intrusive HUD:** Floating pill uses `NSPanel` with `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`, `level = .floating`, `sharingType = .none` (never appears in screenshots), `collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`.
@@ -47,7 +47,8 @@ Sources/Pinpoint/
     EventTracker.swift          # Global click/app-switch tracker + AX element label + ring buffer (60 events)
     BrowserURLReader.swift      # Fast AppleScript URL reader for Chrome/Arc/Safari/Brave/Edge/Dia
     HotKeyManager.swift         # Carbon RegisterEventHotKey (⌘⇧R session, ⌘⇧P pin, ⌘⇧E end)
-    VoiceTranscriber.swift      # Native Apple SFSpeechRecognizer push-to-talk / toggle dictation
+    VoiceTranscriber.swift      # Native Apple SFSpeechRecognizer dictation + continuous HUD narration
+    VoiceFeedbackStructurer.swift # Dictation -> title / note / expected behavior, plain text rules
   UI/                           # Wave 2B (Craft macOS UI)
     MenuBarView.swift           # Menubar popover (Start/End, Pin, Permissions badges, Recent sessions)
     FloatingHUDController.swift # Non-activating floating pill (LIVE dot, timer, pin count, Pin/End)
@@ -73,10 +74,21 @@ scripts/
   notarize-dmg.sh               # Developer ID sign + create DMG + notarytool submit + staple (team release)
 ```
 
-## 5. v1.1 Extension Point (No Dead Server Code in v1)
+## 5. Talk-While-Highlighting (Continuous Voice + Multi-Box Callouts)
+- **Continuous HUD Voice Narration:** Floating HUD pill includes a live **🎙 Mic toggle** so you can narrate naturally while browsing `app.videntic`. `VoiceTranscriber` keeps a rolling timestamped transcript stream; when you press `⌘⇧P`, the last ~15 seconds of live narration automatically pre-fills into the pin (and continues live-listening while you draw boxes!).
+- **Multi-Box Numbered Callouts:** Inside the freeze-frame Pin Overlay, you can drag **1 or more** highlight boxes on the same screen (`selectionRects: [NormalizedRect]`), each drawn with a crisp `#1`, `#2`, `#3` coral badge on both the live overlay and the exported annotated PNG (preserving backwards-compatible `selectionRect` as the first box).
+- **Instant Local Transcript Structuring (Zero Extra API Keys):** `VoiceFeedbackStructurer` cleans filler words (`um`, `uh`, `like`), splits `"should / supposed to / expected to / needs to"` clauses into `expectedBehavior` vs `note`, and derives a clean `title` — while always storing `rawVoiceTranscript` on `PinItem` so T3 Code gets both the structured summary and verbatim speech.
+
+## 6. v1.1 Extension Point (No Dead Server Code in v1)
 `Pin` already carries optional `consoleErrors: [String]` and `failedRequests: [FailedRequestSummary]` fields (default empty in v1). When we add the ~50-line internal `app.videntic` localhost telemetry hook in v1.1, it populates those arrays directly with zero schema migration.
 
-## 6. T3 Code Integration (Zero-Daemon MCP + 1-Click Copy + CLI)
+## 7. Operational Performance & Safety Notes (Verified in Wave 2A)
+- Register only `⌘⇧R` when idle; register `⌘⇧P` and `⌘⇧E` only while a session is active so shortcuts aren't hijacked in other apps.
+- Capture one warmup keyframe immediately on session start (~240ms cold, ~60ms warm on 3600×2338 display).
+- Keep default `maxKeyframeWidth = 1280`, `jpegQuality = 0.55` so 30 unpinned keyframes stay within the ~2–3 MB disk budget.
+- Hardened-runtime entitlements must include `com.apple.security.automation.apple-events` and `com.apple.security.device.audio-input`.
+
+## 8. T3 Code Integration (Zero-Daemon MCP + 1-Click Copy + CLI)
 - **Primary unlock:** Every finished session writes `bundle.md` inside its folder and updates `~/.pinpoint/latest.json` + `~/.pinpoint/latest.md` atomically.
 - **Built-in stdio MCP mode (`Pinpoint --mcp`):** Handled in `main.swift` BEFORE launching AppKit/SwiftUI so it starts in `< 20ms` with zero Dock icon or GUI window. Exposes 3 read-only tools over JSON-RPC 2.0 stdio:
   1. `pinpoint_list_sessions` (limit: Int = 10) — recent QA sessions with ID, timestamps, pin count, summary titles.

@@ -1,0 +1,82 @@
+import AppKit
+import SwiftUI
+
+public enum PinpointAppEntry {
+    /// Runs the menubar app and never returns. Handle command-line flags before calling it.
+    @MainActor public static func run() {
+        PinpointApp.main()
+    }
+}
+
+struct PinpointApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuBarContent(controller: delegate.controller)
+        } label: {
+            MenuBarIcon(controller: delegate.controller)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let controller = SessionController()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        controller.activate()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Saves the live session and pending review edits before quitting.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task {
+            await controller.prepareToQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
+private struct MenuBarIcon: View {
+    @ObservedObject var controller: SessionController
+
+    var body: some View {
+        let isLive = controller.liveSession != nil
+        Image(systemName: isLive ? "record.circle.fill" : "dot.viewfinder")
+            .accessibilityLabel(isLive ? "Pinpoint, recording" : "Pinpoint")
+    }
+}
+
+private struct MenuBarContent: View {
+    @ObservedObject var controller: SessionController
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        MenuBarView(
+            permissions: controller.permissions,
+            liveSession: controller.liveSession,
+            recentSessions: controller.recentSessions,
+            errorMessage: controller.errorMessage,
+            onStartSession: closing(controller.startSession),
+            onEndSession: closing(controller.endSession),
+            onPinIssue: closing(controller.pinIssue),
+            onOpenReview: { id in closing { controller.openReview(id) }() },
+            onCopyForT3: controller.copyForT3,
+            onDeleteSession: controller.deleteSession,
+            onOpenSettings: closing(controller.openSettings),
+            onQuit: { NSApp.terminate(nil) }
+        )
+    }
+
+    private func closing(_ action: @escaping () -> Void) -> () -> Void {
+        {
+            dismiss()
+            action()
+        }
+    }
+}

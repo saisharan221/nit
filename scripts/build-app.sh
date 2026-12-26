@@ -1,0 +1,131 @@
+#!/bin/bash
+# Builds dist/Pinpoint.app. Ad-hoc signed by default; set DEVELOPER_ID="Developer ID Application: …"
+# for a hardened-runtime build that can be notarized.
+# Optional: VERSION, BUILD_NUMBER, PINPOINT_SCRATCH_PATH (SwiftPM build directory).
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+VERSION="${VERSION:-0.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
+SCRATCH="${PINPOINT_SCRATCH_PATH:-.build}"
+APP="dist/Pinpoint.app"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+echo "==> Building release binary"
+swift build -c release --scratch-path "$SCRATCH" --product Pinpoint
+BIN_DIR="$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)"
+
+echo "==> Assembling $APP"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN_DIR/Pinpoint" "$APP/Contents/MacOS/Pinpoint"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleExecutable</key><string>Pinpoint</string>
+    <key>CFBundleIconFile</key><string>Pinpoint</string>
+    <key>CFBundleIdentifier</key><string>com.videntic.pinpoint</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>Pinpoint</string>
+    <key>CFBundleDisplayName</key><string>Pinpoint</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSScreenCaptureUsageDescription</key><string>Pinpoint captures your screen when you pin a bug.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Pinpoint uses the microphone while you dictate a note or narrate a session.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Pinpoint turns what you say into notes for your pins.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Pinpoint reads the current page address from your browser to add it to your pins.</string>
+</dict>
+</plist>
+PLIST
+plutil -lint "$APP/Contents/Info.plist" >/dev/null
+
+echo "==> Drawing icon"
+cat > "$WORK/icon.swift" <<'SWIFT'
+import AppKit
+
+// A white map pin inside selection-corner brackets on a coral tile, on Apple's 1024pt icon grid.
+func draw(in context: CGContext, pixels: CGFloat) {
+    context.scaleBy(x: pixels / 1024, y: pixels / 1024)
+    let tile = CGPath(
+        roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824),
+        cornerWidth: 186, cornerHeight: 186, transform: nil
+    )
+    context.saveGState()
+    context.addPath(tile)
+    context.clip()
+    let colors = [
+        CGColor(srgbRed: 1, green: 0.42, blue: 0.36, alpha: 1),
+        CGColor(srgbRed: 0.91, green: 0.22, blue: 0.20, alpha: 1),
+    ]
+    let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colors as CFArray, locations: nil)!
+    context.drawLinearGradient(gradient, start: CGPoint(x: 512, y: 924), end: CGPoint(x: 512, y: 100), options: [])
+    context.restoreGState()
+
+    let white = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+    context.setStrokeColor(white)
+    context.setLineWidth(44)
+    context.setLineCap(.round)
+    context.setLineJoin(.round)
+    let (low, high, arm) = (CGFloat(262), CGFloat(762), CGFloat(108))
+    for (x, y, dx, dy) in [(low, low, arm, arm), (low, high, arm, -arm), (high, low, -arm, arm), (high, high, -arm, -arm)] {
+        context.move(to: CGPoint(x: x + dx, y: y))
+        context.addLine(to: CGPoint(x: x, y: y))
+        context.addLine(to: CGPoint(x: x, y: y + dy))
+    }
+    context.strokePath()
+
+    // Head plus the two tangents to the tip; the even-odd rule punches out the hole.
+    let (center, radius, tip) = (CGPoint(x: 512, y: 566), CGFloat(128), CGPoint(x: 512, y: 336))
+    let angle = asin(radius / (center.y - tip.y))
+    let pin = CGMutablePath()
+    pin.move(to: tip)
+    pin.addArc(center: center, radius: radius, startAngle: -angle, endAngle: .pi + angle, clockwise: false)
+    pin.closeSubpath()
+    pin.addEllipse(in: CGRect(x: center.x - 50, y: center.y - 50, width: 100, height: 100))
+    context.setFillColor(white)
+    context.addPath(pin)
+    context.fillPath(using: .evenOdd)
+}
+
+let iconset = URL(fileURLWithPath: CommandLine.arguments[1])
+for points in [16, 32, 128, 256, 512] {
+    for scale in [1, 2] {
+        let pixels = points * scale
+        let context = CGContext(
+            data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        draw(in: context, pixels: CGFloat(pixels))
+        let png = NSBitmapImageRep(cgImage: context.makeImage()!).representation(using: .png, properties: [:])!
+        let name = "icon_\(points)x\(points)\(scale == 2 ? "@2x" : "").png"
+        try png.write(to: iconset.appendingPathComponent(name))
+    }
+}
+SWIFT
+mkdir "$WORK/Pinpoint.iconset"
+swift "$WORK/icon.swift" "$WORK/Pinpoint.iconset"
+iconutil -c icns "$WORK/Pinpoint.iconset" -o "$APP/Contents/Resources/Pinpoint.icns"
+
+if [[ -n "${DEVELOPER_ID:-}" ]]; then
+    echo "==> Signing as $DEVELOPER_ID"
+    # Without these, the hardened runtime blocks dictation and reading the browser URL.
+    codesign --force --options runtime --timestamp --entitlements scripts/Pinpoint.entitlements \
+        --sign "$DEVELOPER_ID" "$APP"
+else
+    echo "==> Signing ad hoc"
+    codesign --force --deep --sign - "$APP"
+fi
+codesign --verify --deep --strict "$APP"
+
+echo "==> Built $APP ($(du -sh "$APP" | cut -f1 | xargs))"

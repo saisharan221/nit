@@ -1,0 +1,334 @@
+import AppKit
+import SwiftUI
+
+/// What the user entered for one pin.
+public struct PinDraft: Equatable, Sendable {
+    public var note: String
+    public var expectedBehavior: String
+    public var type: PinType
+    /// Empty for a full-screen pin.
+    public var selectionRects: [NormalizedRect]
+    /// Everything dictated for this pin, word for word. Nil if nothing was, or if the user replaced it by typing.
+    public var rawVoiceTranscript: String?
+
+    public var selectionRect: NormalizedRect? { selectionRects.first }
+    public var usedVoice: Bool { rawVoiceTranscript != nil }
+
+    public init(
+        note: String = "",
+        expectedBehavior: String = "",
+        type: PinType = .bug,
+        selectionRects: [NormalizedRect] = [],
+        rawVoiceTranscript: String? = nil
+    ) {
+        self.note = note
+        self.expectedBehavior = expectedBehavior
+        self.type = type
+        self.selectionRects = selectionRects
+        self.rawVoiceTranscript = rawVoiceTranscript
+    }
+}
+
+/// The card beside the selection. Always dark, because it sits on an arbitrary screenshot.
+public struct PinComposerView<Voice: VoiceTranscribing>: View {
+    static var width: CGFloat { 360 }
+
+    private enum Field { case note, expected }
+
+    @ObservedObject private var voice: Voice
+    private let boxCount: Int
+    private let onUndoBox: () -> Void
+    private let startVoice: () async throws -> Void
+    private let onSubmit: (PinDraft) -> Void
+    private let onCancel: () -> Void
+
+    @State private var draft: PinDraft
+    /// Set while speech flows into the note.
+    @State private var dictation: Dictation?
+    /// What earlier dictations heard, kept after typing takes over.
+    @State private var spoken: [String] = []
+    @State private var isStartingVoice = false
+    @State private var voiceError: String?
+    @FocusState private var focus: Field?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// - Parameters:
+    ///   - initialVoiceText: Narration from before the composer opened; starts the note.
+    ///   - boxCount: Highlight boxes drawn so far.
+    ///   - startVoice: Overrides `voice.start()`, for hosts that must make room for a permission prompt first.
+    ///   - onSubmit: Receives trimmed text with `selectionRects` empty; the host owns the boxes.
+    public init(
+        voice: Voice,
+        initialVoiceText: String = "",
+        boxCount: Int = 0,
+        onUndoBox: @escaping () -> Void = {},
+        startVoice: (() async throws -> Void)? = nil,
+        onSubmit: @escaping (PinDraft) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.voice = voice
+        self.boxCount = boxCount
+        self.onUndoBox = onUndoBox
+        // Narration that was already running keeps feeding the note.
+        let dictation = voice.isRecording || !initialVoiceText.isEmpty
+            ? Dictation(earlierSpeech: initialVoiceText, transcript: voice.transcript)
+            : nil
+        _dictation = State(initialValue: dictation)
+        _draft = State(initialValue: PinDraft(note: dictation?.text ?? ""))
+        self.startVoice = startVoice ?? { try await voice.start() }
+        self.onSubmit = onSubmit
+        self.onCancel = onCancel
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            typeChips
+            noteField
+            expectedField
+            boxRow
+            footer
+        }
+        .padding(14)
+        .frame(width: Self.width)
+        .background {
+            RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThickMaterial)
+            RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.black.opacity(0.35))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1)
+        }
+        .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+        .environment(\.colorScheme, .dark)
+        .onAppear { focus = .note }
+        .onChange(of: voice.transcript) { _, transcript in
+            guard dictation != nil else { return }
+            dictation?.transcript = transcript
+            draft.note = dictation?.text ?? draft.note
+        }
+        .onChange(of: draft.note) { _, note in
+            guard let dictation, note != dictation.text else { return }
+            // Typing takes over; later transcript updates would overwrite the edit.
+            spoken.append(dictation.speech)
+            self.dictation = nil
+            if !voice.isContinuous { voice.stop() }
+        }
+    }
+
+    private var isListening: Bool { voice.isRecording && dictation != nil }
+
+    // MARK: Type
+
+    private var typeChips: some View {
+        HStack(spacing: 6) {
+            ForEach(Array(PinType.allCases.enumerated()), id: \.element) { offset, type in
+                TypeChip(type: type, isSelected: draft.type == type) { draft.type = type }
+                    .keyboardShortcut(KeyEquivalent(Character("\(offset + 1)")), modifiers: .command)
+                    .help("\(type.label) (⌘\(offset + 1))")
+            }
+        }
+    }
+
+    // MARK: Fields
+
+    private var noteField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("What’s wrong?", text: $draft.note, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 14))
+                .lineLimit(3...8)
+                .focused($focus, equals: .note)
+                .onSubmit(submit)
+                .onKeyPress(.return, phases: .down, action: insertNewlineIfShifted)
+
+            HStack(spacing: 8) {
+                if let message = voiceError ?? voice.errorMessage {
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(PinpointStyle.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                micButton
+            }
+        }
+        .padding(10)
+        .fieldChrome(isFocused: focus == .note)
+    }
+
+    private var expectedField: some View {
+        TextField("Expected behavior (optional)", text: $draft.expectedBehavior, axis: .vertical)
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .lineLimit(1...4)
+            .focused($focus, equals: .expected)
+            .onSubmit(submit)
+            .onKeyPress(.return, phases: .down, action: insertNewlineIfShifted)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .fieldChrome(isFocused: focus == .expected)
+    }
+
+    private func insertNewlineIfShifted(_ press: KeyPress) -> KeyPress.Result {
+        guard press.modifiers.contains(.shift),
+              let editor = NSApp.keyWindow?.firstResponder as? NSTextView
+        else { return .ignored }
+        editor.insertNewlineIgnoringFieldEditor(nil)
+        return .handled
+    }
+
+    // MARK: Dictation
+
+    private var micButton: some View {
+        Button(action: toggleVoice) {
+            HStack(spacing: 5) {
+                Image(systemName: isListening ? "mic.fill" : "mic")
+                    .symbolEffect(.pulse, isActive: isListening && !reduceMotion)
+                Text(isListening ? "Listening" : "Dictate")
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(isListening ? PinpointStyle.coral : .secondary)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(
+                isListening ? PinpointStyle.coral.opacity(0.18) : .white.opacity(0.08),
+                in: .capsule
+            )
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut("d", modifiers: .command)
+        .disabled(isStartingVoice)
+        .help(isListening ? "Stop dictation (⌘D)" : "Dictate the note (⌘D)")
+    }
+
+    private func toggleVoice() {
+        if isListening {
+            voice.stop()
+            return
+        }
+        voiceError = nil
+        if let dictation { spoken.append(dictation.speech) }
+        dictation = Dictation(base: draft.note)
+        if voice.isRecording {
+            // Live narration went on while the user typed; pick it up from here.
+            voice.clearTranscript()
+            return
+        }
+        isStartingVoice = true
+        Task {
+            defer { isStartingVoice = false }
+            do {
+                try await startVoice()
+            } catch {
+                dictation = nil
+                voiceError = error.localizedDescription
+            }
+            focus = .note
+        }
+    }
+
+    /// Text typed before dictation started, plus everything heard since.
+    private struct Dictation {
+        var base = ""
+        /// Heard before `voice.transcript` was last cleared.
+        var earlierSpeech = ""
+        var transcript = ""
+
+        var speech: String { [earlierSpeech, transcript].filter { !$0.isEmpty }.joined(separator: " ") }
+
+        var text: String {
+            guard !speech.isEmpty, let last = base.last else { return base + speech }
+            return base + (last.isWhitespace ? "" : " ") + speech
+        }
+    }
+
+    // MARK: Boxes
+
+    private var boxRow: some View {
+        HStack(spacing: 8) {
+            Text(boxCount == 0 ? "Drag on the screen to add a box" : "Drag again to add #\(boxCount + 1)")
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            if boxCount > 0 {
+                Button(action: onUndoBox) {
+                    Label("Undo Box", systemImage: "arrow.uturn.backward").contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .help("Remove box #\(boxCount)")
+            }
+        }
+        .font(.system(size: 11, weight: .medium))
+        .padding(.horizontal, 2)
+    }
+
+    // MARK: Footer
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button(action: onCancel) {
+                HStack(spacing: 6) {
+                    ShortcutBadge("Esc")
+                    Text("Cancel")
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+            }
+            .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 8))
+            Spacer()
+            Button(action: submit) {
+                HStack(spacing: 8) {
+                    Text("Save Pin")
+                    ShortcutBadge("⌘↵")
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+            }
+            .buttonStyle(TactileButtonStyle(.coral, cornerRadius: 8))
+            .keyboardShortcut(.return, modifiers: .command)
+        }
+    }
+
+    private func submit() {
+        var trimmed = draft
+        trimmed.note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        trimmed.expectedBehavior = draft.expectedBehavior.trimmingCharacters(in: .whitespacesAndNewlines)
+        let speech = (spoken + [dictation?.speech ?? ""]).filter { !$0.isEmpty }.joined(separator: " ")
+        trimmed.rawVoiceTranscript = VoiceFeedbackStructurer.isSpoken(trimmed.note, in: speech) ? speech : nil
+        onSubmit(trimmed)
+    }
+}
+
+/// Also used by the review window.
+struct TypeChip: View {
+    let type: PinType
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: type.symbol)
+                    .font(.system(size: 10))
+                    .foregroundStyle(isSelected ? type.tint : .secondary)
+                Text(type.label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(isSelected ? type.tint.opacity(0.22) : .primary.opacity(0.07), in: .capsule)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private extension View {
+    func fieldChrome(isFocused: Bool) -> some View {
+        background(.white.opacity(isFocused ? 0.1 : 0.06), in: .rect(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(isFocused ? 0.3 : 0), lineWidth: 1)
+            }
+    }
+}

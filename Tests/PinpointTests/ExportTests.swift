@@ -1,0 +1,615 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+@testable import PinpointKit
+
+// MARK: - Fixtures
+
+private let directory = URL(fileURLWithPath: "/tmp/pinpoint-fixture/s1", isDirectory: true)
+
+private func makePin(
+    index: Int = 1,
+    title: String = "Save button does nothing",
+    annotated: String? = "pins/pin-001-annotated.png",
+    cropped: String? = nil,
+    selected: Bool = true
+) -> PinItem {
+    PinItem(
+        index: index,
+        title: title,
+        note: "Clicked Save twice.",
+        appName: "Google Chrome",
+        annotatedImagePath: annotated,
+        croppedImagePath: cropped,
+        isSelectedForExport: selected
+    )
+}
+
+private func makePNG(width: Int, height: Int) throws -> Data {
+    let context = try #require(CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    context.setFillColor(CGColor(red: 1, green: 0.3, blue: 0.3, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let data = NSMutableData()
+    let destination = try #require(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
+    let image = try #require(context.makeImage())
+    CGImageDestinationAddImage(destination, image, nil)
+    #expect(CGImageDestinationFinalize(destination))
+    return data as Data
+}
+
+/// Decodes an MCP image block, checking that the bytes really are a JPEG.
+private func decodeJPEG(_ block: [String: Any]) throws -> CGImage {
+    let base64 = try #require(block["data"] as? String)
+    let jpeg = try #require(Data(base64Encoded: base64))
+    let source = try #require(CGImageSourceCreateWithData(jpeg as CFData, nil))
+    #expect(CGImageSourceGetType(source) as String? == UTType.jpeg.identifier)
+    return try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+}
+
+private func withStore<T>(_ body: (SessionStore) async throws -> T) async throws -> T {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("pinpoint-export-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: base) }
+    return try await body(SessionStore(baseURL: base))
+}
+
+/// Creates and finalizes a session with one pin per PNG.
+private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> QASession {
+    let session = try await store.createSession()
+    for number in 1...pngs.count {
+        try await store.addPin(
+            makePin(title: "Pin title \(number)", annotated: nil),
+            annotatedPNG: pngs[number - 1], croppedPNG: nil, sessionID: session.id
+        )
+    }
+    return try await store.finalizeSession(id: session.id) {
+        MarkdownExporter.renderSession($0, sessionDirectory: $1)
+    }
+}
+
+// MARK: - Markdown
+
+@Suite struct MarkdownExporterTests {
+    @Test func rendersFullPin() {
+        var pin = makePin(cropped: "pins/pin-001-crop.png")
+        pin.type = .uxPolish
+        pin.expectedBehavior = "A toast confirms the save."
+        pin.beforeKeyframePath = "keyframes/kf-004.jpg"
+        pin.reproSteps = [
+            ActionEvent(kind: .appSwitch, appName: "Chrome", summary: "Switched to Chrome"),
+            ActionEvent(kind: .click, appName: "Chrome", summary: "Clicked\n“Save”"),
+        ]
+        let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: directory)
+
+        #expect(markdown.hasPrefix("## Pin #1 [UX Polish] — Save button does nothing\n"))
+        #expect(markdown.contains("**Note / Observed:** Clicked Save twice."))
+        #expect(markdown.contains("**Expected:** A toast confirms the save."))
+        #expect(markdown.contains("- App: Google Chrome"))
+        #expect(markdown.contains("![Annotated](/tmp/pinpoint-fixture/s1/pins/pin-001-annotated.png)"))
+        #expect(markdown.contains("![Cropped](/tmp/pinpoint-fixture/s1/pins/pin-001-crop.png)"))
+        #expect(markdown.contains("![Before](/tmp/pinpoint-fixture/s1/keyframes/kf-004.jpg)"))
+        #expect(markdown.contains(/1\. `\d\d:\d\d:\d\d` • Switched to Chrome\n2\. `\d\d:\d\d:\d\d` • Clicked “Save”/))
+    }
+
+    @Test func omitsEmptySections() {
+        let markdown = MarkdownExporter.renderPin(makePin(annotated: nil), sessionDirectory: directory)
+        for absent in ["Expected", "Screenshots", "Repro Trail", "Console Errors", "Failed Requests", "Window", "URL"] {
+            #expect(!markdown.contains(absent), "\(absent) should be omitted")
+        }
+    }
+
+    @Test func rendersTelemetryWhenPresent() {
+        var pin = makePin()
+        pin.consoleErrors = ["TypeError: x is undefined"]
+        pin.failedRequests = [
+            FailedRequestSummary(
+                method: "POST", url: "https://a.com/save?token=hunter2&id=1", statusCode: 500, timestamp: Date()
+            ),
+        ]
+        let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: directory)
+        #expect(markdown.contains("**Console Errors:**\n\n````text\nTypeError: x is undefined\n````"))
+        #expect(markdown.contains("`POST https://a.com/save?id=1` → 500"))
+    }
+
+    @Test func scrubsSecretsFromNotesAndURLs() {
+        let pin = PinItem(
+            note: "Pasted lin_api_AbC123dEf456 here", appName: "Chrome",
+            url: "https://a.com/invite/[REDACTED]?tab=1"
+        )
+        let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: directory)
+        #expect(!markdown.contains("lin_api_"))
+        #expect(markdown.contains("- URL: https://a.com/invite/[REDACTED]?tab=1"))
+    }
+
+    @Test func overridesReplaceOnlyMatchingAssets() {
+        let pin = makePin(cropped: "pins/pin-001-crop.png")
+        let markdown = MarkdownExporter.renderPin(
+            pin, sessionDirectory: directory,
+            assetURLOverrides: ["pins/pin-001-annotated.png": "https://uploads.linear.app/a"]
+        )
+        #expect(markdown.contains("![Annotated](https://uploads.linear.app/a)"))
+        #expect(markdown.contains("![Cropped](/tmp/pinpoint-fixture/s1/pins/pin-001-crop.png)"))
+    }
+
+    @Test func wrapsPathsThatWouldBreakLinks() {
+        let spaced = URL(fileURLWithPath: "/tmp/my files", isDirectory: true)
+        #expect(MarkdownExporter.renderPin(makePin(), sessionDirectory: spaced)
+            .contains("![Annotated](</tmp/my files/pins/pin-001-annotated.png>)"))
+    }
+
+    @Test func sessionHeaderAndSelection() {
+        let start = Date(timeIntervalSince1970: 1_780_000_000)
+        let session = QASession(
+            id: "20260528-abc", startedAt: start, endedAt: start.addingTimeInterval(252),
+            pins: [makePin(title: "Kept"), makePin(index: 2, title: "Skipped", selected: false)]
+        )
+        let selected = MarkdownExporter.renderSession(session, sessionDirectory: directory)
+        #expect(selected.hasPrefix("# Pinpoint QA Session `20260528-abc`\n"))
+        #expect(selected.contains("- **Duration:** 4m 12s"))
+        #expect(selected.contains("- **Pins:** 1 selected of 2"))
+        #expect(selected.contains("- **Session JSON:** `/tmp/pinpoint-fixture/s1/session.json`"))
+        #expect(selected.contains("Kept"))
+        #expect(!selected.contains("Skipped"))
+
+        let all = MarkdownExporter.renderSession(session, sessionDirectory: directory, selectedOnly: false)
+        #expect(all.contains("- **Pins:** 2\n"))
+        #expect(all.contains("## Pin #2 [Bug] — Skipped"))
+    }
+}
+
+// MARK: - MCP
+
+@Suite struct MCPServerTests {
+    private func call(_ store: SessionStore, _ method: String, _ params: [String: Any] = [:]) async throws -> [String: Any] {
+        let request: [String: Any] = ["jsonrpc": "2.0", "id": 7, "method": method, "params": params]
+        let line = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+        let reply = await MCPServer.handleRequestLine(line, store: store)
+        let response = try #require(reply)
+        #expect(!response.contains("\n"))
+        let object = try JSONSerialization.jsonObject(with: Data(response.utf8))
+        let json = try #require(object as? [String: Any])
+        #expect(json["jsonrpc"] as? String == "2.0")
+        #expect(json["id"] as? Int == 7)
+        return json
+    }
+
+    private func callTool(
+        _ store: SessionStore, _ name: String, _ arguments: [String: Any] = [:]
+    ) async throws -> (content: [[String: Any]], isError: Bool) {
+        let json = try await call(store, "tools/call", ["name": name, "arguments": arguments])
+        let result = try #require(json["result"] as? [String: Any])
+        let content = try #require(result["content"] as? [[String: Any]])
+        return (content, try #require(result["isError"] as? Bool))
+    }
+
+    @Test(arguments: [("2025-06-18", "2025-06-18"), ("2024-11-05", "2024-11-05"), ("1999-01-01", "2024-11-05")])
+    func initializeNegotiatesVersion(requested: String, expected: String) async throws {
+        try await withStore { store in
+            let json = try await call(store, "initialize", ["protocolVersion": requested])
+            let result = try #require(json["result"] as? [String: Any])
+            #expect(result["protocolVersion"] as? String == expected)
+            #expect((result["serverInfo"] as? [String: String]) == ["name": "pinpoint", "version": "0.1.0"])
+            #expect((result["capabilities"] as? [String: Any])?["tools"] != nil)
+        }
+    }
+
+    @Test func listsThreeToolsWithSchemas() async throws {
+        try await withStore { store in
+            let json = try await call(store, "tools/list")
+            let tools = try #require((json["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+            #expect(tools.map { $0["name"] as? String } == [
+                "pinpoint_list_sessions", "pinpoint_get_latest_session", "pinpoint_get_session",
+            ])
+            let schema = try #require(tools[2]["inputSchema"] as? [String: Any])
+            #expect(schema["type"] as? String == "object")
+            #expect(schema["required"] as? [String] == ["sessionId"])
+        }
+    }
+
+    @Test func protocolEdgeCases() async throws {
+        try await withStore { store in
+            let initialized = #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+            #expect(await MCPServer.handleRequestLine(initialized, store: store) == nil)
+            #expect(await MCPServer.handleRequestLine(#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#, store: store)
+                == #"{"id":"a","jsonrpc":"2.0","result":{}}"#)
+            #expect(await MCPServer.handleRequestLine("{nope", store: store)?.contains("-32700") == true)
+            #expect(await MCPServer.handleRequestLine("[]", store: store)?.contains("-32600") == true)
+
+            let batch = #"[{"jsonrpc":"2.0","id":1,"method":"ping"},\#(initialized)]"#
+            #expect(await MCPServer.handleRequestLine(batch, store: store)
+                == #"[{"id":1,"jsonrpc":"2.0","result":{}}]"#)
+
+            for (method, params, code) in [
+                ("nope", [:], -32601),
+                ("tools/call", ["name": "nope"], -32602),
+                ("tools/call", ["name": "pinpoint_get_session"], -32602),
+                ("tools/call", ["name": "pinpoint_list_sessions", "arguments": ["limit": "x"]], -32602),
+            ] as [(String, [String: Any], Int)] {
+                let error = try await call(store, method, params)["error"] as? [String: Any]
+                #expect(error?["code"] as? Int == code)
+            }
+        }
+    }
+
+    @Test func listsSessions() async throws {
+        try await withStore { store in
+            let session = try await seedSession(in: store, pngs: [try makePNG(width: 4, height: 4)])
+            let (content, _) = try await callTool(store, "pinpoint_list_sessions")
+            let text = try #require(content[0]["text"] as? String)
+            let summaries = try JSONDecoder.pinpoint.decode([SessionSummary].self, from: Data(text.utf8))
+            #expect(summaries.map(\.id) == [session.id])
+            #expect(summaries[0].pinTitles == ["Pin title 1"])
+        }
+    }
+
+    @Test func latestSessionReturnsMarkdownAndDownscaledJPEG() async throws {
+        try await withStore { store in
+            let session = try await seedSession(in: store, pngs: [try makePNG(width: 2560, height: 1600)])
+            let (content, isError) = try await callTool(store, "pinpoint_get_latest_session")
+            #expect(!isError)
+            #expect(content.count == 2)
+            let markdown = try #require(content[0]["text"] as? String)
+            let path = store.directory(for: session.id).appendingPathComponent("pins/pin-001-annotated.png").path
+            #expect(markdown.contains("![Annotated](\(path))"))
+            #expect(markdown.contains("**Attached images, in order:** Pin #1\n"))
+
+            #expect(content[1]["type"] as? String == "image")
+            #expect(content[1]["mimeType"] as? String == "image/jpeg")
+            let image = try decodeJPEG(content[1])
+            #expect((image.width, image.height) == (1280, 800))
+
+            let textOnly = try await callTool(store, "pinpoint_get_latest_session", ["includeImages": false])
+            #expect(textOnly.content.count == 1)
+        }
+    }
+
+    @Test func capsImagesAndNeverUpscales() async throws {
+        try await withStore { store in
+            let png = try makePNG(width: 20, height: 60)
+            let session = try await seedSession(in: store, pngs: Array(repeating: png, count: 8))
+            let (content, _) = try await callTool(store, "pinpoint_get_session", ["sessionId": session.id])
+            #expect(content.count == 7)
+            #expect((content[0]["text"] as? String)?.contains("Pin #6. Open the paths above for the rest.") == true)
+            let image = try decodeJPEG(content[1])
+            #expect((image.width, image.height) == (20, 60))
+        }
+    }
+
+    @Test(arguments: ["../../etc", "..", "/etc/passwd", "a/b", "", "20260101-000000-abcdef"])
+    func rejectsUnsafeOrUnknownSessionIDs(id: String) async throws {
+        try await withStore { store in
+            let (content, isError) = try await callTool(store, "pinpoint_get_session", ["sessionId": id])
+            #expect(isError)
+            #expect((content[0]["text"] as? String)?.contains("No session found") == true)
+        }
+    }
+
+    @Test func emptyStoreIsNotAnError() async throws {
+        try await withStore { store in
+            let (content, isError) = try await callTool(store, "pinpoint_get_latest_session")
+            #expect(!isError)
+            #expect(content[0]["text"] as? String == "No finished Pinpoint sessions yet.")
+        }
+    }
+
+    @Test func framerHandlesBothFramings() {
+        func messages(_ chunks: [String]) -> [String] {
+            var framer = MCPServer.MessageFramer()
+            var result: [String] = []
+            for chunk in chunks {
+                framer.append(Data(chunk.utf8))
+                while let message = framer.next() { result.append((message.hasLengthHeader ? "L" : "N") + message.text) }
+            }
+            framer.finish()
+            while let message = framer.next() { result.append("E" + message.text) }
+            return result
+        }
+        #expect(messages(["{\"a\"", ":1}\n\r\n{}\r\n", "{\"tail\":1}"]) == ["N{\"a\":1}", "N{}", "E{\"tail\":1}"])
+        #expect(messages(["Content-Length: 4\r\nContent-Type: x\r\n\r\n{\"é", "", "Content-Length: 2\r\n\r\n{}{}\n"])
+            == ["L{\"é", "L{}", "N{}"])
+        #expect(messages(["Content-Type: x\r\nContent-Length: 2\r", "\n\r", "\n{", "}"]) == ["L{}"])
+    }
+
+    @Test func cliFallsThroughToGUIWithoutFlags() async throws {
+        try await withStore { store in
+            #expect(await MCPServer.runCLI(arguments: ["/path/Pinpoint", "-NSFoo", "YES"], store: store) == nil)
+            #expect(await MCPServer.runCLI(arguments: ["Pinpoint", "--latest"], store: store) == 1)
+            #expect(await MCPServer.runCLI(arguments: ["Pinpoint", "--show"], store: store) == 1)
+            #expect(await MCPServer.runCLI(arguments: ["Pinpoint", "--show", "../x"], store: store) == 1)
+        }
+    }
+}
+
+// MARK: - API key
+
+@Suite struct KeychainHelperTests {
+    @Test func resolvesInOrder() {
+        func resolve(_ keychain: String?, _ environment: String?, _ doppler: String?) -> String? {
+            KeychainHelper.resolve(
+                keychain: { keychain },
+                environment: environment.map { ["LINEAR_API_KEY": $0] } ?? [:],
+                doppler: { doppler }
+            ).map { "\($0.key):\($0.source.rawValue)" }
+        }
+        #expect(resolve("k", "e", "d") == "k:keychain")
+        #expect(resolve(" \n", "e", "d") == "e:environment")
+        #expect(resolve(nil, "", "d\n") == "d:doppler")
+        #expect(resolve(nil, nil, nil) == nil)
+    }
+
+    @Test func commandOutputSucceedsFailsAndTimesOut() {
+        #expect(KeychainHelper.output(of: "/bin/echo", ["hi"], timeout: 4) == "hi\n")
+        #expect(KeychainHelper.output(of: "/usr/bin/false", [], timeout: 4) == nil)
+        let start = Date()
+        #expect(KeychainHelper.output(of: "/bin/sleep", ["30"], timeout: 0.2) == nil)
+        #expect(Date().timeIntervalSince(start) < 5)
+    }
+}
+
+// MARK: - Linear
+
+/// Scripted Linear backend. Each `session` gets its own handler and call log, so tests can run in parallel.
+private final class LinearStub: URLProtocol, @unchecked Sendable {
+    struct Call: Sendable {
+        let method: String
+        let url: String
+        let headers: [String: String]
+        let body: Data
+
+        var variables: [String: Any] {
+            let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+            return json?["variables"] as? [String: Any] ?? [:]
+        }
+        var input: [String: Any] { variables["input"] as? [String: Any] ?? [:] }
+        func isOperation(_ name: String) -> Bool { String(decoding: body, as: UTF8.self).contains("\(name)(") }
+    }
+    typealias Handler = @Sendable (Call, _ priorCalls: [Call]) -> (Int, String)
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
+    nonisolated(unsafe) private static var recorded: [String: [Call]] = [:]
+
+    static func session(_ handler: @escaping Handler) -> (session: URLSession, calls: @Sendable () -> [Call]) {
+        let id = UUID().uuidString
+        lock.withLock { handlers[id] = handler }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LinearStub.self]
+        configuration.httpAdditionalHeaders = ["X-Stub": id]
+        return (URLSession(configuration: configuration), { lock.withLock { recorded[id] ?? [] } })
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let headers = request.allHTTPHeaderFields ?? [:]
+        let id = headers["X-Stub"] ?? ""
+        let call = Call(
+            method: request.httpMethod ?? "", url: request.url!.absoluteString, headers: headers,
+            body: request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
+        )
+        let (status, body) = Self.lock.withLock {
+            let prior = Self.recorded[id] ?? []
+            Self.recorded[id] = prior + [call]
+            return Self.handlers[id]!(call, prior)
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private static func read(_ stream: InputStream) -> Data {
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { data.append(buffer, count: count) }
+        return data
+    }
+
+    static let happyPath: Handler = { call, prior in
+        if call.method == "PUT" { return (200, "") }
+        if call.isOperation("teams") {
+            return (200, #"{"data":{"teams":{"nodes":[{"id":"team-1","key":"VID","name":"Videntic"}]}}}"#)
+        }
+        if call.isOperation("fileUpload") {
+            let name = call.variables["filename"] as? String ?? ""
+            return (200, """
+                {"data":{"fileUpload":{"success":true,"uploadFile":{
+                "uploadUrl":"https://storage.example.com/\(name)?sig=1",
+                "assetUrl":"https://uploads.linear.app/\(name)",
+                "headers":[{"key":"x-goog-content-length-range","value":"1,99"},{"key":"Content-Disposition","value":"inline"}]
+                }}}}
+                """)
+        }
+        let number = prior.operations("issueCreate").count + 1
+        return (200, """
+            {"data":{"issueCreate":{"success":true,"issue":{"id":"i\(number)","identifier":"VID-\(number)",
+            "url":"https://linear.app/x/issue/VID-\(number)","title":"T\(number)"}}}}
+            """)
+    }
+}
+
+// Named helpers rather than inline closures: with several closures next to `#expect` in one test body, Swift 6.3.3 was
+// seen running the wrong one, so a filter silently returned another filter's result.
+extension [LinearStub.Call] {
+    fileprivate func operations(_ name: String) -> [LinearStub.Call] { filter { $0.isOperation(name) } }
+    fileprivate func using(_ method: String) -> [LinearStub.Call] { filter { $0.method == method } }
+}
+
+@Suite struct LinearClientTests {
+    /// Two selected pins (the first with a crop) around one deselected pin, with real files on disk.
+    private func withSession<T>(_ body: (QASession, URL) async throws -> T) async throws -> T {
+        try await withStore { store in
+            let session = try await store.createSession()
+            let png = try makePNG(width: 4, height: 4)
+            for (title, crop, selected) in [("First", png, true), ("Hidden", nil, false), ("Third", nil, true)] as [(String, Data?, Bool)] {
+                try await store.addPin(
+                    makePin(title: title, annotated: nil, selected: selected),
+                    annotatedPNG: png, croppedPNG: crop, sessionID: session.id
+                )
+            }
+            return try await body(try await store.loadSession(id: session.id), store.directory(for: session.id))
+        }
+    }
+
+    @Test func shipsOneIssuePerSelectedPin() async throws {
+        try await withSession { session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            let results = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: " Bearer lin_api_abc\n", teamKey: "vid", grouped: false
+            )
+            #expect(results.map(\.identifier) == ["VID-1", "VID-2"])
+
+            let graphQL = calls().using("POST")
+            #expect(graphQL.count == 6)
+            for call in graphQL {
+                #expect(call.url == "https://api.linear.app/graphql")
+                #expect(call.headers["Authorization"] == "lin_api_abc")
+            }
+            #expect(graphQL[0].variables["key"] as? String == "VID")
+
+            let png = try makePNG(width: 4, height: 4)
+            var uploadedNames: Set<String> = []
+            for upload in graphQL.operations("fileUpload") {
+                uploadedNames.insert(upload.variables["filename"] as? String ?? "")
+                #expect(upload.variables["size"] as? Int == png.count)
+                #expect(upload.variables["contentType"] as? String == "image/png")
+            }
+            #expect(uploadedNames == ["pin-001-annotated.png", "pin-001-crop.png", "pin-003-annotated.png"])
+
+            let puts = calls().using("PUT")
+            #expect(puts.count == 3)
+            for put in puts {
+                #expect(put.url.hasPrefix("https://storage.example.com/pin-"))
+                #expect(put.headers["Content-Type"] == "image/png")
+                #expect(put.headers["x-goog-content-length-range"] == "1,99")
+                #expect(put.headers["Content-Disposition"] == "inline")
+                #expect(put.headers["Authorization"] == nil)
+                #expect(put.body == png)
+            }
+
+            let issues = graphQL.operations("issueCreate").map(\.input)
+            try #require(issues.count == 2)
+            #expect(issues[0]["title"] as? String == "First")
+            #expect(issues[1]["title"] as? String == "Third")
+            #expect(issues[0]["teamId"] as? String == "team-1")
+            let description = try #require(issues[0]["description"] as? String)
+            #expect(description.contains("![Annotated](https://uploads.linear.app/pin-001-annotated.png)"))
+            #expect(description.contains("![Cropped](https://uploads.linear.app/pin-001-crop.png)"))
+            #expect(!description.contains(directory.path))
+        }
+    }
+
+    @Test func shipsOneGroupedIssue() async throws {
+        try await withSession { session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            let results = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "lin_api_abc", teamKey: "VID", grouped: true
+            )
+            #expect(results.map(\.identifier) == ["VID-1"])
+            let issues = calls().operations("issueCreate").map(\.input)
+            #expect(issues.count == 1)
+            #expect(issues[0]["title"] as? String == "QA session: First (+1 more)")
+            let description = try #require(issues[0]["description"] as? String)
+            #expect(description.contains("uploads.linear.app/pin-001-annotated.png"))
+            #expect(description.contains("uploads.linear.app/pin-003-annotated.png"))
+            #expect(!description.contains("Hidden"))
+            #expect(!description.contains(directory.path))
+        }
+    }
+
+    @Test func missingScreenshotIsCalledOutInsteadOfLinkingLocally() async throws {
+        try await withSession { session, directory in
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("pins/pin-003-annotated.png"))
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+            )
+            let last = try #require(calls().operations("issueCreate").last?.input["description"] as? String)
+            #expect(last.contains("screenshot file was missing"))
+            #expect(!last.contains("![Annotated]"))
+        }
+    }
+
+    @Test func unknownTeamStopsBeforeUploading() async throws {
+        try await withSession { session, directory in
+            let (urlSession, calls) = LinearStub.session { _, _ in (200, #"{"data":{"teams":{"nodes":[]}}}"#) }
+            await #expect(throws: PinpointError.linearTeamNotFound("NOPE")) {
+                try await LinearClient(urlSession: urlSession).shipSession(
+                    session, directory: directory, apiKey: "k", teamKey: "nope", grouped: false
+                )
+            }
+            #expect(calls().count == 1)
+        }
+    }
+
+    @Test func failedUploadCreatesNoIssues() async throws {
+        try await withSession { session, directory in
+            let (urlSession, calls) = LinearStub.session { call, prior in
+                call.method == "PUT" ? (403, "denied") : LinearStub.happyPath(call, prior)
+            }
+            await #expect(throws: PinpointError.self) {
+                try await LinearClient(urlSession: urlSession).shipSession(
+                    session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+                )
+            }
+            #expect(calls().operations("issueCreate").isEmpty)
+        }
+    }
+
+    @Test func partialFailureNamesCreatedIssues() async throws {
+        try await withSession { session, directory in
+            let (urlSession, _) = LinearStub.session { call, prior in
+                call.isOperation("issueCreate") && !prior.operations("issueCreate").isEmpty
+                    ? (400, #"{"data":{"issueCreate":null},"errors":[{"message":"Bad","extensions":{"userPresentableMessage":"Rate limited"}}]}"#)
+                    : LinearStub.happyPath(call, prior)
+            }
+            let error = await #expect(throws: PinpointError.self) {
+                try await LinearClient(urlSession: urlSession).shipSession(
+                    session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+                )
+            }
+            let message = try #require(error?.errorDescription)
+            #expect(message.contains("Created VID-1, then pin #3 failed"))
+            #expect(message.contains("Rate limited"))
+        }
+    }
+
+    @Test func nothingSelectedMakesNoRequests() async throws {
+        let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+        let session = QASession(id: "s1", pins: [makePin(selected: false)])
+        let results = try await LinearClient(urlSession: urlSession).shipSession(
+            session, directory: directory, apiKey: "k", teamKey: "VID", grouped: true
+        )
+        #expect(results.isEmpty)
+        #expect(calls().isEmpty)
+    }
+
+    @Test(arguments: [
+        ("lin_api_x", "lin_api_x"), ("Bearer lin_api_x", "lin_api_x"),
+        ("bearer lin_oauth_x", "Bearer lin_oauth_x"), ("lin_oauth_x", "Bearer lin_oauth_x"),
+    ])
+    func formatsAuthorization(key: String, expected: String) throws {
+        #expect(try LinearClient.authorization(for: key) == expected)
+    }
+
+    @Test(arguments: ["", "  \n", "Bearer "])
+    func rejectsBlankKey(key: String) {
+        #expect(throws: PinpointError.linearAPIKeyMissing) { try LinearClient.authorization(for: key) }
+    }
+
+    @Test(arguments: [(401, "{}", "rejected the API key"), (502, "<html>", "HTTP 502"), (200, "{}", "Unexpected response")])
+    func reportsBadResponses(status: Int, body: String, expected: String) throws {
+        let error = #expect(throws: PinpointError.self) {
+            let _: LinearClient.TeamsData = try LinearClient.parse(Data(body.utf8), status: status)
+        }
+        #expect(error?.errorDescription?.contains(expected) == true)
+    }
+}

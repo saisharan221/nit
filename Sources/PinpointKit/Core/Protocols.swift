@@ -23,11 +23,20 @@ public protocol ScreenCapturing: Sendable {
     func captureFreezeFrame() async throws -> CGImage
     /// Downscaled JPEG, encoded off the main thread.
     func captureKeyframeData(maxWidth: Int, quality: Double) async throws -> Data
-    /// CPU-bound; call off the main actor. `croppedPNG` is nil when there is no selection.
+    /// CPU-bound; call off the main actor. Boxes are numbered in order. `croppedPNG` is nil when there are none.
     func renderPinAssets(
         from image: CGImage,
-        selectionRect: NormalizedRect?
+        selectionRects: [NormalizedRect]
     ) throws -> (annotatedPNG: Data, croppedPNG: Data?)
+}
+
+extension ScreenCapturing {
+    public func renderPinAssets(
+        from image: CGImage,
+        selectionRect: NormalizedRect?
+    ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
+        try renderPinAssets(from: image, selectionRects: [selectionRect].compactMap(\.self))
+    }
 }
 
 /// Main-actor bound because `NSEvent` monitors and `NSWorkspace` notifications deliver there.
@@ -47,10 +56,17 @@ public protocol EventTracking: AnyObject {
 @MainActor
 public protocol VoiceTranscribing: ObservableObject {
     var isRecording: Bool { get }
+    /// True while live narration runs from the HUD, which outlives any single pin.
+    var isContinuous: Bool { get }
+    /// Everything heard since recording started or `clearTranscript()`.
     var transcript: String { get }
     var errorMessage: String? { get }
     func start() async throws
     func stop()
+    /// Only what was said in the last `seconds`.
+    func recentTranscript(within seconds: TimeInterval) -> String
+    /// Forgets what was heard so far without interrupting recording.
+    func clearTranscript()
 }
 
 public struct LinearIssueResult: Codable, Equatable, Sendable {

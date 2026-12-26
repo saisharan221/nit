@@ -1,0 +1,518 @@
+import AppKit
+import Combine
+
+/// Runs a QA session end to end. Everything the user can do from a hotkey, the HUD, the menubar or a window goes
+/// through here; `SessionStore` stays the only source of truth for what was captured.
+@MainActor
+public final class SessionController: ObservableObject {
+    private static let narrationLeadIn: TimeInterval = 15
+    private static let reproStepLimit = 15
+    private static let recentSessionLimit = 10
+
+    /// Nil when idle.
+    @Published public private(set) var liveSession: LiveSessionStatus?
+    /// Finished sessions, newest first.
+    @Published public private(set) var recentSessions: [SessionSummary] = []
+    @Published public private(set) var errorMessage: String?
+
+    public let permissions = PermissionsManager()
+
+    private let store: SessionStore
+    private let settingsStore: SettingsStore
+    private let capturer = ScreenCapturer()
+    private let tracker = EventTracker()
+    private let hotKeys = HotKeyManager()
+    private let voice = VoiceTranscriber()
+    private let overlay: PinOverlayController<VoiceTranscriber>
+    private let review = SessionReviewWindowController()
+    private let settingsWindow = SettingsWindowController()
+    private lazy var hud = FloatingHUDController(
+        onPinIssue: { [weak self] in self?.pinIssue() },
+        onEndSession: { [weak self] in self?.endSession() },
+        onToggleVoice: { [weak self] in self?.toggleVoice() }
+    )
+
+    private var liveSessionID: String?
+    /// True while a session is starting or ending, so a second key press can't start or end it twice.
+    private var isTransitioning = false
+    private var pinTask: Task<Void, Never>?
+    private var keyframeTask: Task<Void, Never>?
+    private var lastKeyframeAt = Date.distantPast
+    private var isShipping = false
+    private var subscriptions: Set<AnyCancellable> = []
+
+    public init(store: SessionStore = SessionStore(), settingsStore: SettingsStore = SettingsStore()) {
+        self.store = store
+        self.settingsStore = settingsStore
+        overlay = PinOverlayController(voice: voice)
+    }
+
+    // MARK: App lifecycle
+
+    /// Call once the app has launched. Shows no windows.
+    public func activate() {
+        hotKeys.onAction = { [weak self] action in
+            switch action {
+            case .toggleSession: self?.toggleSession()
+            case .pinIssue: self?.pinIssue()
+            case .endSession: self?.endSession()
+            }
+        }
+        registerHotKeys([.toggleSession])
+        tracker.onSignificantAction = { [weak self] event in
+            // `EventTracker` is main-actor bound and calls this synchronously.
+            MainActor.assumeIsolated { self?.captureKeyframe(after: event) }
+        }
+        voice.$isRecording.sink { [weak self] isRecording in
+            guard let self else { return }
+            hud.isVoiceActive = isRecording && voice.isContinuous
+        }.store(in: &subscriptions)
+        voice.$errorMessage.compactMap(\.self).sink { [weak self] message in
+            // The composer shows its own dictation errors.
+            guard let self, !overlay.isPresented else { return }
+            hud.showMessage(message)
+        }.store(in: &subscriptions)
+        review.onClose = { [weak self] in
+            Task { await self?.refreshRecentSessions() }
+        }
+
+        let keyframeLimit = settingsStore.load().maxUnpinnedKeyframes
+        Task {
+            await store.setMaxUnpinnedKeyframes(keyframeLimit)
+            await recoverInterruptedSessions()
+            await refreshRecentSessions()
+        }
+    }
+
+    /// Finishes whatever is in progress. An open pin that wasn't saved is dropped.
+    public func prepareToQuit() async {
+        overlay.cancel()
+        await review.model?.saveEdits()
+        if liveSession != nil { await finishSession(endedAt: Date(), opensReview: false) }
+        hotKeys.unregisterAll()
+    }
+
+    /// Finalizes sessions a crash or force-quit left open, so their pins can still be reviewed and shipped.
+    private func recoverInterruptedSessions() async {
+        for summary in await store.listSessions(limit: Self.recentSessionLimit)
+        where summary.endedAt == nil && summary.pinCount > 0 && summary.id != liveSessionID {
+            let lastPin = try? await store.loadSession(id: summary.id).pins.last?.createdAt
+            _ = try? await store.finalizeSession(
+                id: summary.id,
+                endedAt: lastPin ?? summary.startedAt,
+                markdown: Self.markdown
+            )
+        }
+    }
+
+    // MARK: Session
+
+    public func toggleSession() {
+        if liveSession == nil { startSession() } else { endSession() }
+    }
+
+    public func startSession() {
+        Task { await beginSession(capturingWarmup: true) }
+    }
+
+    /// Returns whether a session is live afterwards.
+    @discardableResult
+    private func beginSession(capturingWarmup: Bool) async -> Bool {
+        guard liveSession == nil else { return true }
+        guard !isTransitioning, ensureScreenRecording() else { return false }
+        isTransitioning = true
+        defer { isTransitioning = false }
+        do {
+            let session = try await store.createSession()
+            let status = LiveSessionStatus(startedAt: session.startedAt)
+            liveSessionID = session.id
+            liveSession = status
+            lastKeyframeAt = .distantPast
+            tracker.start()
+            hud.show(status)
+            errorMessage = nil
+            registerHotKeys(Set(HotKeyAction.allCases))
+            // The first capture is several times slower than the rest, so get it over with before the first pin.
+            if capturingWarmup { captureKeyframe(appName: NSWorkspace.shared.frontmostApplication?.localizedName) }
+            return true
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    public func endSession() {
+        // Ending now would throw away the pin being written; Esc or Save first.
+        guard !overlay.isPresented else { return NSSound.beep() }
+        let endedAt = Date()
+        Task { await finishSession(endedAt: endedAt, opensReview: true) }
+    }
+
+    private func finishSession(endedAt: Date, opensReview: Bool) async {
+        guard liveSession != nil, !isTransitioning else { return }
+        isTransitioning = true
+        defer { isTransitioning = false }
+        // A pin may still be saving, or a cancelled Quick Pin discarding its session.
+        await pinTask?.value
+        guard let id = liveSessionID else { return }
+        let events = stopCapturing()
+        do {
+            try await store.updateSession(id) { $0.recentEvents = events }
+            try await store.finalizeSession(id: id, endedAt: endedAt, markdown: Self.markdown)
+            await refreshRecentSessions()
+            if opensReview { try await showReview(of: id) }
+        } catch {
+            report(error)
+        }
+    }
+
+    /// Back to idle. Returns the session's repro trail.
+    private func stopCapturing() -> [ActionEvent] {
+        keyframeTask?.cancel()
+        tracker.stop()
+        voice.stop()
+        voice.clearTranscript()
+        hud.hide()
+        registerHotKeys([.toggleSession])
+        liveSession = nil
+        liveSessionID = nil
+        return tracker.snapshotRecentEvents(limit: .max)
+    }
+
+    private func toggleVoice() {
+        if voice.isRecording { return voice.stop() }
+        // Failures arrive through `voice.errorMessage`.
+        Task { try? await voice.start(continuous: true) }
+    }
+
+    // MARK: Keyframes
+
+    private func captureKeyframe(after event: ActionEvent) {
+        guard event.kind != .pin else { return }
+        captureKeyframe(appName: event.appName, url: event.url)
+    }
+
+    /// Best effort: a failed background capture only costs a pin its "before" image.
+    private func captureKeyframe(appName: String?, url: String? = nil) {
+        let settings = settingsStore.load()
+        // Nothing is learned from the frozen screen, and overlapping captures would only queue up.
+        guard let id = liveSessionID, keyframeTask == nil, !overlay.isPresented,
+              Date().timeIntervalSince(lastKeyframeAt) >= settings.keyframeMinIntervalSeconds
+        else { return }
+        lastKeyframeAt = Date()
+        keyframeTask = Task { [capturer, store] in
+            defer { keyframeTask = nil }
+            // Captured and encoded off the main actor; only the JPEG comes back.
+            guard let data = try? await capturer.captureKeyframeData(
+                maxWidth: settings.maxKeyframeWidth,
+                quality: settings.jpegQuality
+            ), !Task.isCancelled else { return }
+            let frame = CapturedFrame(jpegData: data, appName: appName ?? "Unknown", url: url)
+            _ = try? await store.saveKeyframe(frame, sessionID: id)
+        }
+    }
+
+    // MARK: Pinning
+
+    /// When idle this is a Quick Pin: it starts a session first, and backing out of the pin discards that session.
+    public func pinIssue() {
+        guard pinTask == nil, !isTransitioning else { return }
+        pinTask = Task {
+            defer { pinTask = nil }
+            let isQuickPin = liveSession == nil
+            guard await beginSession(capturingWarmup: false), let id = liveSessionID else { return }
+            do {
+                let saved = try await capturePin(sessionID: id)
+                if isQuickPin, !saved { await discardSession(id) }
+            } catch {
+                report(error)
+            }
+        }
+    }
+
+    /// Returns whether a pin was saved; false when the user cancelled.
+    private func capturePin(sessionID: String) async throws -> Bool {
+        let pinTime = Date()
+        let reproSteps = tracker.snapshotRecentEvents(limit: Self.reproStepLimit)
+        // Reading the browser URL can take longer than the freeze, so the overlay doesn't wait for it.
+        let context = Task { await tracker.currentContext() }
+
+        // The only reference to the full-resolution frame outside the overlay. Cleared on both ways out.
+        var capturedImage: CGImage?
+        let screen: NSScreen
+        do {
+            let freeze = try await capturer.captureActiveDisplay()
+            guard let display = freeze.screen else {
+                throw PinpointError.captureFailed("The display was disconnected.")
+            }
+            capturedImage = freeze.image
+            screen = display
+        }
+
+        let draft = await present(capturedImage, on: screen)
+        guard let draft else {
+            capturedImage = nil
+            return false
+        }
+        let rendering = Task.detached(priority: .userInitiated) { [capturedImage, capturer] in
+            try capturedImage.map { try capturer.renderPinAssets(from: $0, selectionRects: draft.selectionRects) }
+        }
+        capturedImage = nil
+
+        let (appName, windowTitle, url) = await context.value
+        let pin = Self.makePin(
+            from: draft,
+            createdAt: pinTime,
+            appName: appName,
+            windowTitle: windowTitle,
+            url: url,
+            reproSteps: reproSteps
+        )
+        // A failed render mustn't lose what the user wrote.
+        let assets = await rendering.result
+        try await store.addPin(
+            pin,
+            annotatedPNG: try? assets.get()?.annotatedPNG,
+            croppedPNG: try? assets.get()?.croppedPNG,
+            sessionID: sessionID
+        )
+        tracker.record(.pin, appName: appName, windowTitle: windowTitle, url: url, at: pinTime)
+        let pinCount = (liveSession?.pinCount ?? 0) + 1
+        liveSession?.pinCount = pinCount
+        hud.updatePinCount(pinCount)
+        errorMessage = nil
+        if case .failure(let error) = assets { report(error) }
+        return true
+    }
+
+    /// Nil when cancelled. Live narration keeps running: its last few seconds start the note, the rest flows in.
+    private func present(_ image: CGImage?, on screen: NSScreen) async -> PinDraft? {
+        guard let image else { return nil }
+        let leadIn = voice.isContinuous ? voice.recentTranscript(within: Self.narrationLeadIn) : ""
+        voice.clearTranscript()
+        let draft = await withCheckedContinuation { continuation in
+            overlay.present(
+                image: image,
+                on: screen,
+                initialVoiceText: leadIn,
+                onSubmit: { continuation.resume(returning: $0) },
+                onCancel: { continuation.resume(returning: nil) }
+            )
+        }
+        // What was said for this pin shouldn't also start the next one.
+        voice.clearTranscript()
+        return draft
+    }
+
+    nonisolated static func makePin(
+        from draft: PinDraft,
+        createdAt: Date,
+        appName: String,
+        windowTitle: String?,
+        url: String?,
+        reproSteps: [ActionEvent]
+    ) -> PinItem {
+        var pin = PinItem(
+            createdAt: createdAt,
+            type: draft.type,
+            note: draft.note,
+            expectedBehavior: draft.expectedBehavior,
+            appName: appName,
+            windowTitle: windowTitle,
+            url: url,
+            selectionRects: draft.selectionRects,
+            rawVoiceTranscript: draft.rawVoiceTranscript,
+            reproSteps: reproSteps
+        )
+        if draft.usedVoice {
+            // From the note rather than the raw transcript, so corrections made in the composer count.
+            let feedback = VoiceFeedbackStructurer.structure(draft.note, expectedBehavior: draft.expectedBehavior)
+            pin.title = feedback.title
+            pin.note = feedback.note
+            pin.expectedBehavior = feedback.expectedBehavior
+        }
+        return pin
+    }
+
+    private func discardSession(_ id: String) async {
+        _ = stopCapturing()
+        await keyframeTask?.value
+        do { try await store.deleteSession(id: id) } catch { report(error) }
+    }
+
+    // MARK: Review
+
+    public func openReview(_ id: String) {
+        attempt { try await self.showReview(of: id) }
+    }
+
+    private func showReview(of id: String) async throws {
+        let session = try await store.loadSession(id: id)
+        review.show(
+            session: session,
+            directory: store.directory(for: id),
+            totalBytes: recentSessions.first { $0.id == id }?.totalBytes ?? session.totalBytes,
+            groupIssues: settingsStore.load().groupLinearIssues,
+            actions: SessionReviewActions(
+                onUpdatePin: { [store] in try await store.updatePin($0, sessionID: id) },
+                onDeletePin: { [store] in try await store.removePin(id: $0, sessionID: id) },
+                onCopyForT3: { [weak self] in try await self?.copyBrief(of: id) },
+                onShipToLinear: { [weak self] pinIDs, grouped in
+                    guard let self else { throw CancellationError() }
+                    return try await ship(pinIDs, of: id, grouped: grouped)
+                },
+                onOpenFolder: { [store] in _ = NSWorkspace.shared.open(store.directory(for: id)) },
+                // The window calls this after every saved edit or deletion, which keeps `bundle.md` and `latest.md`
+                // in step without rendering twice.
+                onReexportBundle: { [weak self] in
+                    guard let self else { return }
+                    try await store.finalizeSession(id: id, markdown: Self.markdown)
+                    await refreshRecentSessions()
+                }
+            )
+        )
+    }
+
+    public func copyForT3(_ id: String) {
+        attempt { try await self.copyBrief(of: id) }
+    }
+
+    private func copyBrief(of id: String) async throws {
+        let session = try await store.loadSession(id: id)
+        let markdown = MarkdownExporter.renderSession(session, sessionDirectory: store.directory(for: id))
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(markdown, forType: .string)
+    }
+
+    public func deleteSession(_ id: String) {
+        if review.model?.session.id == id { review.close() }
+        attempt {
+            try await self.store.deleteSession(id: id)
+            await self.refreshRecentSessions()
+        }
+    }
+
+    /// Links are saved issue by issue, so a failure partway can't lead to duplicates on the next try.
+    private func ship(_ pinIDs: [PinItem.ID], of id: String, grouped: Bool) async throws -> QASession {
+        guard !isShipping else { throw PinpointError.linearRequestFailed("Pins are already being shipped.") }
+        isShipping = true
+        defer { isShipping = false }
+        // Doppler and the Keychain can block for seconds.
+        let resolved = await Task.detached { KeychainHelper.resolveLinearAPIKey(allowDoppler: true) }.value
+        guard let apiKey = resolved?.key else { throw PinpointError.linearAPIKeyMissing }
+        let teamKey = settingsStore.load().linearTeamKey
+
+        // Read from disk rather than trusting the window's copy.
+        let pending = LinearClient.unshipped(try await store.loadSession(id: id), pinIDs: pinIDs)
+        let batches = grouped ? [pending.pins] : pending.pins.map { [$0] }
+        do {
+            for batch in batches where !batch.isEmpty {
+                var part = pending
+                part.pins = batch
+                let issues = try await LinearClient().shipSession(
+                    part,
+                    directory: store.directory(for: id),
+                    apiKey: apiKey,
+                    teamKey: teamKey,
+                    grouped: grouped
+                )
+                guard let issue = issues.first else { continue }
+                let shippedIDs = Set(batch.map(\.id))
+                try await store.updateSession(id) { session in
+                    for index in session.pins.indices where shippedIDs.contains(session.pins[index].id) {
+                        session.pins[index].linearIssueIdentifier = issue.identifier
+                        session.pins[index].linearIssueURL = issue.url
+                    }
+                }
+            }
+        } catch {
+            let partial = try? await store.finalizeSession(id: id, markdown: Self.markdown)
+            if let partial, review.model?.session.id == id { review.model?.applyLinearLinks(from: partial) }
+            throw error
+        }
+        return try await store.finalizeSession(id: id, markdown: Self.markdown)
+    }
+
+    // MARK: Settings
+
+    public func openSettings() {
+        settingsWindow.show(
+            settings: settingsStore.load(),
+            permissions: permissions,
+            actions: SettingsActions(
+                onSaveSettings: { [store, settingsStore] settings in
+                    try settingsStore.save(settings)
+                    Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
+                },
+                onSaveLinearKey: { key in
+                    try await Task.detached { try KeychainHelper.saveLinearAPIKey(key) }.value
+                },
+                onClearLinearKey: {
+                    try await Task.detached { try KeychainHelper.deleteLinearAPIKey() }.value
+                },
+                onResolveKeySource: {
+                    await Task.detached { KeychainHelper.resolveLinearAPIKey(allowDoppler: true)?.source ?? KeySource.none }.value
+                },
+                onMeasureDiskUsage: { [store] in await store.totalDiskUsage() },
+                onPruneSessions: { [weak self] cutoff in
+                    guard let self else { return 0 }
+                    let count = try await store.pruneSessions(olderThan: cutoff, activeSessionID: liveSessionID)
+                    await refreshRecentSessions()
+                    return count
+                },
+                onOpenDataFolder: { [store] in
+                    // Missing until the first session is recorded.
+                    try? FileManager.default.createDirectory(at: store.baseURL, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(store.baseURL)
+                }
+            )
+        )
+    }
+
+    // MARK: Helpers
+
+    private nonisolated static let markdown: @Sendable (QASession, URL) throws -> String = {
+        MarkdownExporter.renderSession($0, sessionDirectory: $1)
+    }
+
+    private func refreshRecentSessions() async {
+        recentSessions = await store.listSessions(limit: Self.recentSessionLimit).filter { $0.endedAt != nil }
+    }
+
+    private func registerHotKeys(_ actions: Set<HotKeyAction>) {
+        let refused = hotKeys.register(actions)
+        guard !refused.isEmpty else { return }
+        let shortcuts = refused.map(\.displayShortcut).sorted().joined(separator: " and ")
+        report("Another app is using \(shortcuts). Use the menubar or the floating controls instead.")
+    }
+
+    /// Pinpoint can do nothing without it, so ask right away instead of failing on the first pin.
+    private func ensureScreenRecording() -> Bool {
+        permissions.refresh()
+        guard permissions.screenRecording != .granted else { return true }
+        permissions.requestScreenRecording()
+        guard permissions.screenRecording != .granted else { return true }
+        report(PinpointError.permissionDenied(.screenRecording))
+        return false
+    }
+
+    private func attempt(_ work: @escaping @MainActor () async throws -> Void) {
+        Task {
+            do {
+                try await work()
+                errorMessage = nil
+            } catch {
+                report(error)
+            }
+        }
+    }
+
+    private func report(_ error: any Error) {
+        report(error.localizedDescription)
+    }
+
+    private func report(_ message: String) {
+        errorMessage = message
+        if hud.isVisible { hud.showMessage(message) }
+    }
+}
