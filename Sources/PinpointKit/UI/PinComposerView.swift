@@ -50,6 +50,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     private let boxCount: Int
     private let onUndoBox: () -> Void
     private let startVoice: () async throws -> UUID?
+    private let stopVoice: () -> Void
     private let onSubmit: (PinDraft) -> Void
     private let onCancel: () -> Void
 
@@ -63,28 +64,35 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     /// The dictation this composer started; typing stops only that one, never live narration.
     @State private var voiceToken: UUID?
     @State private var isStartingVoice = false
+    @State private var isSubmitting = false
     @State private var voiceError: String?
     @FocusState private var focus: Field?
 
     /// - Parameters:
     ///   - initialVoiceText: Narration from before the composer opened; starts the note.
+    ///   - listensOnOpen: The host started dictation for this pin; what it hears fills the note, even if the
+    ///     microphone is still starting.
     ///   - boxCount: Highlight boxes drawn so far.
     ///   - startVoice: Overrides `voice.start()`, for hosts that must make room for a permission prompt first.
+    ///   - stopVoice: Stops the host's own dictation when typing takes over.
     ///   - onSubmit: Receives trimmed text with `selectionRects` empty; the host owns the boxes.
     public init(
         voice: Voice,
         initialVoiceText: String = "",
+        listensOnOpen: Bool = false,
         boxCount: Int = 0,
         onUndoBox: @escaping () -> Void = {},
         startVoice: (() async throws -> UUID?)? = nil,
+        stopVoice: @escaping () -> Void = {},
         onSubmit: @escaping (PinDraft) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.voice = voice
         self.boxCount = boxCount
         self.onUndoBox = onUndoBox
-        // Narration that was already running keeps feeding the note.
-        let dictation = voice.isRecording || !initialVoiceText.isEmpty
+        self.stopVoice = stopVoice
+        // Everything heard since the pin began, including while the first box was dragged, keeps feeding the note.
+        let dictation = voice.isRecording || listensOnOpen || !initialVoiceText.isEmpty
             ? Dictation(earlierSpeech: initialVoiceText, transcript: voice.transcript)
             : nil
         _dictation = State(initialValue: dictation)
@@ -133,6 +141,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
             self.dictation = nil
             editedDictation = true
             if let voiceToken { voice.stop(token: voiceToken) }
+            stopVoice()
         }
     }
 
@@ -210,7 +219,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
             Button(action: toggleVoice) {
                 HStack(spacing: 5) {
                     if isListening {
-                        AudioWaveform(isActive: true, color: PinpointTheme.ember, width: 15, height: 10)
+                        LiveAudioWaveform(meter: voice.levelMeter, color: PinpointTheme.ember, width: 15, height: 10)
                     } else {
                         Image(systemName: "mic")
                             .font(.system(size: 10.5, weight: .medium))
@@ -343,7 +352,22 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         }
     }
 
+    /// Whisper reads speech about once a second, so the last words are fetched before saving.
     private func submit() {
+        guard !isSubmitting else { return }
+        guard dictation != nil, voice.isRecording || voice.localModel?.isReady == true else { return finishSubmit() }
+        isSubmitting = true
+        Task {
+            await voice.finishPendingSpeech()
+            if dictation != nil {
+                dictation?.transcript = voice.transcript
+                draft.note = dictation?.text ?? draft.note
+            }
+            finishSubmit()
+        }
+    }
+
+    private func finishSubmit() {
         var trimmed = draft
         trimmed.note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
         trimmed.expectedBehavior = draft.expectedBehavior.trimmingCharacters(in: .whitespacesAndNewlines)

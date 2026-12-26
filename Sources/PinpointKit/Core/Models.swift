@@ -376,8 +376,39 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
     public var maxKeyframeWidth = 1280
     public var jpegQuality = 0.55
     public var groupLinearIssues = false
+    /// Pressing ⌘⇧P starts listening right away, so the note fills in while you drag.
+    public var autoListenOnPin = true
+    public var whisperModel = WhisperModelVariant.accurate
 
     public init() {}
+}
+
+/// Local Whisper models, run on the Neural Engine. Downloaded once into `~/.pinpoint/models`.
+public enum WhisperModelVariant: String, Codable, CaseIterable, Sendable {
+    case accurate = "openai_whisper-small.en_217MB"
+    case fast = "openai_whisper-base.en"
+
+    public var label: String {
+        switch self {
+        case .accurate: "Accurate"
+        case .fast: "Fast"
+        }
+    }
+
+    public var approximateSize: String {
+        switch self {
+        case .accurate: "~218 MB"
+        case .fast: "~147 MB"
+        }
+    }
+
+    /// The Hugging Face repo WhisperKit reads this model's tokenizer from.
+    var tokenizerRepo: String {
+        switch self {
+        case .accurate: "openai/whisper-small.en"
+        case .fast: "openai/whisper-base.en"
+        }
+    }
 }
 
 // MARK: - JSON

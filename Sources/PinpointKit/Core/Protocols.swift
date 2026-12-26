@@ -61,11 +61,17 @@ public protocol VoiceTranscribing: ObservableObject {
     /// Everything heard since recording started or `clearTranscript()`.
     var transcript: String { get }
     var errorMessage: String? { get }
+    /// The live microphone level for waveforms, updated about 30 times a second while recording.
+    var levelMeter: AudioLevelMeter { get }
+    /// The local Whisper model, when this transcriber can use one.
+    var localModel: WhisperModelManager? { get }
     /// Returns a token naming this recording, or the one already running.
     @discardableResult func start() async throws -> UUID
     /// Stops the recording `token` names; nil stops whatever is recording. A stale token does nothing, so closing
     /// one pin can never cut off a newer recording.
     func stop(token: UUID?)
+    /// Brings `transcript` up to what was just said, waiting a moment at most. Recording carries on.
+    func finishPendingSpeech() async
     /// Only what was said in the last `seconds`.
     func recentTranscript(within seconds: TimeInterval) -> String
     /// Forgets what was heard so far without interrupting recording.

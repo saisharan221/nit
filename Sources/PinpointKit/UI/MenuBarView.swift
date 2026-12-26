@@ -289,6 +289,10 @@ private struct PermissionsSection: View {
                         permissions.openAccessibilitySettings()
                     }
                 }
+                Text("Not listed? Click **+** in System Settings and pick Pinpoint from Applications.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(10)
             .background(PinpointTheme.warning.opacity(0.08), in: .rect(cornerRadius: 9, style: .continuous))

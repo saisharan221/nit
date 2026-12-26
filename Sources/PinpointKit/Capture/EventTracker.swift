@@ -226,12 +226,24 @@ public final class EventTracker: EventTracking {
             self.bundleID = bundleID
         }
 
-        /// Nil for Pinpoint itself.
+        /// Nil for Pinpoint itself and for macOS's permission dialogs.
         init?(_ app: NSRunningApplication) {
-            guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+            guard Self.isTracked(pid: app.processIdentifier, bundleID: app.bundleIdentifier) else { return nil }
             pid = app.processIdentifier
             name = app.localizedName ?? app.bundleIdentifier ?? "Unknown"
             bundleID = app.bundleIdentifier
+        }
+
+        /// Permission and security prompts aren't part of the app under test; recording them would turn every
+        /// "Allow" into a repro step.
+        static let systemDialogBundleIDs: Set = [
+            "com.apple.UserNotificationCenter", "com.apple.coreservices.uiagent", "com.apple.SecurityAgent",
+            "com.apple.accessibility.universalAccessAuthWarn", "com.apple.CoreLocationAgent",
+            "com.apple.ScreenContinuity", "com.apple.tccd",
+        ]
+
+        static func isTracked(pid: pid_t, bundleID: String?) -> Bool {
+            pid != ProcessInfo.processInfo.processIdentifier && !systemDialogBundleIDs.contains(bundleID ?? "")
         }
     }
 
@@ -261,9 +273,11 @@ public final class EventTracker: EventTracking {
             async let activeURL = readURL(of: activeApp)
             let element = canInspect ? await ElementInspector.element(at: location) : nil
             // The Dock, menu bar extras and background windows take clicks without being the active app.
-            let clickedApp = element
-                .flatMap { NSRunningApplication(processIdentifier: $0.pid) }
-                .flatMap(TrackedApp.init)
+            let clickedProcess = element.flatMap { NSRunningApplication(processIdentifier: $0.pid) }
+            if let clickedProcess, !TrackedApp.isTracked(pid: clickedProcess.processIdentifier, bundleID: clickedProcess.bundleIdentifier) {
+                return
+            }
+            let clickedApp = clickedProcess.flatMap(TrackedApp.init)
             guard let app = clickedApp ?? activeApp else { return }
             let title = await Self.windowTitle(pid: app.pid)
             let url = await app == activeApp ? activeURL : readURL(of: app)
@@ -397,12 +411,26 @@ enum ElementInspector {
         return Element(pid: pid, role: best?.role, title: best?.title)
     }
 
-    /// The first non-empty label, or `sensitiveLabel` if any of them suggests the field holds a secret.
+    /// Roles that wrap a whole region; their labels are often the page's entire header text.
+    private static let containerRoles: Set = [
+        "AXWebArea", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXWindow", "AXUnknown", "AXLayoutArea", "AXList",
+    ]
+    /// A control's name is a few words. Longer text is a container reading out its contents.
+    static let maxLabelLength = 120
+    private static let maxContainerLabelLength = 60
+
+    /// The first usable label, or `sensitiveLabel` if any of them suggests the field holds a secret. Labels too long
+    /// to name a control are skipped, so the step reads "Clicked in Chrome" instead of a page of navigation text.
     static func safeLabel(role: String?, subrole: String?, labels: [String]) -> String? {
         if SecretRedactor.isSensitiveField(role: role, subrole: subrole, title: labels.joined(separator: " ")) {
             return sensitiveLabel
         }
-        return labels.lazy.map(EventTracker.cleaned).first { !$0.isEmpty }
+        let limit = containerRoles.contains(role ?? "") ? maxContainerLabelLength : maxLabelLength
+        return labels.lazy
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .filter { !$0.isEmpty && $0.count <= limit }
+            .map(EventTracker.cleaned)
+            .first { !$0.isEmpty }
     }
 
     private static func string(_ attribute: String, of element: AXUIElement) -> String? {

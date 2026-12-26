@@ -1,40 +1,57 @@
 import AVFoundation
 import Speech
 
-/// Dictation with Apple's recognizer, strictly on-device: audio never leaves the Mac, and a language without an
-/// on-device model is refused rather than sent to Apple's servers.
-/// `transcript` can still receive its final, punctuated wording shortly after `stop()`.
+/// Dictation that never leaves this Mac. Local Whisper transcribes once its model is ready; until then Apple's
+/// recognizer does, strictly on-device (a language without an on-device model is refused rather than sent to Apple).
 ///
-/// A continuous recording is for narrating a whole session: it survives silences and recognizer time limits, and keeps
-/// only the latest words.
+/// Every recording keeps going through silences, pauses and recognizer time limits until it is stopped, and keeps
+/// only the latest words. `transcript` can still receive its last words shortly after `stop()`.
 @MainActor
 public final class VoiceTranscriber: VoiceTranscribing {
     @Published public private(set) var isRecording = false
     public private(set) var isContinuous = false
     @Published public private(set) var transcript = ""
     @Published public private(set) var errorMessage: String?
+    /// The current recording is transcribed by local Whisper rather than Apple's recognizer.
+    @Published public private(set) var usesLocalWhisper = false
+    public let levelMeter = AudioLevelMeter()
+    public let localModel: WhisperModelManager?
 
     private var engine: AVAudioEngine?
+    private var sink: AudioTapSink?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
+    /// Kept after `stop()` until it has read the last words.
+    private var whisper: WhisperLiveTranscription?
     private var engineObservation: MainActorCleanup?
     private var dictation = DictationBuffer()
     private var ownership = RecordingOwnership()
 
     /// Bumped by `start()` and `stop()`, so a start that was waiting on a permission prompt can tell it was superseded.
     private var attempt = 0
-    /// The attempt whose results may update `transcript`.
+    /// The attempt whose recognizer results may update `transcript`.
     private var activeAttempt = 0
+    /// Bumped only by `start()`: the last words Whisper reads after `stop()` still belong to that recording.
+    private var recording = 0
     private var recognitionStartedAt = Date.distantPast
     private var quickFailures = 0
 
     /// About four minutes of nonstop speech, more than one pin ever needs.
-    private static let continuousWordLimit = 600
+    private static let wordLimit = 600
     private static let maxQuickFailures = 3
-    static let onDeviceUnavailable = "On-device speech recognition isn't available for this language in macOS Settings."
+    private static let tailTimeout: Duration = .seconds(2)
+    nonisolated static let onDeviceUnavailable = "On-device speech recognition isn't available for this language in macOS Settings."
+    static let contextualStrings = [
+        "Videntic", "Sira", "Pinpoint", "GitHub", "Linear", "T3", "MCP", "API", "modal", "dropdown", "sidebar",
+        "localhost", "staging",
+    ]
 
-    public init() {}
+    /// - Parameter localModel: Transcribes with local Whisper whenever its model is loaded. Nil uses only Apple's
+    ///   recognizer.
+    public init(localModel: WhisperModelManager? = nil) {
+        self.localModel = localModel
+    }
 
     /// Asks for permission on first use. On failure, sets `errorMessage` and throws the same error.
     @discardableResult
@@ -42,22 +59,29 @@ public final class VoiceTranscriber: VoiceTranscribing {
         try await start(continuous: false)
     }
 
+    /// - Parameter continuous: Live narration from the HUD, which outlives any single pin.
     @discardableResult
     public func start(continuous: Bool) async throws -> UUID {
         if isRecording { return ownership.current ?? ownership.begin() }
         let token = ownership.begin()
         attempt += 1
+        recording += 1
         let current = attempt
         task?.cancel()
         task = nil
+        whisper?.cancel()
+        whisper = nil
         errorMessage = nil
         transcript = ""
-        dictation = DictationBuffer(wordLimit: continuous ? Self.continuousWordLimit : nil)
+        dictation = DictationBuffer(wordLimit: Self.wordLimit)
         quickFailures = 0
+        let runner = localModel?.runner
+        // The first dictation fetches the model; Apple's recognizer covers until it is ready.
+        if runner == nil { localModel?.downloadIfWanted() }
         do {
-            try await Self.requestPermissions()
+            try await Self.requestPermissions(speech: runner == nil)
             guard current == attempt else { return token }
-            try beginRecording(attempt: current, continuous: continuous)
+            try beginRecording(attempt: current, continuous: continuous, whisper: runner)
         } catch {
             guard current == attempt else { return token }
             ownership.end()
@@ -78,8 +102,21 @@ public final class VoiceTranscriber: VoiceTranscribing {
         isRecording = false
         isContinuous = false
         releaseAudio()
-        // Not `cancel()`, which would discard the last words.
-        task?.finish()
+        levelMeter.reset()
+        if let whisper {
+            Task { [weak self] in
+                await whisper.finish(timeout: Self.tailTimeout)
+                if self?.whisper === whisper { self?.whisper = nil }
+            }
+        } else {
+            // Not `cancel()`, which would discard the last words.
+            task?.finish()
+        }
+    }
+
+    /// Whisper decodes about once a second; this reads what was said since, for a pin about to be saved.
+    public func finishPendingSpeech() async {
+        await whisper?.flush(timeout: Self.tailTimeout)
     }
 
     public func recentTranscript(within seconds: TimeInterval) -> String {
@@ -87,21 +124,28 @@ public final class VoiceTranscriber: VoiceTranscribing {
     }
 
     public func clearTranscript() {
+        if let whisper {
+            whisper.clear()
+            dictation.endUtterance()
+        }
         dictation.clear()
         transcript = ""
     }
 
     // MARK: Permissions
 
-    private nonisolated static func requestPermissions() async throws {
-        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
-            try requireUsageDescription("NSSpeechRecognitionUsageDescription")
-            await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { _ in continuation.resume() }
+    /// Whisper needs only the microphone; Apple's recognizer also needs Speech Recognition.
+    private nonisolated static func requestPermissions(speech: Bool) async throws {
+        if speech {
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+                try requireUsageDescription("NSSpeechRecognitionUsageDescription")
+                await withCheckedContinuation { continuation in
+                    SFSpeechRecognizer.requestAuthorization { _ in continuation.resume() }
+                }
             }
-        }
-        guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
-            throw PinpointError.permissionDenied(.speechRecognition)
+            guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+                throw PinpointError.permissionDenied(.speechRecognition)
+            }
         }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             try requireUsageDescription("NSMicrophoneUsageDescription")
@@ -121,13 +165,8 @@ public final class VoiceTranscriber: VoiceTranscribing {
 
     // MARK: Recording
 
-    private func beginRecording(attempt: Int, continuous: Bool) throws {
-        guard let recognizer = SFSpeechRecognizer() ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
-              recognizer.isAvailable
-        else { throw PinpointError.voiceUnavailable("speech recognition isn't available right now.") }
-        guard recognizer.supportsOnDeviceRecognition else {
-            throw PinpointError.voiceUnavailable(Self.onDeviceUnavailable)
-        }
+    private func beginRecording(attempt: Int, continuous: Bool, whisper runner: WhisperRunner?) throws {
+        let recognizer = runner == nil ? try Self.onDeviceRecognizer() : nil
 
         // A new engine each time: a reused one keeps the format of a microphone that may since have been unplugged.
         let engine = AVAudioEngine()
@@ -135,9 +174,15 @@ public final class VoiceTranscriber: VoiceTranscribing {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw PinpointError.voiceUnavailable("no microphone was found.")
         }
+        let id = recording
+        let store = AudioBufferStore()
+        let sink = AudioTapSink(inputFormat: format, store: store, onLevel: Self.levelHandler { [weak self] level in
+            guard let self, self.recording == id, self.isRecording else { return }
+            self.levelMeter.receive(level)
+        })
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.tap(feeding: sink))
         self.engine = engine
-        self.recognizer = recognizer
-        let request = connectRequest(to: engine)
+        self.sink = sink
 
         engine.prepare()
         do { try engine.start() } catch {
@@ -147,25 +192,51 @@ public final class VoiceTranscriber: VoiceTranscribing {
 
         isContinuous = continuous
         isRecording = true
-        recognize(request, with: recognizer, attempt: attempt)
+        usesLocalWhisper = runner != nil
+        if let runner {
+            activeAttempt = attempt
+            let live = WhisperLiveTranscription(store: store, runner: runner) { [weak self] update in
+                guard let self, self.recording == id else { return }
+                self.apply(update)
+            }
+            whisper = live
+            live.start()
+        } else if let recognizer {
+            self.recognizer = recognizer
+            recognize(connectRequest(), with: recognizer, attempt: attempt)
+        }
+    }
+
+    private nonisolated static func onDeviceRecognizer() throws -> SFSpeechRecognizer {
+        guard let recognizer = SFSpeechRecognizer() ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.isAvailable
+        else { throw PinpointError.voiceUnavailable("speech recognition isn't available right now.") }
+        guard recognizer.supportsOnDeviceRecognition else {
+            throw PinpointError.voiceUnavailable(Self.onDeviceUnavailable)
+        }
+        return recognizer
+    }
+
+    private func apply(_ update: WhisperLiveTranscription.Update) {
+        switch update {
+        case .open(let text):
+            dictation.replaceUtterance(text)
+        case .committed(let text):
+            dictation.replaceUtterance(text)
+            dictation.endUtterance()
+        }
+        transcript = dictation.text
     }
 
     /// Routes the microphone into a new request, replacing the previous one.
-    private func connectRequest(to engine: AVAudioEngine) -> SFSpeechAudioBufferRecognitionRequest {
+    private func connectRequest() -> SFSpeechAudioBufferRecognitionRequest {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.taskHint = .dictation
         request.requiresOnDeviceRecognition = true
-
-        let input = engine.inputNode
-        input.removeTap(onBus: 0)
-        input.installTap(
-            onBus: 0,
-            bufferSize: 1024,
-            format: input.outputFormat(forBus: 0),
-            block: Self.tap(feeding: request)
-        )
+        request.contextualStrings = Self.contextualStrings
+        sink?.route(to: request)
         self.request?.endAudio()
         self.request = request
         return request
@@ -183,15 +254,15 @@ public final class VoiceTranscriber: VoiceTranscribing {
         })
     }
 
-    /// The recognizer gives up after a long silence or its own time limit. Narration carries on with a new task on the
+    /// Apple's recognizer gives up after a pause or its own time limit. Recording carries on with a new task on the
     /// same microphone, unless tasks keep dying right away. Returns whether it did.
-    private func continueNarration() -> Bool {
-        guard isRecording, isContinuous, let engine, let recognizer else { return false }
+    private func continueRecognition() -> Bool {
+        guard isRecording, sink != nil, let recognizer else { return false }
         quickFailures = Date().timeIntervalSince(recognitionStartedAt) < 1 ? quickFailures + 1 : 0
         guard quickFailures < Self.maxQuickFailures else { return false }
         attempt += 1
         dictation.endUtterance()
-        recognize(connectRequest(to: engine), with: recognizer, attempt: attempt)
+        recognize(connectRequest(), with: recognizer, attempt: attempt)
         return true
     }
 
@@ -214,6 +285,8 @@ public final class VoiceTranscriber: VoiceTranscribing {
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
         engine = nil
+        sink?.route(to: nil)
+        sink = nil
         request?.endAudio()
         request = nil
     }
@@ -231,9 +304,9 @@ public final class VoiceTranscriber: VoiceTranscribing {
         case .text(let text, let endsUtterance, let isFinal):
             dictation.update(text, endsUtterance: endsUtterance)
             transcript = dictation.text
-            if isFinal, !continueNarration() { finishTask() }
+            if isFinal, !continueRecognition() { finishTask() }
         case .failed(let message):
-            if continueNarration() { return }
+            if continueRecognition() { return }
             // Stopping in silence also reports an error, which isn't worth showing.
             if isRecording { errorMessage = "Dictation stopped: \(message)" }
             finishTask()
@@ -249,8 +322,14 @@ public final class VoiceTranscriber: VoiceTranscribing {
     // Built outside the main actor because audio and speech frameworks call these on their own threads, where a
     // main-actor closure would trap.
 
-    private nonisolated static func tap(feeding request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
-        { buffer, _ in request.append(buffer) }
+    private nonisolated static func tap(feeding sink: AudioTapSink) -> AVAudioNodeTapBlock {
+        { buffer, _ in sink.receive(buffer) }
+    }
+
+    private nonisolated static func levelHandler(
+        _ deliver: @escaping @MainActor @Sendable (Float) -> Void
+    ) -> @Sendable (Float) -> Void {
+        { level in DispatchQueue.main.async { deliver(level) } }
     }
 
     private nonisolated static func resultHandler(
@@ -338,6 +417,15 @@ struct DictationBuffer {
             Word(text: word, heardAt: index < utterance.count ? utterance[index].heardAt : now)
         }
         utteranceEnded = endsUtterance
+    }
+
+    /// Replaces the current utterance outright, for a recognizer that re-reads it from the start every time.
+    mutating func replaceUtterance(_ newText: String, at now: Date = Date()) {
+        let newWords = newText.split(whereSeparator: \.isWhitespace)
+        utterance = newWords.enumerated().map { index, word in
+            Word(text: word, heardAt: index < utterance.count ? utterance[index].heardAt : now)
+        }
+        utteranceEnded = false
     }
 
     /// Whatever comes next starts a new utterance.

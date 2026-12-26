@@ -47,7 +47,12 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         super.init()
     }
 
-    public func show(settings: PinpointSettings, permissions: PermissionsManager, actions: SettingsActions) {
+    public func show(
+        settings: PinpointSettings,
+        permissions: PermissionsManager,
+        voiceModel: WhisperModelManager? = nil,
+        actions: SettingsActions
+    ) {
         permissions.refresh()
         if window == nil {
             let window = EditableWindow(
@@ -64,6 +69,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             let host = NSHostingView(rootView: SettingsView(
                 settings: settings,
                 permissions: permissions,
+                voiceModel: voiceModel,
                 actions: actions
             ))
             host.sizingOptions = []
@@ -87,17 +93,25 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 public struct SettingsView: View {
     @State private var settings: PinpointSettings
     @ObservedObject private var permissions: PermissionsManager
+    private let voiceModel: WhisperModelManager?
     private let actions: SettingsActions
     @State private var saveError: String?
 
-    public init(settings: PinpointSettings, permissions: PermissionsManager, actions: SettingsActions) {
+    public init(
+        settings: PinpointSettings,
+        permissions: PermissionsManager,
+        voiceModel: WhisperModelManager? = nil,
+        actions: SettingsActions
+    ) {
         _settings = State(initialValue: settings)
         self.permissions = permissions
+        self.voiceModel = voiceModel
         self.actions = actions
     }
 
     public var body: some View {
         Form {
+            VoiceSection(settings: $settings, model: voiceModel)
             LinearSection(settings: $settings, actions: actions)
             T3Section()
             StorageSection(settings: $settings, actions: actions)
@@ -135,6 +149,68 @@ private struct InlineError: View {
             .font(.system(size: 11))
             .foregroundStyle(PinpointTheme.warning)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - Voice
+
+private struct VoiceSection: View {
+    @Binding var settings: PinpointSettings
+    let model: WhisperModelManager?
+
+    var body: some View {
+        Section {
+            Toggle("Listen as soon as you press ⌘⇧P", isOn: $settings.autoListenOnPin)
+            if let model {
+                Picker("Local Whisper model", selection: $settings.whisperModel) {
+                    ForEach(WhisperModelVariant.allCases, id: \.self) { variant in
+                        Text("\(variant.label) · \(variant.approximateSize)").tag(variant)
+                    }
+                }
+                WhisperModelRow(model: model)
+            }
+        } header: {
+            Text("Voice")
+        } footer: {
+            Text("Dictation runs on this Mac. Until the model is ready, Apple’s on-device recognizer stands in.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct WhisperModelRow: View {
+    @ObservedObject var model: WhisperModelManager
+
+    var body: some View {
+        LabeledContent("Model") {
+            HStack(spacing: 10) {
+                switch model.status {
+                case .notDownloaded:
+                    Text("Not downloaded").foregroundStyle(.secondary)
+                    Button("Download Model", action: model.download)
+                case .downloading(let fraction):
+                    ProgressView(value: fraction).frame(width: 90)
+                    Text("Downloading \(Int(fraction * 100))%…")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                case .loading:
+                    ProgressView().controlSize(.small)
+                    Text("Preparing…").foregroundStyle(.secondary)
+                case .ready:
+                    Label("Ready · \(model.variant.approximateSize)", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(PinpointTheme.success)
+                    Button("Remove Model", action: model.remove)
+                case .failed(let message):
+                    Text(message)
+                        .foregroundStyle(PinpointTheme.warning)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Try Again", action: model.download)
+                }
+            }
+            .font(.system(size: 12))
+        }
     }
 }
 

@@ -247,31 +247,35 @@ struct PulsingDisc: View {
     }
 }
 
-/// Wispr Flow-inspired 5-bar breathing audio waveform driven entirely by Core Animation in the render server.
+/// Wispr Flow-inspired 5-bar audio waveform. Given a `level`, the bars follow the microphone: dots in silence, crisp
+/// bars while speaking. Without one, they breathe on their own, driven by Core Animation in the render server.
 /// Pauses cleanly whenever `isActive` is false or the hosting window closes, keeping main-thread CPU near 0%.
 struct AudioWaveform: View {
     let isActive: Bool
+    /// 0…1 microphone level; nil breathes instead.
+    var level: Float?
     var color: Color = PinpointTheme.ember
     var width: CGFloat = 17
     var height: CGFloat = 12
 
     var body: some View {
-        WaveformLayer(isActive: isActive, color: color, size: CGSize(width: width, height: height))
+        WaveformLayer(isActive: isActive, level: level, color: color, size: CGSize(width: width, height: height))
             .frame(width: width, height: height)
             .accessibilityHidden(true)
     }
 
     private struct WaveformLayer: NSViewRepresentable {
         let isActive: Bool
+        let level: Float?
         let color: Color
         let size: CGSize
 
         func makeNSView(context: Context) -> WaveformView {
-            WaveformView(isActive: isActive, color: NSColor(color), size: size)
+            WaveformView(isActive: isActive, level: level, color: NSColor(color), size: size)
         }
 
         func updateNSView(_ view: WaveformView, context: Context) {
-            view.update(isActive: isActive, color: NSColor(color))
+            view.update(isActive: isActive, level: level, color: NSColor(color))
         }
     }
 
@@ -289,14 +293,20 @@ struct AudioWaveform: View {
             [0.28, 0.66, 0.30, 0.74, 0.28],
         ]
         private static let durations: [CFTimeInterval] = [0.82, 0.66, 0.92, 0.72, 0.86]
+        /// How much of the level each bar shows, so a voice peaks in the middle.
+        private static let levelWeights: [CGFloat] = [0.55, 0.85, 1.0, 0.8, 0.6]
 
         private var bars: [CALayer] = []
         private var isActive: Bool
+        private var level: Float?
         private var barColor: NSColor
         private let viewSize: CGSize
+        /// Advances with every level, so neighboring bars never move in lockstep.
+        private var phase: CGFloat = 0
 
-        init(isActive: Bool, color: NSColor, size: CGSize) {
+        init(isActive: Bool, level: Float?, color: NSColor, size: CGSize) {
             self.isActive = isActive
+            self.level = level
             self.barColor = color
             self.viewSize = size
             super.init(frame: CGRect(origin: .zero, size: size))
@@ -320,12 +330,13 @@ struct AudioWaveform: View {
             }
         }
 
-        func update(isActive: Bool, color: NSColor) {
+        func update(isActive: Bool, level: Float?, color: NSColor) {
             barColor = color
             applyBarColor()
-            guard self.isActive != isActive else { return }
+            let modeChanged = self.isActive != isActive || (self.level == nil) != (level == nil)
             self.isActive = isActive
-            syncAnimations()
+            self.level = level
+            if modeChanged { syncAnimations() } else if level != nil { applyLevel() }
         }
 
         override func viewDidMoveToWindow() {
@@ -347,6 +358,7 @@ struct AudioWaveform: View {
 
         private func syncAnimations() {
             for bar in bars { bar.removeAllAnimations() }
+            if level != nil { return applyLevel() }
             guard isActive,
                   window != nil,
                   !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -362,6 +374,33 @@ struct AudioWaveform: View {
                 bar.add(anim, forKey: "wave")
             }
         }
+
+        private func applyLevel() {
+            let level = isActive ? CGFloat(level ?? 0) : 0
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            phase += 0.9
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(reduceMotion ? 0 : 0.09)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            for (index, bar) in bars.enumerated() {
+                let jitter = reduceMotion ? 1 : 0.78 + 0.22 * sin(phase + CGFloat(index) * 1.7)
+                let height = viewSize.height * level * Self.levelWeights[index] * jitter
+                bar.bounds.size.height = max(Self.barWidth, height)
+            }
+            CATransaction.commit()
+        }
+    }
+}
+
+/// A waveform that follows the microphone. Observes only the meter, so its 30 updates a second redraw nothing else.
+struct LiveAudioWaveform: View {
+    @ObservedObject var meter: AudioLevelMeter
+    var color: Color = PinpointTheme.ember
+    var width: CGFloat = 17
+    var height: CGFloat = 12
+
+    var body: some View {
+        AudioWaveform(isActive: true, level: meter.level, color: color, width: width, height: height)
     }
 }
 

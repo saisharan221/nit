@@ -26,6 +26,19 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Pinpoint" "$APP/Contents/MacOS/Pinpoint"
 
+# Swift 6.2+ back-deploys Span to macOS 14 and 15 through this library; later macOS ships it in /usr/lib/swift,
+# which stays first in the search path. Bundled so the app runs on Macs without the Command Line Tools.
+if otool -L "$APP/Contents/MacOS/Pinpoint" | grep -q "@rpath/libswiftCompatibilitySpan.dylib"; then
+    SPAN_LIB="$(find "$(xcode-select -p)" -path '*/swift-*/macosx/libswiftCompatibilitySpan.dylib' -print -quit)"
+    if [[ -z "$SPAN_LIB" ]]; then
+        echo "libswiftCompatibilitySpan.dylib not found in $(xcode-select -p)" >&2
+        exit 1
+    fi
+    mkdir -p "$APP/Contents/Frameworks"
+    lipo "$SPAN_LIB" -thin arm64 -output "$APP/Contents/Frameworks/libswiftCompatibilitySpan.dylib"
+    install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/Pinpoint"
+fi
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -124,6 +137,11 @@ iconutil -c icns "$WORK/Pinpoint.iconset" -o "$APP/Contents/Resources/Pinpoint.i
 
 if [[ -n "${DEVELOPER_ID:-}" ]]; then
     echo "==> Signing as $DEVELOPER_ID"
+    for library in "$APP"/Contents/Frameworks/*.dylib; do
+        if [[ -e "$library" ]]; then
+            codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$library"
+        fi
+    done
     # Without these, the hardened runtime blocks dictation and reading the browser URL.
     codesign --force --options runtime --timestamp --entitlements scripts/Pinpoint.entitlements \
         --sign "$DEVELOPER_ID" "$APP"

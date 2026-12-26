@@ -23,7 +23,8 @@ public final class SessionController: ObservableObject {
     private let capturer = ScreenCapturer()
     private let tracker = EventTracker()
     private let hotKeys = HotKeyManager()
-    private let voice = VoiceTranscriber()
+    private let whisperModel: WhisperModelManager
+    private let voice: VoiceTranscriber
     private let overlay: PinOverlayController<VoiceTranscriber>
     private let review = SessionReviewWindowController()
     private let settingsWindow = SettingsWindowController()
@@ -53,6 +54,8 @@ public final class SessionController: ObservableObject {
     public init(store: SessionStore = SessionStore(), settingsStore: SettingsStore = SettingsStore()) {
         self.store = store
         self.settingsStore = settingsStore
+        whisperModel = WhisperModelManager(variant: settingsStore.load().whisperModel, baseURL: store.baseURL)
+        voice = VoiceTranscriber(localModel: whisperModel)
         overlay = PinOverlayController(voice: voice)
     }
 
@@ -72,6 +75,9 @@ public final class SessionController: ObservableObject {
             // `EventTracker` is main-actor bound and calls this synchronously.
             MainActor.assumeIsolated { self?.captureKeyframe(after: event) }
         }
+        hud.levelMeter = voice.levelMeter
+        // Loaded ahead of the first dictation, at low priority, if it's already on disk.
+        whisperModel.prepare()
         voice.$isRecording.sink { [weak self] isRecording in
             guard let self else { return }
             hud.isVoiceActive = isRecording && voice.isContinuous
@@ -340,11 +346,13 @@ public final class SessionController: ObservableObject {
         guard let image else { return nil }
         let leadIn = voice.isContinuous ? voice.recentTranscript(within: Self.narrationLeadIn) : ""
         voice.clearTranscript()
+        let listens = settingsStore.load().autoListenOnPin
         let draft = await withCheckedContinuation { continuation in
             overlay.present(
                 image: image,
                 on: screen,
                 initialVoiceText: leadIn,
+                listensImmediately: listens,
                 onSubmit: { continuation.resume(returning: $0) },
                 onCancel: { continuation.resume(returning: nil) }
             )
@@ -503,9 +511,11 @@ public final class SessionController: ObservableObject {
         settingsWindow.show(
             settings: settingsStore.load(),
             permissions: permissions,
+            voiceModel: whisperModel,
             actions: SettingsActions(
-                onSaveSettings: { [store, settingsStore] settings in
+                onSaveSettings: { [store, settingsStore, whisperModel] settings in
                     try settingsStore.save(settings)
+                    whisperModel.select(settings.whisperModel)
                     Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
                 },
                 onSaveLinearKey: { key in

@@ -31,6 +31,12 @@ public final class FloatingHUDController {
         set { model.isVoiceActive = newValue }
     }
 
+    /// Makes the Live Voice bars follow the microphone instead of breathing.
+    public var levelMeter: AudioLevelMeter? {
+        get { model.levelMeter }
+        set { model.levelMeter = newValue }
+    }
+
     public var isVisible: Bool { panel?.isVisible ?? false }
 
     /// Shows the pill bottom-center above the Dock on the screen under the pointer. Calling again while visible
@@ -140,6 +146,7 @@ private final class HUDModel: ObservableObject {
     @Published var status = LiveSessionStatus(startedAt: .now)
     @Published var isVoiceActive = false
     @Published var message: String?
+    var levelMeter: AudioLevelMeter?
 }
 
 private struct HUDView: View {
@@ -248,7 +255,9 @@ private struct HUDView: View {
             Button(action: onToggleVoice) {
                 HStack(spacing: 5) {
                     ZStack {
-                        if model.isVoiceActive {
+                        if model.isVoiceActive, let meter = model.levelMeter {
+                            LiveAudioWaveform(meter: meter, color: PinpointTheme.ember, width: 16, height: 11)
+                        } else if model.isVoiceActive {
                             AudioWaveform(isActive: true, color: PinpointTheme.ember, width: 16, height: 11)
                         } else {
                             Image(systemName: "mic")

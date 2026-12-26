@@ -4,7 +4,8 @@ import Speech
 import SwiftUI
 
 /// The frozen-screen overlay: drag a box or click for the full screen, then describe the issue. Dragging again while
-/// describing adds more numbered boxes.
+/// describing adds more numbered boxes. It can start listening the moment it opens, and drawing boxes never
+/// interrupts dictation.
 ///
 /// Holds the only UI reference to the freeze-frame and drops it on every dismissal. If you need the image to render
 /// pin assets after `onSubmit`, keep your own reference and release it when done.
@@ -16,7 +17,7 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
     private var onCancel: (() -> Void)?
     /// The dictation this overlay started. Only that one is stopped on dismissal, never live narration or a newer
     /// recording.
-    private var voiceToken: UUID?
+    private var listening: OverlayVoiceSession<Voice>?
 
     public init(voice: Voice) {
         self.voice = voice
@@ -26,12 +27,16 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
 
     /// Covers `screen` with `image`, which should be a capture of that same screen. Replaces any overlay already up,
     /// cancelling it. Exactly one of the callbacks fires, after the overlay is gone.
-    /// - Parameter initialVoiceText: Narration from just before the pin. It starts the note, and if `voice` is still
-    ///   recording, what is said next continues it.
+    /// - Parameters:
+    ///   - initialVoiceText: Narration from just before the pin. It starts the note, and if `voice` is still
+    ///     recording, what is said next continues it.
+    ///   - listensImmediately: Starts dictation now, unless the microphone was refused, so the note fills in while
+    ///     the user drags.
     public func present(
         image: CGImage,
         on screen: NSScreen,
         initialVoiceText: String = "",
+        listensImmediately: Bool = false,
         onSubmit: @escaping (PinDraft) -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
@@ -41,19 +46,30 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
         let frame = FrozenFrame(image: image, scale: screen.backingScaleFactor)
         let selection = SelectionModel(bounds: screen.frame.size)
         let panel = OverlayPanel(covering: screen)
+        let listening = OverlayVoiceSession(voice: voice)
         panel.onEscape = { [weak self] in self?.cancel() }
         panel.onReturn = { [weak selection] in selection?.confirmFullScreen() ?? false }
+        // The first dictation shows macOS permission prompts, which open below this panel's normal level and would be
+        // invisible behind the frozen screen.
+        listening.makeRoomForPrompt = { [weak panel] needsRoom in
+            guard let panel else { return }
+            panel.level = needsRoom ? .normal : OverlayPanel.coveringLevel
+            if !needsRoom { panel.makeKeyAndOrderFront(nil) }
+        }
 
         let host = FirstMouseHostingView(rootView: PinOverlayView(
             frame: frame,
             selection: selection,
             voice: voice,
+            listening: listening,
+            listensImmediately: listensImmediately,
             initialVoiceText: initialVoiceText,
-            startVoice: { [weak self] in try await self?.startVoice() },
-            onSubmit: { [weak self] draft in
+            onSubmit: { [weak self, weak panel] draft in
+                // Saving waits a moment for the last words; Esc in that moment wins.
+                guard let self, let panel, self.panel === panel else { return }
                 var draft = draft
                 draft.selectionRects = selection.normalizedRects
-                self?.dismiss()
+                dismiss()
                 onSubmit(draft)
             },
             onCancel: { [weak self] in self?.cancel() }
@@ -65,9 +81,11 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
 
         self.frame = frame
         self.panel = panel
+        self.listening = listening
         panel.setFrame(screen.frame, display: true)
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
+        if listensImmediately { listening.listenNow() }
     }
 
     /// Same as pressing Esc. No-op when nothing is presented.
@@ -79,8 +97,8 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
     }
 
     private func dismiss() {
-        if let voiceToken { voice.stop(token: voiceToken) }
-        voiceToken = nil
+        listening?.end()
+        listening = nil
         onCancel = nil
         frame?.image = nil
         frame = nil
@@ -89,28 +107,88 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
         panel?.close()
         panel = nil
     }
+}
 
-    /// The first dictation shows macOS permission prompts, which open below this panel's normal level and would be
-    /// invisible behind the frozen screen.
-    private func startVoice() async throws -> UUID {
-        let willPrompt = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
-            || SFSpeechRecognizer.authorizationStatus() == .notDetermined
-        let panel = panel
-        if willPrompt { panel?.level = .normal }
+/// The dictation one overlay owns, from the moment it opens or from its mic button, until it closes. Drawing boxes
+/// never touches it, and it never stops narration that was already running from the HUD.
+@MainActor
+final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
+    let voice: Voice
+    /// Waiting for the microphone, e.g. on a permission prompt.
+    @Published private(set) var isStarting = false
+    private(set) var token: UUID?
+    private var isEnded = false
+    /// Called with true before a permission prompt and false after it.
+    var makeRoomForPrompt: (Bool) -> Void = { _ in }
+    private let microphoneAllowed: () -> Bool
+    private let willPrompt: () -> Bool
+
+    init(
+        voice: Voice,
+        microphoneAllowed: @escaping () -> Bool = MicrophoneAccess.notRefused,
+        willPrompt: @escaping () -> Bool = MicrophoneAccess.promptPending
+    ) {
+        self.voice = voice
+        self.microphoneAllowed = microphoneAllowed
+        self.willPrompt = willPrompt
+    }
+
+    /// Starts listening unless something already is or the microphone was refused. Failures land in
+    /// `voice.errorMessage`.
+    func listenNow() {
+        guard !voice.isRecording, microphoneAllowed() else { return }
+        Task { try? await listen() }
+    }
+
+    /// Owns the recording it starts. Narration already running is left to its owner.
+    @discardableResult
+    func listen() async throws -> UUID {
+        guard !voice.isRecording, !isEnded else { return token ?? UUID() }
+        let prompting = willPrompt()
+        if prompting { makeRoomForPrompt(true) }
+        isStarting = true
         defer {
-            if willPrompt, let panel, self.panel === panel {
-                panel.level = OverlayPanel.coveringLevel
-                panel.makeKeyAndOrderFront(nil)
-            }
+            isStarting = false
+            if prompting, !isEnded { makeRoomForPrompt(false) }
         }
         let token = try await voice.start()
-        // Dismissed while macOS asked for permission: nobody is left to use this recording.
-        guard let panel, self.panel === panel else {
+        // Closed while macOS asked for permission: nobody is left to use this recording.
+        guard !isEnded else {
             voice.stop(token: token)
             return token
         }
-        voiceToken = token
+        self.token = token
         return token
+    }
+
+    /// The mute pill: stops whatever is recording, or listens again.
+    func toggle() {
+        if voice.isRecording { return voice.stop() }
+        Task { try? await listen() }
+    }
+
+    /// Typing took over the note. Narration from the HUD carries on.
+    func stopOwn() {
+        if let token { voice.stop(token: token) }
+        token = nil
+    }
+
+    func end() {
+        isEnded = true
+        stopOwn()
+    }
+}
+
+enum MicrophoneAccess {
+    static func notRefused() -> Bool {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        return status != .denied && status != .restricted
+    }
+
+    /// The first dictation may ask for the microphone and, until local Whisper is ready, Speech Recognition.
+    static func promptPending() -> Bool {
+        AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+            || SFSpeechRecognizer.authorizationStatus() == .notDetermined
     }
 }
 
@@ -189,7 +267,7 @@ private final class FrozenFrame: ObservableObject {
 }
 
 @MainActor
-private final class SelectionModel: ObservableObject {
+final class SelectionModel: ObservableObject {
     /// Below this the gesture was a click, so it pins the full screen.
     private static let minimumDrag: CGFloat = 6
 
@@ -254,8 +332,9 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
     let frame: FrozenFrame
     @ObservedObject var selection: SelectionModel
     let voice: Voice
+    let listening: OverlayVoiceSession<Voice>
+    let listensImmediately: Bool
     let initialVoiceText: String
-    let startVoice: () async throws -> UUID?
     let onSubmit: (PinDraft) -> Void
     let onCancel: () -> Void
 
@@ -287,14 +366,20 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
                     PinComposerView(
                         voice: voice,
                         initialVoiceText: initialVoiceText,
+                        listensOnOpen: listensImmediately,
                         boxCount: selection.rects.count,
                         onUndoBox: selection.undoLastBox,
-                        startVoice: startVoice,
+                        startVoice: { [listening] in try await listening.listen() },
+                        stopVoice: { [listening] in listening.stopOwn() },
                         onSubmit: onSubmit,
                         onCancel: onCancel
                     )
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { composerFrame = $0 }
                 }
+            } else {
+                VoiceCapsule(voice: voice, listening: listening, isAutoListening: listensImmediately)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, 64)
             }
         }
         .frame(width: selection.bounds.width, height: selection.bounds.height, alignment: .topLeading)
@@ -358,6 +443,110 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
                 x: min(max(rect.minX, 8), selection.bounds.width - 110),
                 y: fitsBelow ? below : max(rect.minY - 30, 8)
             )
+    }
+}
+
+/// Wispr Flow-style capsule at the bottom of the frozen screen, before the first box is drawn: the waveform follows
+/// your voice and the words appear as you speak. ⌘D mutes or listens again.
+private struct VoiceCapsule<Voice: VoiceTranscribing>: View {
+    @ObservedObject var voice: Voice
+    @ObservedObject var listening: OverlayVoiceSession<Voice>
+    let isAutoListening: Bool
+
+    var body: some View {
+        if isAutoListening || voice.isRecording || listening.isStarting {
+            VStack(spacing: 6) {
+                if voice.isRecording, let model = voice.localModel {
+                    WhisperProgressLine(model: model)
+                }
+                capsule
+            }
+            .fixedSize()
+        }
+    }
+
+    private var capsule: some View {
+        HStack(spacing: 10) {
+            Group {
+                if voice.isRecording {
+                    LiveAudioWaveform(meter: voice.levelMeter, width: 17, height: 13)
+                } else {
+                    Image(systemName: listening.isStarting ? "mic" : "mic.slash")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            .frame(width: 17, height: 13)
+
+            Text(caption.text)
+                .font(.system(size: 12.5, weight: caption.isSpeech ? .regular : .medium))
+                .foregroundStyle(.white.opacity(caption.isSpeech ? 0.94 : 0.62))
+                .lineLimit(1)
+                .truncationMode(.head)
+                .frame(minWidth: 170, maxWidth: 420, alignment: .leading)
+                .animation(nil, value: caption.text)
+
+            Button(action: listening.toggle) {
+                HStack(spacing: 5) {
+                    Text(voice.isRecording ? "Mute" : "Listen")
+                    ShortcutBadge("⌘D", fontSize: 10, opacity: 0.56)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+            }
+            .buttonStyle(TactileButtonStyle(.ghost, cornerRadius: 12, fontSize: 11.5, onDarkSurface: true))
+            .keyboardShortcut("d", modifiers: .command)
+            .disabled(listening.isStarting)
+            .help(voice.isRecording ? "Stop listening (⌘D)" : "Listen again (⌘D)")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 5)
+        .frame(height: 36)
+        .background {
+            Capsule().fill(PinpointTheme.obsidian.opacity(0.90))
+            Capsule().fill(PinpointTheme.darkSheen)
+        }
+        .overlay {
+            Capsule().strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
+        }
+        .shadow(color: PinpointTheme.darkShadow, radius: 14, y: 5)
+        .environment(\.colorScheme, .dark)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(voice.isRecording ? "Listening" : "Microphone off")
+    }
+
+    private var caption: (text: String, isSpeech: Bool) {
+        if voice.isRecording {
+            return voice.transcript.isEmpty ? ("Listening… drag to highlight", false) : (voice.transcript, true)
+        }
+        if listening.isStarting { return ("Starting the microphone…", false) }
+        if let error = voice.errorMessage { return (error, false) }
+        return ("Mic off · drag to highlight", false)
+    }
+}
+
+/// One quiet line while local Whisper isn't ready yet and Apple's recognizer stands in.
+struct WhisperProgressLine: View {
+    @ObservedObject var model: WhisperModelManager
+
+    var body: some View {
+        if let text {
+            Text(text)
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.58))
+                .padding(.horizontal, 10)
+                .frame(height: 20)
+                .background(PinpointTheme.obsidian.opacity(0.82), in: .capsule)
+        }
+    }
+
+    private var text: String? {
+        switch model.status {
+        case .downloading(let fraction):
+            "Downloading local Whisper… \(Int(fraction * 100))% · using Apple Speech meanwhile"
+        case .loading: "Preparing local Whisper… · using Apple Speech meanwhile"
+        case .notDownloaded, .ready, .failed: nil
+        }
     }
 }
 
