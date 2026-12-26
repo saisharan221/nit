@@ -12,7 +12,8 @@ public struct LinearClient: LinearShipping {
 
     /// Uploads every screenshot not already hosted before creating any issue, so a failed upload files nothing.
     /// Each upload and each issue is reported through `onProgress` as it happens; if a later issue fails, the error
-    /// names the issues that were already created.
+    /// names the issues that were already created. Pins whose earlier attempt may have filed an issue that was never
+    /// saved are matched to it by their submission key instead of being filed again.
     public func shipSession(
         _ session: QASession,
         directory: URL,
@@ -21,10 +22,14 @@ public struct LinearClient: LinearShipping {
         grouped: Bool,
         onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void = { _ in }
     ) async throws -> [LinearIssueResult] {
-        let pins = session.pins.filter(\.isSelectedForExport)
+        var pins = session.pins.filter(\.isSelectedForExport)
         guard !pins.isEmpty else { return [] }
         let authorization = try Self.authorization(for: apiKey)
         let team = try await findTeam(key: teamKey, authorization: authorization)
+        let found = try await reconcile(pins, teamID: team.id, authorization: authorization, onProgress: onProgress)
+        let foundPinIDs = Set(found.flatMap(\.pinIDs))
+        pins.removeAll { foundPinIDs.contains($0.id) }
+        guard !pins.isEmpty else { return found.map(\.issue) }
         var assetURLs = pins.reduce(into: [String: String]()) { $0.merge($1.uploadedAssetURLs) { kept, _ in kept } }
         let missing = pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] }.compactMap(\.self)
             .filter { assetURLs[$0] == nil }
@@ -35,22 +40,29 @@ public struct LinearClient: LinearShipping {
         let sections = pins.map { Self.description(of: $0, directory: directory, assetURLs: assetURLs) }
 
         if grouped {
+            let pinIDs = pins.map(\.id)
+            let key = "pinpoint-session-\(session.id)-\(Self.keyPart(pinIDs[0]))"
+            try await onProgress(.submitting(pinIDs: pinIDs, key: key, grouped: true))
             let issue = try await createIssue(
                 title: Self.groupedTitle(for: pins),
-                description: Self.groupedDescription(of: session, sections: sections),
+                description: Self.marked(Self.groupedDescription(of: session, sections: sections), key: key),
                 teamID: team.id,
                 authorization: authorization
             )
-            try await onProgress(.created(pinIDs: pins.map(\.id), issue: issue))
-            return [issue]
+            try await onProgress(.created(pinIDs: pinIDs, issue: issue))
+            return found.map(\.issue) + [issue]
         }
 
-        var created: [LinearIssueResult] = []
+        var created = found.map(\.issue)
         for (pin, description) in zip(pins, sections) {
             do {
+                let key = "pinpoint-pin-\(session.id)-\(Self.keyPart(pin.id))"
+                if pin.linearSubmissionKey != key {
+                    try await onProgress(.submitting(pinIDs: [pin.id], key: key, grouped: false))
+                }
                 let issue = try await createIssue(
                     title: SecretRedactor.redact(pin.displayTitle),
-                    description: description,
+                    description: Self.marked(description, key: key),
                     teamID: team.id,
                     authorization: authorization
                 )
@@ -75,6 +87,29 @@ public struct LinearClient: LinearShipping {
     }
 
     // MARK: Steps
+
+    /// Looks up every submission key a pending pin carries and links the pins to issues that already exist.
+    private func reconcile(
+        _ pins: [PinItem],
+        teamID: String,
+        authorization: String,
+        onProgress: @Sendable (LinearShipEvent) async throws -> Void
+    ) async throws -> [(pinIDs: [PinItem.ID], issue: LinearIssueResult)] {
+        var found: [(pinIDs: [PinItem.ID], issue: LinearIssueResult)] = []
+        var seen: Set<String> = []
+        for key in pins.compactMap(\.linearSubmissionKey) where seen.insert(key).inserted {
+            let data: IssuesData = try await send(Self.request(
+                Self.issueLookupQuery,
+                variables: ["teamId": teamID, "marker": Self.marker(key)],
+                authorization: authorization
+            ))
+            guard let issue = data.issues.nodes.first else { continue }
+            let pinIDs = pins.filter { $0.linearSubmissionKey == key }.map(\.id)
+            try await onProgress(.created(pinIDs: pinIDs, issue: issue))
+            found.append((pinIDs, issue))
+        }
+        return found
+    }
 
     private func findTeam(key: String, authorization: String) async throws -> Team {
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -174,6 +209,11 @@ public struct LinearClient: LinearShipping {
         fileUpload(contentType: $contentType, filename: $filename, size: $size) { \
         success uploadFile { uploadUrl assetUrl headers { key value } } } }
         """
+    static let issueLookupQuery = """
+        query IssueLookup($teamId: ID!, $marker: String!) { \
+        issues(filter: { team: { id: { eq: $teamId } }, description: { contains: $marker } }, first: 1) { \
+        nodes { id identifier url title } } }
+        """
     static let issueCreateMutation = """
         mutation IssueCreate($input: IssueCreateInput!) { \
         issueCreate(input: $input) { success issue { id identifier url title } } }
@@ -247,6 +287,12 @@ public struct LinearClient: LinearShipping {
         return markdown + "\n\n_The screenshot file was missing when this issue was filed._"
     }
 
+    static func marker(_ key: String) -> String { "<!-- pinpoint-id: \(key) -->" }
+
+    static func marked(_ description: String, key: String) -> String { description + "\n\n" + marker(key) }
+
+    private static func keyPart(_ id: PinItem.ID) -> String { id.uuidString.lowercased() }
+
     static func groupedTitle(for pins: [PinItem]) -> String {
         let first = SecretRedactor.redact(pins[0].displayTitle)
         return pins.count == 1 ? first : "QA session: \(first) (+\(pins.count - 1) more)"
@@ -286,6 +332,11 @@ public struct LinearClient: LinearShipping {
     struct FileUploadData: Decodable {
         struct Payload: Decodable { let success: Bool; let uploadFile: UploadTarget? }
         let fileUpload: Payload
+    }
+
+    struct IssuesData: Decodable {
+        struct Connection: Decodable { let nodes: [LinearIssueResult] }
+        let issues: Connection
     }
 
     struct IssueCreateData: Decodable {

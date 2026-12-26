@@ -24,12 +24,10 @@ if pgrep -f "$RUNNING" >/dev/null; then
     echo "==> Quitting the running app"
     # A normal quit lets Pinpoint save a live session and review edits first.
     osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
+    # Never force-kill: a session still being finalized would lose its pins.
     if ! wait_for_exit; then
-        pkill -f "$RUNNING" || true
-        if ! wait_for_exit; then
-            echo "Pinpoint is still running. Quit it and try again." >&2
-            exit 1
-        fi
+        echo "Pinpoint is still running (possibly mid-recording). Quit it manually and re-run install-local.sh." >&2
+        exit 1
     fi
 fi
 

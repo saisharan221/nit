@@ -163,6 +163,10 @@ import Testing
             .sorted()
     }
 
+    private func bundle(of session: QASession) -> String? {
+        try? String(contentsOf: base.appendingPathComponent("sessions/\(session.id)/bundle.md"), encoding: .utf8)
+    }
+
     private func exists(_ name: String) -> Bool {
         FileManager.default.fileExists(atPath: base.appendingPathComponent(name).path)
     }
@@ -235,7 +239,9 @@ import Testing
         }
         #expect(ended.endedAt == end)
         #expect(ended.bundleMarkdownPath == "bundle.md")
-        #expect(await store.latestMarkdown() == "newer true \(newer.id)")
+        #expect(bundle(of: newer) == "newer true \(newer.id)")
+        let latest = MarkdownExporter.renderSession(ended, sessionDirectory: store.directory(for: newer.id))
+        #expect(await store.latestMarkdown() == latest)
         #expect(try await store.latestSession() == ended)
 
         let summary = try JSONDecoder.pinpoint.decode(
@@ -246,12 +252,13 @@ import Testing
 
         // An older session finalized later has its own bundle but doesn't become latest.
         try await store.finalizeSession(id: older.id) { _, _ in "older" }
-        #expect(await store.latestMarkdown() == "newer true \(newer.id)")
+        #expect(bundle(of: older) == "older")
+        #expect(await store.latestMarkdown() == latest)
 
         // Re-exporting refreshes content and keeps the original end time.
         let again = try await store.finalizeSession(id: newer.id) { _, _ in "revised" }
         #expect(again.endedAt == end)
-        #expect(await store.latestMarkdown() == "revised")
+        #expect(bundle(of: newer) == "revised")
     }
 
     @Test func listsNewestFirstAndDeletes() async throws {
@@ -269,7 +276,7 @@ import Testing
         try await store.deleteSession(id: ids[2])
         #expect(await store.listSessions().map(\.id) == [ids[1], ids[0]])
         #expect(try await store.latestSession()?.id == ids[1])
-        #expect(await store.latestMarkdown() == ids[1])
+        #expect(await store.latestMarkdown()?.hasPrefix("# Pinpoint QA Session `\(ids[1])`") == true)
 
         try await store.deleteSession(id: ids[1])
         try await store.deleteSession(id: ids[0])

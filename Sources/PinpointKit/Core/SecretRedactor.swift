@@ -51,11 +51,13 @@ public enum SecretRedactor {
         return kept.isEmpty ? nil : kept.joined(separator: "&")
     }
 
+    /// A value that decodes to a URL, absolute or relative like `/cb?code=…`, goes through the same URL sanitizing.
     private static func sanitizedValue(_ value: String, depth: Int) -> String {
         let decoded = value.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? value
         guard decoded.contains("=") || decoded.contains("://") else { return value }
         guard depth + 1 < maxNesting else { return "" }
-        let cleaned = decoded.contains("://")
+        let isURL = decoded.contains("://") || decoded.contains("?") || decoded.contains("#")
+        let cleaned = isURL
             ? strippingSecrets(fromURL: decoded, depth: depth + 1)
             : strippingPairs(decoded, depth: depth + 1) ?? ""
         guard cleaned != decoded else { return value }

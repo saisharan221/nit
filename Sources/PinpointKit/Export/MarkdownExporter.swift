@@ -31,9 +31,9 @@ public enum MarkdownExporter {
         assetURLOverrides: [String: String] = [:]
     ) -> String {
         func image(_ label: String, _ path: String?) -> String? {
-            // A tampered `session.json` mustn't point agents at files outside the session.
-            guard let path, SessionStore.isSafeRelativePath(path) else { return nil }
-            let target = assetURLOverrides[path] ?? sessionDirectory.appendingPathComponent(path).path
+            // A tampered `session.json` or a planted symlink mustn't point agents at files outside the session.
+            guard let path, let file = SessionStore.safeAssetURL(relativePath: path, in: sessionDirectory) else { return nil }
+            let target = assetURLOverrides[path] ?? file.path
             return "![\(label)](\(linkTarget(target)))"
         }
 

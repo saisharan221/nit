@@ -94,6 +94,8 @@ public struct LinearIssueResult: Codable, Equatable, Sendable {
 /// One step of a Linear ship that must be saved immediately, so a failure later in the same ship can't lose it.
 public enum LinearShipEvent: Equatable, Sendable {
     case uploaded(relativePath: String, assetURL: String)
+    /// About to call `issueCreate` for `pinIDs`; the key is in the description so a retry can find the issue.
+    case submitting(pinIDs: [PinItem.ID], key: String, grouped: Bool)
     case created(pinIDs: [PinItem.ID], issue: LinearIssueResult)
 }
 

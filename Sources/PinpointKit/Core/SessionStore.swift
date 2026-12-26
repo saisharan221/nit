@@ -66,7 +66,7 @@ public actor SessionStore {
             url: frame.url.map(SecretRedactor.sanitizeURL),
             byteSize: frame.jpegData.count
         )
-        try write(frame.jpegData, to: directory.appendingPathComponent(keyframe.relativePath))
+        try write(frame.jpegData, to: keyframe.relativePath, inSession: sessionID)
         session.keyframes.append(keyframe)
         let evicted = evictExcessKeyframes(from: &session)
         try write(session)
@@ -84,14 +84,13 @@ public actor SessionStore {
         sessionID: String
     ) throws -> PinItem {
         var session = try loadSession(id: sessionID)
-        let directory = directory(for: sessionID)
         var pin = pin.redacted()
         pin.index = (session.pins.map(\.index).max() ?? 0) + 1
 
         func save(_ png: Data?, _ suffix: String) throws -> String? {
             guard let png else { return nil }
             let path = String(format: "pins/pin-%03d-%@.png", pin.index, suffix)
-            try write(png, to: directory.appendingPathComponent(path))
+            try write(png, to: path, inSession: sessionID)
             return path
         }
         pin.annotatedImagePath = try save(annotatedPNG, "annotated")
@@ -163,9 +162,8 @@ public actor SessionStore {
         session.endedAt = session.endedAt ?? endedAt
         session.bundleMarkdownPath = Self.bundleName
         session = session.redacted()
-        let directory = directory(for: id)
-        let bundle = Data(try markdown(session, directory).utf8)
-        try write(bundle, to: directory.appendingPathComponent(Self.bundleName))
+        let bundle = Data(try markdown(session, directory(for: id)).utf8)
+        try write(bundle, to: Self.bundleName, inSession: id)
         try write(session)
 
         if let latest = try? latestSession(), latest.startedAt > session.startedAt { return session }
@@ -193,14 +191,11 @@ public actor SessionStore {
         return session
     }
 
-    /// The bundle of the session `latest.json` points at. `latest.md` is only a copy for people and is never read
-    /// back, so the two can't disagree.
+    /// The session `latest.json` points at, rendered fresh from `session.json` exactly as MCP renders it, so the CLI
+    /// and MCP agree even when a `bundle.md` write failed after an edit. `latest.md` is only a copy for people.
     public func latestMarkdown() -> String? {
-        guard let session = try? latestSession(),
-              let path = session.bundleMarkdownPath,
-              let url = Self.safeAssetURL(relativePath: path, in: directory(for: session.id))
-        else { return nil }
-        return try? String(contentsOf: url, encoding: .utf8)
+        guard let session = try? latestSession() else { return nil }
+        return MarkdownExporter.renderSession(session, sessionDirectory: directory(for: session.id))
     }
 
     /// Newest first, including a live session (`endedAt == nil`). Unreadable sessions are skipped.
@@ -298,8 +293,17 @@ public actor SessionStore {
     private func write(_ session: QASession) throws -> QASession {
         let session = session.redacted()
         let data = try storage { try JSONEncoder.pinpoint.encode(session) }
-        try write(data, to: validatedDirectory(for: session.id).appendingPathComponent("session.json"))
+        try write(data, to: "session.json", inSession: session.id)
         return session
+    }
+
+    /// Refuses a write that a planted symlink would send outside the session folder, or the folder outside `sessions/`.
+    private func write(_ data: Data, to relativePath: String, inSession id: String) throws {
+        let directory = try validatedDirectory(for: id)
+        guard Self.isContained(directory.path, in: sessionsURL),
+              let url = Self.safeAssetURL(relativePath: relativePath, in: directory)
+        else { throw PinpointError.storageFailed("\(id)/\(relativePath) leads outside its session folder.") }
+        try write(data, to: url)
     }
 
     private func write(_ data: Data, to url: URL) throws {
@@ -342,18 +346,24 @@ public actor SessionStore {
     /// Paths come from `session.json`, which anything running as the user can edit, so check before every read,
     /// upload or delete.
     public static func safeAssetURL(relativePath: String, in directory: URL) -> URL? {
-        guard isSafeRelativePath(relativePath), let root = realPath(directory.path) else { return nil }
+        guard isSafeRelativePath(relativePath) else { return nil }
         let candidate = directory.appendingPathComponent(relativePath)
+        return isContained(candidate.path, in: directory) ? candidate : nil
+    }
+
+    /// Whether `path` is strictly inside `directory` once both are resolved through symlinks.
+    private static func isContained(_ path: String, in directory: URL) -> Bool {
+        guard let root = realPath(directory.path) else { return false }
         // A missing file can't be a symlink, so resolve the part that exists and append the rest.
-        var existing = candidate.path
+        var existing = path
         var missing: [String] = []
         var info = stat()
         while lstat(existing, &info) != 0, existing != "/" {
             missing.insert((existing as NSString).lastPathComponent, at: 0)
             existing = (existing as NSString).deletingLastPathComponent
         }
-        guard let resolved = realPath(existing) else { return nil }
-        return ([resolved] + missing).joined(separator: "/").hasPrefix(root + "/") ? candidate : nil
+        guard let resolved = realPath(existing) else { return false }
+        return ([resolved] + missing).joined(separator: "/").hasPrefix(root + "/")
     }
 
     private static func realPath(_ path: String) -> String? {

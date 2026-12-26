@@ -6,6 +6,33 @@ public enum KeySource: String, Sendable {
     case keychain, environment, doppler, keychainDenied, none
 }
 
+/// Where the Linear key came from, or why there is none.
+public enum LinearKeyResolution: Equatable, Sendable {
+    case found(key: String, source: KeySource)
+    /// A key is saved but macOS refused to hand it over. Never silently replaced by another credential.
+    case denied
+    case missing
+
+    public var key: String? {
+        if case .found(let key, _) = self { key } else { nil }
+    }
+
+    public var source: KeySource {
+        switch self {
+        case .found(_, let source): source
+        case .denied: .keychainDenied
+        case .missing: .none
+        }
+    }
+}
+
+/// What a Keychain read returned.
+enum KeychainRead: Equatable {
+    case found(String)
+    case denied
+    case missing
+}
+
 /// Stores the Linear API key in the login Keychain and resolves it from fallbacks.
 public enum KeychainHelper {
     public static let defaultService = "com.videntic.pinpoint"
@@ -13,30 +40,21 @@ public enum KeychainHelper {
 
     // MARK: Keychain
 
-    public static func readLinearAPIKey(service: String = defaultService) -> String? {
-        guard case .success(let data) = copyLinearAPIKey(service: service) else { return nil }
-        return trimmed(String(data: data, encoding: .utf8))
-    }
-
-    /// True when a key is saved but macOS wouldn't hand it over, as opposed to there being none.
-    public static func isLinearAPIKeyAccessDenied(service: String = defaultService) -> Bool {
-        guard case .failure(let status) = copyLinearAPIKey(service: service) else { return false }
-        return deniedStatuses.contains(status.code)
-    }
-
-    private static let deniedStatuses: Set = [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled]
-
-    private struct KeychainStatus: Error { let code: OSStatus }
-
-    private static func copyLinearAPIKey(service: String) -> Result<Data, KeychainStatus> {
+    /// Read once per resolution: a denied read may have just shown the user a prompt.
+    static func readLinearAPIKey(service: String = defaultService) -> KeychainRead {
         var query = itemQuery(service)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return .failure(KeychainStatus(code: status)) }
-        return .success(data)
+        if deniedStatuses.contains(status) { return .denied }
+        guard status == errSecSuccess, let data = result as? Data,
+              let key = trimmed(String(data: data, encoding: .utf8))
+        else { return .missing }
+        return .found(key)
     }
+
+    static let deniedStatuses: Set = [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled]
 
     /// Adds or replaces the key. A blank key deletes it.
     public static func saveLinearAPIKey(_ key: String, service: String = defaultService) throws {
@@ -71,9 +89,10 @@ public enum KeychainHelper {
 
     // MARK: Resolution
 
-    /// Keychain, then the `LINEAR_API_KEY` environment variable, then Doppler if allowed. Only ask Doppler on an
+    /// Keychain, then the `LINEAR_API_KEY` environment variable, then Doppler if allowed. A denied Keychain read
+    /// stops there, so a different account's key is never used behind the user's back. Only ask Doppler on an
     /// explicit user action: it runs a subprocess that can block for up to 4 seconds, so call off the main actor.
-    public static func resolveLinearAPIKey(allowDoppler: Bool = false) -> (key: String, source: KeySource)? {
+    public static func resolveLinearAPIKey(allowDoppler: Bool = false) -> LinearKeyResolution {
         resolve(
             keychain: { readLinearAPIKey() },
             environment: ProcessInfo.processInfo.environment,
@@ -81,21 +100,24 @@ public enum KeychainHelper {
         )
     }
 
-    /// Where the key would come from, for Settings. Distinguishes a denied Keychain read from a missing key.
+    /// Where the key would come from, for Settings.
     public static func linearKeySource(allowDoppler: Bool = false) -> KeySource {
-        if let resolved = resolveLinearAPIKey(allowDoppler: allowDoppler) { return resolved.source }
-        return isLinearAPIKeyAccessDenied() ? .keychainDenied : .none
+        resolveLinearAPIKey(allowDoppler: allowDoppler).source
     }
 
     static func resolve(
-        keychain: () -> String?,
+        keychain: () -> KeychainRead,
         environment: [String: String],
         doppler: (() -> String?)?
-    ) -> (key: String, source: KeySource)? {
-        if let key = trimmed(keychain()) { return (key, .keychain) }
-        if let key = trimmed(environment[linearAccount]) { return (key, .environment) }
-        if let key = trimmed(doppler?()) { return (key, .doppler) }
-        return nil
+    ) -> LinearKeyResolution {
+        switch keychain() {
+        case .found(let key): return .found(key: key, source: .keychain)
+        case .denied: return .denied
+        case .missing: break
+        }
+        if let key = trimmed(environment[linearAccount]) { return .found(key: key, source: .environment) }
+        if let key = trimmed(doppler?()) { return .found(key: key, source: .doppler) }
+        return .missing
     }
 
     private static func readFromDoppler() -> String? {

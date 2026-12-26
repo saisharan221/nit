@@ -118,7 +118,7 @@ public enum VoiceFeedbackStructurer {
 
     /// The first sentence without its lead-in, cut at a word if it's long. Redacted first, so the cut can't leave part
     /// of a secret behind where the redactor no longer recognizes it.
-    private static func title(from text: String) -> String {
+    static func title(from text: String) -> String {
         let text = SecretRedactor.redact(text)
         let end = text.range(of: #"[.!?](?=\s|$)"#, options: .regularExpression)?.lowerBound ?? text.endIndex
         let title = sentence(replacing(

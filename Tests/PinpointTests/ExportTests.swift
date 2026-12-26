@@ -1,13 +1,21 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Security
 import Testing
 import UniformTypeIdentifiers
 @testable import PinpointKit
 
 // MARK: - Fixtures
 
-private let directory = URL(fileURLWithPath: "/tmp/pinpoint-fixture/s1", isDirectory: true)
+/// On disk, since exported asset links must resolve inside their session folder.
+private let directory = makeFixtureDirectory("s1")
+
+private func makeFixtureDirectory(_ name: String) -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("pinpoint-fixture/\(name)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
 
 private func makePin(
     index: Int = 1,
@@ -89,9 +97,9 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
         #expect(markdown.contains("**Note / Observed:** Clicked Save twice."))
         #expect(markdown.contains("**Expected:** A toast confirms the save."))
         #expect(markdown.contains("- App: Google Chrome"))
-        #expect(markdown.contains("![Annotated](/tmp/pinpoint-fixture/s1/pins/pin-001-annotated.png)"))
-        #expect(markdown.contains("![Cropped](/tmp/pinpoint-fixture/s1/pins/pin-001-crop.png)"))
-        #expect(markdown.contains("![Before](/tmp/pinpoint-fixture/s1/keyframes/kf-004.jpg)"))
+        #expect(markdown.contains("![Annotated](\(directory.path)/pins/pin-001-annotated.png)"))
+        #expect(markdown.contains("![Cropped](\(directory.path)/pins/pin-001-crop.png)"))
+        #expect(markdown.contains("![Before](\(directory.path)/keyframes/kf-004.jpg)"))
         #expect(markdown.contains(/1\. `\d\d:\d\d:\d\d` • Switched to Chrome\n2\. `\d\d:\d\d:\d\d` • Clicked “Save”/))
     }
 
@@ -132,13 +140,13 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             assetURLOverrides: ["pins/pin-001-annotated.png": "https://uploads.linear.app/a"]
         )
         #expect(markdown.contains("![Annotated](https://uploads.linear.app/a)"))
-        #expect(markdown.contains("![Cropped](/tmp/pinpoint-fixture/s1/pins/pin-001-crop.png)"))
+        #expect(markdown.contains("![Cropped](\(directory.path)/pins/pin-001-crop.png)"))
     }
 
     @Test func wrapsPathsThatWouldBreakLinks() {
-        let spaced = URL(fileURLWithPath: "/tmp/my files", isDirectory: true)
+        let spaced = makeFixtureDirectory("my files")
         #expect(MarkdownExporter.renderPin(makePin(), sessionDirectory: spaced)
-            .contains("![Annotated](</tmp/my files/pins/pin-001-annotated.png>)"))
+            .contains("![Annotated](<\(spaced.path)/pins/pin-001-annotated.png>)"))
     }
 
     @Test func sessionHeaderAndSelection() {
@@ -151,7 +159,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
         #expect(selected.hasPrefix("# Pinpoint QA Session `20260528-abc`\n"))
         #expect(selected.contains("- **Duration:** 4m 12s"))
         #expect(selected.contains("- **Pins:** 1 selected of 2"))
-        #expect(selected.contains("- **Session JSON:** `/tmp/pinpoint-fixture/s1/session.json`"))
+        #expect(selected.contains("- **Session JSON:** `\(directory.path)/session.json`"))
         #expect(selected.contains("Kept"))
         #expect(!selected.contains("Skipped"))
 
@@ -332,17 +340,33 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
 
 @Suite struct KeychainHelperTests {
     @Test func resolvesInOrder() {
-        func resolve(_ keychain: String?, _ environment: String?, _ doppler: String?) -> String? {
-            KeychainHelper.resolve(
+        func resolve(_ keychain: KeychainRead, _ environment: String?, _ doppler: String?) -> String? {
+            let resolution = KeychainHelper.resolve(
                 keychain: { keychain },
                 environment: environment.map { ["LINEAR_API_KEY": $0] } ?? [:],
                 doppler: { doppler }
-            ).map { "\($0.key):\($0.source.rawValue)" }
+            )
+            return resolution.key.map { "\($0):\(resolution.source.rawValue)" }
         }
-        #expect(resolve("k", "e", "d") == "k:keychain")
-        #expect(resolve(" \n", "e", "d") == "e:environment")
-        #expect(resolve(nil, "", "d\n") == "d:doppler")
-        #expect(resolve(nil, nil, nil) == nil)
+        #expect(resolve(.found("k"), "e", "d") == "k:keychain")
+        #expect(resolve(.missing, "e", "d") == "e:environment")
+        #expect(resolve(.missing, "", "d\n") == "d:doppler")
+        #expect(resolve(.missing, nil, nil) == nil)
+    }
+
+    /// M5: a denied Keychain read is reported, never silently replaced by the environment's or Doppler's key.
+    @Test func deniedKeychainIsSurfacedInsteadOfFallingThrough() {
+        let dopplerAsked = Flag()
+        let resolution = KeychainHelper.resolve(
+            keychain: { .denied },
+            environment: ["LINEAR_API_KEY": "lin_api_other_account"],
+            doppler: { dopplerAsked.set(); return "lin_api_doppler" }
+        )
+        #expect(resolution == .denied)
+        #expect(resolution.key == nil)
+        #expect(resolution.source == .keychainDenied)
+        #expect(!dopplerAsked.isSet)
+        #expect(KeychainHelper.deniedStatuses == [errSecAuthFailed, errSecUserCanceled, errSecInteractionNotAllowed])
     }
 
     @Test func commandOutputSucceedsFailsAndTimesOut() {
@@ -422,6 +446,7 @@ private final class LinearStub: URLProtocol, @unchecked Sendable {
         if call.isOperation("teams") {
             return (200, #"{"data":{"teams":{"nodes":[{"id":"team-1","key":"VID","name":"Videntic"}]}}}"#)
         }
+        if call.isOperation("issues") { return (200, #"{"data":{"issues":{"nodes":[]}}}"#) }
         if call.isOperation("fileUpload") {
             let name = call.variables["filename"] as? String ?? ""
             return (200, """
@@ -447,6 +472,43 @@ extension LinearStub {
             ? (400, #"{"data":{"issueCreate":null},"errors":[{"message":"Rate limited"}]}"#)
             : LinearStub.happyPath(call, prior)
     }
+}
+
+extension LinearStub {
+    /// Like `happyPath`, but the issue lookup finds any issue this session already filed with that marker.
+    static let findingFiledIssues: Handler = { call, prior in
+        guard call.isOperation("issues") else { return LinearStub.happyPath(call, prior) }
+        let marker = call.variables["marker"] as? String ?? "?"
+        let filed = prior.operations("issueCreate").firstIndex { ($0.input["description"] as? String)?.contains(marker) == true }
+        guard let filed else { return (200, #"{"data":{"issues":{"nodes":[]}}}"#) }
+        let number = filed + 1
+        return (200, """
+            {"data":{"issues":{"nodes":[{"id":"i\(number)","identifier":"VID-\(number)",
+            "url":"https://linear.app/x/issue/VID-\(number)","title":"T\(number)"}]}}}
+            """)
+    }
+}
+
+/// Saves every step except a created issue, as when the disk fails right after Linear filed it.
+private func failingToSaveCreatedIssues(
+    _ save: @escaping @Sendable (LinearShipEvent) async throws -> Void
+) -> @Sendable (LinearShipEvent) async throws -> Void {
+    { event in
+        if case .created = event { throw PinpointError.storageFailed("disk full") }
+        try await save(event)
+    }
+}
+
+private func identifiers(_ session: QASession) -> [String?] {
+    session.pins.map(\.linearIssueIdentifier)
+}
+
+/// Thread-safe one-way flag for `@Sendable` closures.
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
 }
 
 /// What `SessionController` does with ship progress: save each step immediately.
@@ -641,6 +703,48 @@ extension [LinearStub.Call] {
             let description = try #require(retryCalls().operations("issueCreate").first?.input["description"] as? String)
             #expect(description.contains("![Annotated](https://uploads.linear.app/pin-002-annotated.png)"))
             #expect(try await store.loadSession(id: created.id).pins.map(\.linearIssueIdentifier) == ["VID-1", "VID-1"])
+        }
+    }
+
+    /// H3: `issueCreate` filed VID-1 but saving that failed. The retry finds VID-1 by its submission key and files
+    /// nothing new.
+    @Test(arguments: [false, true])
+    func retryAfterUnsavedCreateReconcilesInsteadOfFilingTwice(grouped: Bool) async throws {
+        try await withStore { store in
+            let created = try await store.createSession()
+            try await store.addPin(makePin(title: "Only", annotated: nil), annotatedPNG: nil, croppedPNG: nil, sessionID: created.id)
+            let directory = store.directory(for: created.id)
+            let loaded = try await store.loadSession(id: created.id)
+            let pinIDs = loaded.pins.map(\.id)
+            let (urlSession, calls) = LinearStub.session(LinearStub.findingFiledIssues)
+            let client = LinearClient(urlSession: urlSession)
+            let save = persisting(to: store, sessionID: created.id)
+
+            await #expect(throws: PinpointError.self) {
+                try await client.shipSession(
+                    LinearClient.unshipped(loaded, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
+                    grouped: grouped, onProgress: failingToSaveCreatedIssues(save)
+                )
+            }
+            let afterFailure = try await store.loadSession(id: created.id)
+            #expect(identifiers(afterFailure) == [nil])
+            let key = try #require(afterFailure.pins[0].linearSubmissionKey)
+            #expect(afterFailure.groupedLinearSubmissionKey == (grouped ? key : nil))
+            let filed = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
+            #expect(filed.hasSuffix("<!-- pinpoint-id: \(key) -->"))
+
+            let results = try await client.shipSession(
+                LinearClient.unshipped(afterFailure, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
+                grouped: grouped, onProgress: save
+            )
+            #expect(results.map(\.identifier) == ["VID-1"])
+            #expect(calls().operations("issueCreate").count == 1)
+            let lookup = try #require(calls().operations("issues").last)
+            #expect(lookup.variables["marker"] as? String == "<!-- pinpoint-id: \(key) -->")
+            #expect(lookup.variables["teamId"] as? String == "team-1")
+            let reconciled = try await store.loadSession(id: created.id)
+            #expect(identifiers(reconciled) == ["VID-1"])
+            #expect(reconciled.groupedLinearSubmissionKey == nil)
         }
     }
 

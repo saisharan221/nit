@@ -510,14 +510,15 @@ private func type(_ text: String, into keyPath: WritableKeyPath<PinItem, String>
     @Test func latestMarkdownFollowsLatestJSONEvenIfLatestMDIsMissingOrStale() async throws {
         try await withStore { store, base in
             let session = try await store.createSession()
-            try await store.finalizeSession(id: session.id) { session, _ in "bundle of \(session.id)" }
+            let finalized = try await store.finalizeSession(id: session.id) { session, _ in "bundle of \(session.id)" }
+            let expected = MarkdownExporter.renderSession(finalized, sessionDirectory: store.directory(for: session.id))
             let latestMD = base.appendingPathComponent("latest.md")
 
             try FileManager.default.removeItem(at: latestMD)
-            #expect(await store.latestMarkdown() == "bundle of \(session.id)")
+            #expect(await store.latestMarkdown() == expected)
 
             try Data("stale".utf8).write(to: latestMD)
-            #expect(await store.latestMarkdown() == "bundle of \(session.id)")
+            #expect(await store.latestMarkdown() == expected)
         }
     }
 }

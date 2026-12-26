@@ -9,12 +9,13 @@ public final class EventTracker: EventTracking {
     public var onSignificantAction: (@Sendable (ActionEvent) -> Void)?
 
     static let capacity = 60
-    private static let navigationSettleDelay: Duration = .seconds(1)
+    typealias URLLookup = @Sendable (_ bundleID: String, _ fresh: Bool) async -> String?
 
     private var events: [ActionEvent] = []
     private var observations: [MainActorCleanup] = []
-    private var settleTask: Task<Void, Never>?
-    private let urlReader: BrowserURLReader
+    private(set) var settleTask: Task<Void, Never>?
+    private let lookUpURL: URLLookup
+    private let navigationSettleDelay: Duration
     /// Signals queued or being processed, so a pin can wait briefly for the click right before it.
     private var pendingSignals = 0
     private var idleWaiters: [AsyncStream<Void>.Continuation] = []
@@ -23,8 +24,13 @@ public final class EventTracker: EventTracking {
     private var currentApp: TrackedApp?
     private var lastURLs: [String: String] = [:]
 
-    public init(urlReader: BrowserURLReader = BrowserURLReader()) {
-        self.urlReader = urlReader
+    public convenience init(urlReader: BrowserURLReader = BrowserURLReader()) {
+        self.init(lookUpURL: { await urlReader.url(forBundleID: $0, fresh: $1) })
+    }
+
+    init(lookUpURL: @escaping URLLookup, navigationSettleDelay: Duration = .seconds(1)) {
+        self.lookUpURL = lookUpURL
+        self.navigationSettleDelay = navigationSettleDelay
     }
 
     // MARK: Lifecycle
@@ -209,10 +215,16 @@ public final class EventTracker: EventTracking {
 
     // MARK: Processing
 
-    private struct TrackedApp: Equatable, Sendable {
+    struct TrackedApp: Equatable, Sendable {
         let pid: pid_t
         let name: String
         let bundleID: String?
+
+        init(pid: pid_t, name: String, bundleID: String?) {
+            self.pid = pid
+            self.name = name
+            self.bundleID = bundleID
+        }
 
         /// Nil for Pinpoint itself.
         init?(_ app: NSRunningApplication) {
@@ -256,46 +268,61 @@ public final class EventTracker: EventTracking {
             let title = await Self.windowTitle(pid: app.pid)
             let url = await app == activeApp ? activeURL : readURL(of: app)
             guard !Task.isCancelled else { return }
-
-            noteURL(url, of: app, windowTitle: title, at: date)
-            record(
-                kind,
-                appName: app.name,
-                windowTitle: title,
-                url: url,
-                elementRole: element?.role,
-                elementTitle: element?.title,
-                at: date,
-                capturesKeyframe: !isSecureInput
-            )
-            scheduleNavigationCheck(app)
+            recordClick(kind, in: app, windowTitle: title, url: url, element: element, at: date, isSecureInput: isSecureInput)
         }
     }
 
+    /// A click on a sensitive field or during Secure Input triggers no background screenshot, not even through a
+    /// navigation it causes.
+    func recordClick(
+        _ kind: ActionKind,
+        in app: TrackedApp,
+        windowTitle: String?,
+        url: String?,
+        element: ElementInspector.Element?,
+        at date: Date,
+        isSecureInput: Bool
+    ) {
+        let isSensitive = isSecureInput || element?.title == ElementInspector.sensitiveLabel
+            || SecretRedactor.isSensitiveField(role: element?.role, subrole: nil, title: element?.title)
+        noteURL(url, of: app, windowTitle: windowTitle, at: date, capturesKeyframe: !isSensitive)
+        record(
+            kind,
+            appName: app.name,
+            windowTitle: windowTitle,
+            url: url,
+            elementRole: element?.role,
+            elementTitle: element?.title,
+            at: date,
+            capturesKeyframe: !isSensitive
+        )
+        scheduleNavigationCheck(app, capturesKeyframe: !isSensitive)
+    }
+
     /// Records a navigation if the browser moved since its URL was last seen.
-    private func noteURL(_ url: String?, of app: TrackedApp, windowTitle: String?, at date: Date) {
+    private func noteURL(_ url: String?, of app: TrackedApp, windowTitle: String?, at date: Date, capturesKeyframe: Bool = true) {
         guard let url, let bundleID = app.bundleID, let previous = lastURLs.updateValue(url, forKey: bundleID),
               previous != url
         else { return }
-        record(.navigation, appName: app.name, windowTitle: windowTitle, url: url, at: date)
+        record(.navigation, appName: app.name, windowTitle: windowTitle, url: url, at: date, capturesKeyframe: capturesKeyframe)
     }
 
     /// One look after the page a click opened has had time to load, instead of polling.
-    private func scheduleNavigationCheck(_ app: TrackedApp) {
+    private func scheduleNavigationCheck(_ app: TrackedApp, capturesKeyframe: Bool) {
         guard BrowserURLReader.isSupported(bundleID: app.bundleID) else { return }
         settleTask?.cancel()
-        settleTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.navigationSettleDelay)
+        settleTask = Task { [weak self, navigationSettleDelay] in
+            try? await Task.sleep(for: navigationSettleDelay)
             guard !Task.isCancelled, let url = await self?.readURL(of: app) else { return }
             let title = await Self.windowTitle(pid: app.pid)
             guard !Task.isCancelled else { return }
-            self?.noteURL(url, of: app, windowTitle: title, at: Date())
+            self?.noteURL(url, of: app, windowTitle: title, at: Date(), capturesKeyframe: capturesKeyframe)
         }
     }
 
     private func readURL(of app: TrackedApp?, fresh: Bool = false) async -> String? {
         guard let bundleID = app?.bundleID, BrowserURLReader.isSupported(bundleID: bundleID) else { return nil }
-        return await urlReader.url(forBundleID: bundleID, fresh: fresh)
+        return await lookUpURL(bundleID, fresh)
     }
 
     /// Title of the app's frontmost window. Uses the window server, which needs only the Screen Recording permission
