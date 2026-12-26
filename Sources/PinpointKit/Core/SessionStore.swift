@@ -1,7 +1,9 @@
+import Darwin
 import Foundation
 
 /// Sole owner of `~/.pinpoint/`. Disk is the only source of truth: every mutation loads, changes and atomically
 /// rewrites `session.json`, so a crash loses nothing and the separate `--mcp` process always reads current data.
+/// Every write is redacted here, so no caller can persist an unscrubbed note, title, transcript or URL.
 public actor SessionStore {
     public static let defaultBaseURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".pinpoint", isDirectory: true)
@@ -61,19 +63,14 @@ public actor SessionStore {
             timestamp: frame.capturedAt,
             relativePath: String(format: "keyframes/kf-%03d.jpg", number),
             appName: frame.appName,
-            url: frame.url,
+            url: frame.url.map(SecretRedactor.sanitizeURL),
             byteSize: frame.jpegData.count
         )
         try write(frame.jpegData, to: directory.appendingPathComponent(keyframe.relativePath))
         session.keyframes.append(keyframe)
-
-        let evicted = session.keyframes.filter { !$0.isPinned }.dropLast(maxUnpinnedKeyframes)
-        let evictedIDs = Set(evicted.map(\.id))
-        session.keyframes.removeAll { evictedIDs.contains($0.id) }
+        let evicted = evictExcessKeyframes(from: &session)
         try write(session)
-        for old in evicted {
-            try? fileManager.removeItem(at: directory.appendingPathComponent(old.relativePath))
-        }
+        deleteAssets(evicted.map(\.relativePath), in: directory)
         return keyframe
     }
 
@@ -88,7 +85,7 @@ public actor SessionStore {
     ) throws -> PinItem {
         var session = try loadSession(id: sessionID)
         let directory = directory(for: sessionID)
-        var pin = pin
+        var pin = pin.redacted()
         pin.index = (session.pins.map(\.index).max() ?? 0) + 1
 
         func save(_ png: Data?, _ suffix: String) throws -> String? {
@@ -120,27 +117,34 @@ public actor SessionStore {
     ) throws -> QASession {
         var session = try loadSession(id: id)
         try mutate(&session)
-        try write(session)
-        return session
+        return try write(session)
     }
 
-    /// Replaces the stored pin with the same `id`; no-op if it was removed.
+    /// Saves the review window's edits to the stored pin with the same `id`; no-op if it was removed. Only
+    /// user-editable fields are taken, so a stale copy can't erase Linear links or uploads written meanwhile.
     @discardableResult
     public func updatePin(_ pin: PinItem, sessionID: String) throws -> QASession {
         try updateSession(sessionID) { session in
             guard let index = session.pins.firstIndex(where: { $0.id == pin.id }) else { return }
-            session.pins[index] = pin
+            session.pins[index].applyEditableFields(from: pin)
         }
     }
 
-    /// Removes a pin and its PNGs. Other pins keep their indexes.
+    /// Removes a pin and its PNGs. Other pins keep their indexes. Its "before" keyframe loses its protection unless
+    /// another pin uses it, and the keyframe cap applies again.
     @discardableResult
     public func removePin(id: UUID, sessionID: String) throws -> QASession {
-        let removed = try loadSession(id: sessionID).pins.first { $0.id == id }
-        let session = try updateSession(sessionID) { $0.pins.removeAll { $0.id == id } }
-        for path in [removed?.annotatedImagePath, removed?.croppedImagePath].compactMap(\.self) {
-            try? fileManager.removeItem(at: directory(for: sessionID).appendingPathComponent(path))
+        var session = try loadSession(id: sessionID)
+        guard let removed = session.pins.first(where: { $0.id == id }) else { return session }
+        session.pins.removeAll { $0.id == id }
+        let referenced = Set(session.pins.compactMap(\.beforeKeyframePath))
+        for index in session.keyframes.indices {
+            session.keyframes[index].isPinned = referenced.contains(session.keyframes[index].relativePath)
         }
+        let evicted = evictExcessKeyframes(from: &session)
+        session = try write(session)
+        let assets = [removed.annotatedImagePath, removed.croppedImagePath].compactMap(\.self)
+        deleteAssets(assets + evicted.map(\.relativePath), in: directory(for: sessionID))
         return session
     }
 
@@ -158,6 +162,7 @@ public actor SessionStore {
         var session = try loadSession(id: id)
         session.endedAt = session.endedAt ?? endedAt
         session.bundleMarkdownPath = Self.bundleName
+        session = session.redacted()
         let directory = directory(for: id)
         let bundle = Data(try markdown(session, directory).utf8)
         try write(bundle, to: directory.appendingPathComponent(Self.bundleName))
@@ -173,7 +178,10 @@ public actor SessionStore {
     public func loadSession(id: String) throws -> QASession {
         let url = try validatedDirectory(for: id).appendingPathComponent("session.json")
         guard fileManager.fileExists(atPath: url.path) else { throw PinpointError.sessionNotFound(id) }
-        return try storage { try JSONDecoder.pinpoint.decode(QASession.self, from: Data(contentsOf: url)) }
+        let session = try storage { try JSONDecoder.pinpoint.decode(QASession.self, from: Data(contentsOf: url)) }
+        // Its asset paths are trusted relative to this folder, so it must really be this folder's session.
+        guard session.id == id else { throw PinpointError.storageFailed("\(id)/session.json is for “\(session.id)”.") }
+        return session
     }
 
     /// The newest finalized session, or nil if there is none.
@@ -185,8 +193,14 @@ public actor SessionStore {
         return session
     }
 
+    /// The bundle of the session `latest.json` points at. `latest.md` is only a copy for people and is never read
+    /// back, so the two can't disagree.
     public func latestMarkdown() -> String? {
-        try? String(contentsOf: latestMarkdownURL, encoding: .utf8)
+        guard let session = try? latestSession(),
+              let path = session.bundleMarkdownPath,
+              let url = Self.safeAssetURL(relativePath: path, in: directory(for: session.id))
+        else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
     }
 
     /// Newest first, including a live session (`endedAt == nil`). Unreadable sessions are skipped.
@@ -234,9 +248,24 @@ public actor SessionStore {
         try writeLatest(session, bundle: storage { try Data(contentsOf: bundleURL) })
     }
 
+    /// `latest.json` is the one authoritative pointer; `latest.md` follows it on a best-effort basis.
     private func writeLatest(_ session: QASession, bundle: Data) throws {
-        try write(bundle, to: latestMarkdownURL)
         try write(storage { try JSONEncoder.pinpoint.encode(summary(session)) }, to: latestJSONURL)
+        try? bundle.write(to: latestMarkdownURL, options: .atomic)
+    }
+
+    /// Drops the oldest unpinned keyframes beyond the cap, returning them so their files can be deleted after saving.
+    private func evictExcessKeyframes(from session: inout QASession) -> [KeyframeRef] {
+        let evicted = Array(session.keyframes.filter { !$0.isPinned }.dropLast(maxUnpinnedKeyframes))
+        let ids = Set(evicted.map(\.id))
+        session.keyframes.removeAll { ids.contains($0.id) }
+        return evicted
+    }
+
+    private func deleteAssets(_ paths: [String], in directory: URL) {
+        for url in paths.compactMap({ Self.safeAssetURL(relativePath: $0, in: directory) }) {
+            try? fileManager.removeItem(at: url)
+        }
     }
 
     private func newestFinalizedSession() -> QASession? {
@@ -264,9 +293,13 @@ public actor SessionStore {
         return SessionSummary(session: session, directory: directory, totalBytes: Self.size(of: directory))
     }
 
-    private func write(_ session: QASession) throws {
+    /// The persistence boundary: returns the redacted session that was actually written.
+    @discardableResult
+    private func write(_ session: QASession) throws -> QASession {
+        let session = session.redacted()
         let data = try storage { try JSONEncoder.pinpoint.encode(session) }
         try write(data, to: validatedDirectory(for: session.id).appendingPathComponent("session.json"))
+        return session
     }
 
     private func write(_ data: Data, to url: URL) throws {
@@ -293,6 +326,40 @@ public actor SessionStore {
             default: false
             }
         }
+    }
+
+    // MARK: Asset paths
+
+    /// Whether a model `relativePath` stays inside its session folder on paper: not absolute, no `.` or `..`.
+    public static func isSafeRelativePath(_ path: String) -> Bool {
+        !path.isEmpty && !path.hasPrefix("/") && !path.hasPrefix("~")
+            && path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { part in
+                !part.isEmpty && part != "." && part != ".."
+            }
+    }
+
+    /// The file a model `relativePath` names, or nil unless it is inside `directory` even after resolving symlinks.
+    /// Paths come from `session.json`, which anything running as the user can edit, so check before every read,
+    /// upload or delete.
+    public static func safeAssetURL(relativePath: String, in directory: URL) -> URL? {
+        guard isSafeRelativePath(relativePath), let root = realPath(directory.path) else { return nil }
+        let candidate = directory.appendingPathComponent(relativePath)
+        // A missing file can't be a symlink, so resolve the part that exists and append the rest.
+        var existing = candidate.path
+        var missing: [String] = []
+        var info = stat()
+        while lstat(existing, &info) != 0, existing != "/" {
+            missing.insert((existing as NSString).lastPathComponent, at: 0)
+            existing = (existing as NSString).deletingLastPathComponent
+        }
+        guard let resolved = realPath(existing) else { return nil }
+        return ([resolved] + missing).joined(separator: "/").hasPrefix(root + "/") ? candidate : nil
+    }
+
+    private static func realPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     private static func makeID(for date: Date) -> String {

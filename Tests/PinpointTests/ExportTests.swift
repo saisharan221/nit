@@ -273,7 +273,11 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             let session = try await seedSession(in: store, pngs: Array(repeating: png, count: 8))
             let (content, _) = try await callTool(store, "pinpoint_get_session", ["sessionId": session.id])
             #expect(content.count == 7)
-            #expect((content[0]["text"] as? String)?.contains("Pin #6. Open the paths above for the rest.") == true)
+            let text = try #require(content[0]["text"] as? String)
+            #expect(text.contains("**Attached images, in order:** Pin #1, Pin #2, Pin #3, Pin #4, Pin #5, Pin #6\n"))
+            #expect(text.contains("**2 more annotated screenshots are not attached (limit 6)."))
+            let seventh = store.directory(for: session.id).appendingPathComponent("pins/pin-007-annotated.png").path
+            #expect(text.contains("- Pin #7: `\(seventh)`"))
             let image = try decodeJPEG(content[1])
             #expect((image.width, image.height) == (20, 60))
         }
@@ -436,6 +440,28 @@ private final class LinearStub: URLProtocol, @unchecked Sendable {
     }
 }
 
+extension LinearStub {
+    /// The second `issueCreate` fails; everything else succeeds.
+    static let failingSecondIssue: Handler = { call, prior in
+        call.isOperation("issueCreate") && !prior.operations("issueCreate").isEmpty
+            ? (400, #"{"data":{"issueCreate":null},"errors":[{"message":"Rate limited"}]}"#)
+            : LinearStub.happyPath(call, prior)
+    }
+}
+
+/// What `SessionController` does with ship progress: save each step immediately.
+private func persisting(to store: SessionStore, sessionID: String) -> @Sendable (LinearShipEvent) async throws -> Void {
+    { event in _ = try await store.updateSession(sessionID) { $0.record(event) } }
+}
+
+private func uploadedPaths(_ session: QASession) -> [String] {
+    session.pins.flatMap(\.uploadedAssetURLs.keys).sorted()
+}
+
+private func uploadedFilenames(_ calls: [LinearStub.Call]) -> [String] {
+    calls.operations("fileUpload").compactMap { $0.variables["filename"] as? String }.sorted()
+}
+
 // Named helpers rather than inline closures: with several closures next to `#expect` in one test body, Swift 6.3.3 was
 // seen running the wrong one, so a filter silently returned another filter's result.
 extension [LinearStub.Call] {
@@ -579,6 +605,73 @@ extension [LinearStub.Call] {
             let message = try #require(error?.errorDescription)
             #expect(message.contains("Created VID-1, then pin #3 failed"))
             #expect(message.contains("Rate limited"))
+        }
+    }
+
+    @Test func partialShipKeepsCreatedIssuesAndUploadsSoRetryFilesOnlyTheRest() async throws {
+        try await withStore { store in
+            let created = try await store.createSession()
+            let png = try makePNG(width: 4, height: 4)
+            for title in ["First", "Second"] {
+                try await store.addPin(makePin(title: title, annotated: nil), annotatedPNG: png, croppedPNG: nil, sessionID: created.id)
+            }
+            let directory = store.directory(for: created.id)
+            let loaded = try await store.loadSession(id: created.id)
+            let pinIDs = loaded.pins.map(\.id)
+
+            let (failing, _) = LinearStub.session(LinearStub.failingSecondIssue)
+            await #expect(throws: PinpointError.self) {
+                try await LinearClient(urlSession: failing).shipSession(
+                    LinearClient.unshipped(loaded, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
+                    grouped: false, onProgress: persisting(to: store, sessionID: created.id)
+                )
+            }
+            let afterFailure = try await store.loadSession(id: created.id)
+            #expect(afterFailure.pins.map(\.linearIssueIdentifier) == ["VID-1", nil])
+            #expect(uploadedPaths(afterFailure) == ["pins/pin-001-annotated.png", "pins/pin-002-annotated.png"])
+
+            let (retrySession, retryCalls) = LinearStub.session(LinearStub.happyPath)
+            let results = try await LinearClient(urlSession: retrySession).shipSession(
+                LinearClient.unshipped(afterFailure, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
+                grouped: false, onProgress: persisting(to: store, sessionID: created.id)
+            )
+            #expect(results.count == 1)
+            #expect(retryCalls().operations("fileUpload").isEmpty)
+            #expect(retryCalls().using("PUT").isEmpty)
+            let description = try #require(retryCalls().operations("issueCreate").first?.input["description"] as? String)
+            #expect(description.contains("![Annotated](https://uploads.linear.app/pin-002-annotated.png)"))
+            #expect(try await store.loadSession(id: created.id).pins.map(\.linearIssueIdentifier) == ["VID-1", "VID-1"])
+        }
+    }
+
+    @Test func neverUploadsFilesOutsideTheSession() async throws {
+        try await withSession { session, directory in
+            var tampered = session
+            try makePNG(width: 4, height: 4).write(to: directory.deletingLastPathComponent().appendingPathComponent("outside.png"))
+            tampered.pins[0].annotatedImagePath = "../outside.png"
+            tampered.pins[0].croppedImagePath = nil
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                tampered, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+            )
+            #expect(uploadedFilenames(calls()) == ["pin-003-annotated.png"])
+        }
+    }
+
+    @Test func uploadsManyScreenshotsAFewAtATime() async throws {
+        try await withStore { store in
+            let created = try await store.createSession()
+            let png = try makePNG(width: 4, height: 4)
+            for number in 1...9 {
+                try await store.addPin(makePin(title: "P\(number)", annotated: nil), annotatedPNG: png, croppedPNG: png, sessionID: created.id)
+            }
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            let results = try await LinearClient(urlSession: urlSession).shipSession(
+                try await store.loadSession(id: created.id), directory: store.directory(for: created.id),
+                apiKey: "k", teamKey: "VID", grouped: true
+            )
+            #expect(results.count == 1)
+            #expect(calls().using("PUT").count == 18)
         }
     }
 

@@ -2,7 +2,8 @@ import Foundation
 import Security
 
 public enum KeySource: String, Sendable {
-    case keychain, environment, doppler, none
+    /// `keychainDenied`: nothing usable was found, and macOS refused to read the saved key.
+    case keychain, environment, doppler, keychainDenied, none
 }
 
 /// Stores the Linear API key in the login Keychain and resolves it from fallbacks.
@@ -13,14 +14,28 @@ public enum KeychainHelper {
     // MARK: Keychain
 
     public static func readLinearAPIKey(service: String = defaultService) -> String? {
+        guard case .success(let data) = copyLinearAPIKey(service: service) else { return nil }
+        return trimmed(String(data: data, encoding: .utf8))
+    }
+
+    /// True when a key is saved but macOS wouldn't hand it over, as opposed to there being none.
+    public static func isLinearAPIKeyAccessDenied(service: String = defaultService) -> Bool {
+        guard case .failure(let status) = copyLinearAPIKey(service: service) else { return false }
+        return deniedStatuses.contains(status.code)
+    }
+
+    private static let deniedStatuses: Set = [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled]
+
+    private struct KeychainStatus: Error { let code: OSStatus }
+
+    private static func copyLinearAPIKey(service: String) -> Result<Data, KeychainStatus> {
         var query = itemQuery(service)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data
-        else { return nil }
-        return trimmed(String(data: data, encoding: .utf8))
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return .failure(KeychainStatus(code: status)) }
+        return .success(data)
     }
 
     /// Adds or replaces the key. A blank key deletes it.
@@ -56,14 +71,20 @@ public enum KeychainHelper {
 
     // MARK: Resolution
 
-    /// Keychain, then the `LINEAR_API_KEY` environment variable, then Doppler if allowed.
-    /// Doppler can block for up to 4 seconds, so call off the main actor when `allowDoppler` is true.
+    /// Keychain, then the `LINEAR_API_KEY` environment variable, then Doppler if allowed. Only ask Doppler on an
+    /// explicit user action: it runs a subprocess that can block for up to 4 seconds, so call off the main actor.
     public static func resolveLinearAPIKey(allowDoppler: Bool = false) -> (key: String, source: KeySource)? {
         resolve(
             keychain: { readLinearAPIKey() },
             environment: ProcessInfo.processInfo.environment,
             doppler: allowDoppler ? { readFromDoppler() } : nil
         )
+    }
+
+    /// Where the key would come from, for Settings. Distinguishes a denied Keychain read from a missing key.
+    public static func linearKeySource(allowDoppler: Bool = false) -> KeySource {
+        if let resolved = resolveLinearAPIKey(allowDoppler: allowDoppler) { return resolved.source }
+        return isLinearAPIKeyAccessDenied() ? .keychainDenied : .none
     }
 
     static func resolve(

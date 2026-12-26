@@ -12,9 +12,14 @@ APP="dist/Pinpoint.app"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-echo "==> Building release binary"
-swift build -c release --scratch-path "$SCRATCH" --product Pinpoint
-BIN_DIR="$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)"
+echo "==> Building release binary (arm64)"
+swift build -c release --arch arm64 --scratch-path "$SCRATCH" --product Pinpoint
+BIN_DIR="$(swift build -c release --arch arm64 --scratch-path "$SCRATCH" --show-bin-path)"
+ARCHS="$(lipo -archs "$BIN_DIR/Pinpoint")"
+if [[ "$ARCHS" != "arm64" ]]; then
+    echo "Expected an arm64-only binary, got: $ARCHS" >&2
+    exit 1
+fi
 
 echo "==> Assembling $APP"
 rm -rf "$APP"
@@ -41,7 +46,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSScreenCaptureUsageDescription</key><string>Pinpoint captures your screen when you pin a bug.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>During a QA session, Pinpoint saves a small screenshot after clicks and app switches, and a full screenshot whenever you pin an issue. They stay in that session's folder on this Mac until you export or delete them.</string>
     <key>NSMicrophoneUsageDescription</key><string>Pinpoint uses the microphone while you dictate a note or narrate a session.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Pinpoint turns what you say into notes for your pins.</string>
     <key>NSAppleEventsUsageDescription</key><string>Pinpoint reads the current page address from your browser to add it to your pins.</string>

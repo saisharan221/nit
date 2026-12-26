@@ -8,24 +8,34 @@ public struct PinDraft: Equatable, Sendable {
     public var type: PinType
     /// Empty for a full-screen pin.
     public var selectionRects: [NormalizedRect]
-    /// Everything dictated for this pin, word for word. Nil if nothing was, or if the user replaced it by typing.
+    /// Everything dictated for this pin, word for word. Nil if nothing was, or once the user edited dictated text.
     public var rawVoiceTranscript: String?
+    /// The note started as speech, even if the user has since edited it.
+    public var isDictated: Bool
 
     public var selectionRect: NormalizedRect? { selectionRects.first }
-    public var usedVoice: Bool { rawVoiceTranscript != nil }
+    public var usedVoice: Bool { isDictated || rawVoiceTranscript != nil }
 
     public init(
         note: String = "",
         expectedBehavior: String = "",
         type: PinType = .bug,
         selectionRects: [NormalizedRect] = [],
-        rawVoiceTranscript: String? = nil
+        rawVoiceTranscript: String? = nil,
+        isDictated: Bool = false
     ) {
         self.note = note
         self.expectedBehavior = expectedBehavior
         self.type = type
         self.selectionRects = selectionRects
         self.rawVoiceTranscript = rawVoiceTranscript
+        self.isDictated = isDictated
+    }
+
+    /// The transcript worth keeping: none once the user edited dictated text, so words they deleted can't come back
+    /// through the raw transcript.
+    static func keptTranscript(of speech: String, editedByHand: Bool) -> String? {
+        editedByHand || speech.isEmpty ? nil : speech
     }
 }
 
@@ -39,7 +49,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     @ObservedObject private var voice: Voice
     private let boxCount: Int
     private let onUndoBox: () -> Void
-    private let startVoice: () async throws -> Void
+    private let startVoice: () async throws -> UUID?
     private let onSubmit: (PinDraft) -> Void
     private let onCancel: () -> Void
 
@@ -48,6 +58,10 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     @State private var dictation: Dictation?
     /// What earlier dictations heard, kept after typing takes over.
     @State private var spoken: [String] = []
+    /// Set once the user types over dictated text.
+    @State private var editedDictation = false
+    /// The dictation this composer started; typing stops only that one, never live narration.
+    @State private var voiceToken: UUID?
     @State private var isStartingVoice = false
     @State private var voiceError: String?
     @FocusState private var focus: Field?
@@ -62,7 +76,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         initialVoiceText: String = "",
         boxCount: Int = 0,
         onUndoBox: @escaping () -> Void = {},
-        startVoice: (() async throws -> Void)? = nil,
+        startVoice: (() async throws -> UUID?)? = nil,
         onSubmit: @escaping (PinDraft) -> Void,
         onCancel: @escaping () -> Void
     ) {
@@ -117,7 +131,8 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
             // Typing takes over; later transcript updates would overwrite the edit.
             spoken.append(dictation.speech)
             self.dictation = nil
-            if !voice.isContinuous { voice.stop() }
+            editedDictation = true
+            if let voiceToken { voice.stop(token: voiceToken) }
         }
     }
 
@@ -248,7 +263,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         Task {
             defer { isStartingVoice = false }
             do {
-                try await startVoice()
+                voiceToken = try await startVoice()
             } catch {
                 dictation = nil
                 voiceError = error.localizedDescription
@@ -333,7 +348,10 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         trimmed.note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
         trimmed.expectedBehavior = draft.expectedBehavior.trimmingCharacters(in: .whitespacesAndNewlines)
         let speech = (spoken + [dictation?.speech ?? ""]).filter { !$0.isEmpty }.joined(separator: " ")
-        trimmed.rawVoiceTranscript = VoiceFeedbackStructurer.isSpoken(trimmed.note, in: speech) ? speech : nil
+        trimmed.isDictated = VoiceFeedbackStructurer.isSpoken(trimmed.note, in: speech)
+        trimmed.rawVoiceTranscript = trimmed.isDictated
+            ? PinDraft.keptTranscript(of: speech, editedByHand: editedDictation)
+            : nil
         onSubmit(trimmed)
     }
 }

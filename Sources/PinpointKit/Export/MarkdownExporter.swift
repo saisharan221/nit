@@ -31,7 +31,8 @@ public enum MarkdownExporter {
         assetURLOverrides: [String: String] = [:]
     ) -> String {
         func image(_ label: String, _ path: String?) -> String? {
-            guard let path else { return nil }
+            // A tampered `session.json` mustn't point agents at files outside the session.
+            guard let path, SessionStore.isSafeRelativePath(path) else { return nil }
             let target = assetURLOverrides[path] ?? sessionDirectory.appendingPathComponent(path).path
             return "![\(label)](\(linkTarget(target)))"
         }
@@ -116,11 +117,21 @@ public enum MarkdownExporter {
         target.contains { $0 == " " || $0 == "(" || $0 == ")" } ? "<\(target)>" : target
     }
 
+    /// One formatter per pattern, made once; the lock keeps concurrent renders (MCP, Copy for T3) safe.
+    private static let formatterLock = NSLock()
+    nonisolated(unsafe) private static var formatters: [String: DateFormatter] = [:]
+
     private static func format(_ date: Date, _ pattern: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = pattern
-        return formatter.string(from: date)
+        formatterLock.withLock {
+            let formatter = formatters[pattern] ?? {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.dateFormat = pattern
+                return formatter
+            }()
+            formatters[pattern] = formatter
+            return formatter.string(from: date)
+        }
     }
 
     private static func formatDuration(_ interval: TimeInterval) -> String {

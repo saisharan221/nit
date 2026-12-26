@@ -38,7 +38,7 @@ public final class HotKeyManager {
     private var registrations: [HotKeyAction: MainActorCleanup] = [:]
     private var handler: MainActorCleanup?
 
-    private static let signature: OSType = 0x504E_5054 // "PNPT"
+    nonisolated private static let signature: OSType = 0x504E_5054 // "PNPT"
 
     public init() {}
 
@@ -94,7 +94,8 @@ public final class HotKeyManager {
                 nil,
                 &hotKeyID
             )
-            guard status == noErr, let userData,
+            // Another component's hotkey with a colliding ID isn't ours to handle.
+            guard status == noErr, hotKeyID.signature == HotKeyManager.signature, let userData,
                   let action = HotKeyAction.allCases.first(where: { $0.id == hotKeyID.id })
             else { return OSStatus(eventNotHandledErr) }
             nonisolated(unsafe) let pointer = userData

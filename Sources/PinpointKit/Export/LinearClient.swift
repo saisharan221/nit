@@ -3,46 +3,59 @@ import Foundation
 /// Files pins as Linear issues with their screenshots hosted on Linear.
 public struct LinearClient: LinearShipping {
     private static let endpoint = URL(string: "https://api.linear.app/graphql")!
+    private static let maxConcurrentUploads = 4
     private let urlSession: URLSession
 
     public init(urlSession: URLSession = .shared) {
         self.urlSession = urlSession
     }
 
-    /// Uploads every screenshot before creating any issue, so a failed upload leaves nothing behind in Linear.
-    /// If a later issue fails, the error names the issues that were already created.
+    /// Uploads every screenshot not already hosted before creating any issue, so a failed upload files nothing.
+    /// Each upload and each issue is reported through `onProgress` as it happens; if a later issue fails, the error
+    /// names the issues that were already created.
     public func shipSession(
         _ session: QASession,
         directory: URL,
         apiKey: String,
         teamKey: String,
-        grouped: Bool
+        grouped: Bool,
+        onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void = { _ in }
     ) async throws -> [LinearIssueResult] {
         let pins = session.pins.filter(\.isSelectedForExport)
         guard !pins.isEmpty else { return [] }
         let authorization = try Self.authorization(for: apiKey)
         let team = try await findTeam(key: teamKey, authorization: authorization)
-        let assetURLs = try await uploadScreenshots(of: pins, in: directory, authorization: authorization)
+        var assetURLs = pins.reduce(into: [String: String]()) { $0.merge($1.uploadedAssetURLs) { kept, _ in kept } }
+        let missing = pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] }.compactMap(\.self)
+            .filter { assetURLs[$0] == nil }
+        try await uploadScreenshots(missing, in: directory, authorization: authorization) { path, url in
+            assetURLs[path] = url
+            try await onProgress(.uploaded(relativePath: path, assetURL: url))
+        }
         let sections = pins.map { Self.description(of: $0, directory: directory, assetURLs: assetURLs) }
 
         if grouped {
-            return [try await createIssue(
+            let issue = try await createIssue(
                 title: Self.groupedTitle(for: pins),
                 description: Self.groupedDescription(of: session, sections: sections),
                 teamID: team.id,
                 authorization: authorization
-            )]
+            )
+            try await onProgress(.created(pinIDs: pins.map(\.id), issue: issue))
+            return [issue]
         }
 
         var created: [LinearIssueResult] = []
         for (pin, description) in zip(pins, sections) {
             do {
-                created.append(try await createIssue(
+                let issue = try await createIssue(
                     title: SecretRedactor.redact(pin.displayTitle),
                     description: description,
                     teamID: team.id,
                     authorization: authorization
-                ))
+                )
+                created.append(issue)
+                try await onProgress(.created(pinIDs: [pin.id], issue: issue))
             } catch where !created.isEmpty {
                 let identifiers = created.map(\.identifier).joined(separator: ", ")
                 throw PinpointError.linearRequestFailed(
@@ -72,20 +85,31 @@ public struct LinearClient: LinearShipping {
         return team
     }
 
-    /// Hosted URLs keyed by relative path. Files missing from disk are left out.
+    /// A few at a time, handing each hosted URL to `onUploaded` as it lands. Files missing from disk, or outside the
+    /// session folder, are skipped.
     private func uploadScreenshots(
-        of pins: [PinItem],
+        _ paths: [String],
         in directory: URL,
-        authorization: String
-    ) async throws -> [String: String] {
-        let paths = pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] }.compactMap(\.self)
-        return try await withThrowingTaskGroup(of: (String, String).self) { group in
-            for path in paths {
-                let file = directory.appendingPathComponent(path)
-                guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { continue }
+        authorization: String,
+        onUploaded: (_ path: String, _ assetURL: String) async throws -> Void
+    ) async throws {
+        let files = paths.compactMap { path -> (String, URL, Int)? in
+            guard let file = SessionStore.safeAssetURL(relativePath: path, in: directory),
+                  let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            else { return nil }
+            return (path, file, size)
+        }
+        try await withThrowingTaskGroup(of: (String, String).self) { group in
+            var pending = files.makeIterator()
+            func startNext() {
+                guard let (path, file, size) = pending.next() else { return }
                 group.addTask { (path, try await upload(file, size: size, authorization: authorization)) }
             }
-            return try await group.reduce(into: [:]) { $0[$1.0] = $1.1 }
+            for _ in 0..<Self.maxConcurrentUploads { startNext() }
+            while let (path, assetURL) = try await group.next() {
+                try await onUploaded(path, assetURL)
+                startNext()
+            }
         }
     }
 

@@ -61,12 +61,20 @@ public protocol VoiceTranscribing: ObservableObject {
     /// Everything heard since recording started or `clearTranscript()`.
     var transcript: String { get }
     var errorMessage: String? { get }
-    func start() async throws
-    func stop()
+    /// Returns a token naming this recording, or the one already running.
+    @discardableResult func start() async throws -> UUID
+    /// Stops the recording `token` names; nil stops whatever is recording. A stale token does nothing, so closing
+    /// one pin can never cut off a newer recording.
+    func stop(token: UUID?)
     /// Only what was said in the last `seconds`.
     func recentTranscript(within seconds: TimeInterval) -> String
     /// Forgets what was heard so far without interrupting recording.
     func clearTranscript()
+}
+
+extension VoiceTranscribing {
+    /// Stops whatever is recording, e.g. when the user turns dictation off.
+    public func stop() { stop(token: nil) }
 }
 
 public struct LinearIssueResult: Codable, Equatable, Sendable {
@@ -83,15 +91,23 @@ public struct LinearIssueResult: Codable, Equatable, Sendable {
     }
 }
 
+/// One step of a Linear ship that must be saved immediately, so a failure later in the same ship can't lose it.
+public enum LinearShipEvent: Equatable, Sendable {
+    case uploaded(relativePath: String, assetURL: String)
+    case created(pinIDs: [PinItem.ID], issue: LinearIssueResult)
+}
+
 public protocol LinearShipping: Sendable {
     /// Ships pins where `isSelectedForExport` is true. Returns one result per selected pin in pin order,
-    /// or exactly one result when `grouped`.
+    /// or exactly one result when `grouped`. Screenshots already in a pin's `uploadedAssetURLs` are reused.
+    /// `onProgress` runs after every upload and every created issue; persist what it reports before returning.
     func shipSession(
         _ session: QASession,
         directory: URL,
         apiKey: String,
         teamKey: String,
-        grouped: Bool
+        grouped: Bool,
+        onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void
     ) async throws -> [LinearIssueResult]
 }
 
@@ -102,6 +118,7 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     case storageFailed(String)
     case sessionNotFound(String)
     case linearAPIKeyMissing
+    case linearAPIKeyDenied
     case linearTeamNotFound(String)
     case linearRequestFailed(String)
 
@@ -114,6 +131,8 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
         case .storageFailed(let reason): "Couldn't save or read session files: \(reason)"
         case .sessionNotFound(let id): "No session found for “\(id)”."
         case .linearAPIKeyMissing: "Add a Linear API key in Settings first."
+        case .linearAPIKeyDenied:
+            "macOS denied access to the Linear key in Keychain. Allow access, or save it again in Settings."
         case .linearTeamNotFound(let key): "No Linear team with key “\(key)”."
         case .linearRequestFailed(let reason): "Linear request failed: \(reason)"
         }

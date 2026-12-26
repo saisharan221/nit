@@ -73,7 +73,10 @@ public enum MCPServer {
                 framer.append(chunk)
             }
             while let message = framer.next() {
-                guard let response = await handleRequestLine(message.text, store: store) else { continue }
+                let reply = message.isOversized
+                    ? encode(failure(RPCError(code: -32600, message: "Request too large"), id: NSNull()))
+                    : await handleRequestLine(message.text, store: store)
+                guard let response = reply else { continue }
                 let header = message.hasLengthHeader ? "Content-Length: \(response.utf8.count)\r\n\r\n" : ""
                 let terminator = message.hasLengthHeader ? "" : "\n"
                 do {
@@ -86,24 +89,60 @@ public enum MCPServer {
     }
 
     /// Splits a byte stream into newline-delimited messages, also accepting LSP-style `Content-Length` framing.
+    /// A message over `maxMessageBytes` is skipped and reported once as oversized, so a runaway client can't grow
+    /// the buffer without bound.
     struct MessageFramer {
+        typealias Message = (text: String, hasLengthHeader: Bool, isOversized: Bool)
+        static let maxMessageBytes = 4 * 1024 * 1024
+
         private var buffer = Data()
         private var isReadingHeaders = false
         private var bodyLength: Int?
+        /// Bytes still to drop from an oversized length-framed body.
+        private var skipping = 0
+        /// Dropping an oversized line up to its newline.
+        private var isDiscardingLine = false
 
         mutating func append(_ data: Data) { buffer.append(data) }
 
         /// Lets a final message without a trailing newline through.
         mutating func finish() { append(Data("\n".utf8)) }
 
-        mutating func next() -> (text: String, hasLengthHeader: Bool)? {
+        mutating func next() -> Message? {
             while true {
-                if !isReadingHeaders, let length = bodyLength {
-                    guard buffer.count >= length else { return nil }
-                    bodyLength = nil
-                    return (take(length), true)
+                if skipping > 0 {
+                    let dropped = min(skipping, buffer.count)
+                    buffer = Data(buffer.dropFirst(dropped))
+                    skipping -= dropped
+                    if skipping > 0 { return nil }
                 }
-                guard let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) else { return nil }
+                if isDiscardingLine {
+                    guard let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) else {
+                        buffer = Data()
+                        return nil
+                    }
+                    buffer = Data(buffer[buffer.index(after: newline)...])
+                    isDiscardingLine = false
+                }
+                if !isReadingHeaders, let length = bodyLength {
+                    bodyLength = nil
+                    if length > Self.maxMessageBytes {
+                        skipping = length
+                        return ("", true, true)
+                    }
+                    guard buffer.count >= length else {
+                        bodyLength = length
+                        return nil
+                    }
+                    return (take(length), true, false)
+                }
+                guard let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) else {
+                    guard buffer.count > Self.maxMessageBytes else { return nil }
+                    buffer = Data()
+                    isDiscardingLine = true
+                    isReadingHeaders = false
+                    return ("", false, true)
+                }
                 let line = take(buffer.distance(from: buffer.startIndex, to: newline) + 1)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if line.isEmpty {
@@ -112,7 +151,7 @@ public enum MCPServer {
                     isReadingHeaders = true
                     if let length = Self.contentLength(in: line) { bodyLength = length }
                 } else {
-                    return (line, false)
+                    return (line, false, false)
                 }
             }
         }
@@ -312,15 +351,33 @@ public enum MCPServer {
         guard includeImages else { return textResult(markdown) }
 
         let illustrated = session.pins.filter { $0.isSelectedForExport && $0.annotatedImagePath != nil }
-        let images = illustrated.prefix(maxImages).compactMap { pin in
-            pin.annotatedImagePath
-                .flatMap { downscaledJPEG(at: directory.appendingPathComponent($0)) }
-                .map { (label: "Pin #\(pin.index)", data: $0) }
+        var images: [(label: String, data: Data)] = []
+        var unreadable: [String] = []
+        for pin in illustrated.prefix(maxImages) {
+            let url = pin.annotatedImagePath.flatMap { SessionStore.safeAssetURL(relativePath: $0, in: directory) }
+            if let data = url.flatMap(downscaledJPEG) {
+                images.append(("Pin #\(pin.index)", data))
+            } else {
+                unreadable.append("Pin #\(pin.index)")
+            }
         }
+        let notAttached = illustrated.dropFirst(maxImages).compactMap { pin in
+            pin.annotatedImagePath.flatMap { SessionStore.safeAssetURL(relativePath: $0, in: directory) }
+                .map { "- Pin #\(pin.index): `\($0.path)`" }
+        }
+        var notes: [String] = []
         if !images.isEmpty {
-            markdown += "\n---\n\n**Attached images, in order:** \(images.map(\.label).joined(separator: ", "))"
-            markdown += images.count < illustrated.count ? ". Open the paths above for the rest.\n" : "\n"
+            notes.append("**Attached images, in order:** \(images.map(\.label).joined(separator: ", "))")
         }
+        if !unreadable.isEmpty {
+            notes.append("**Couldn't read the screenshot for:** \(unreadable.joined(separator: ", "))")
+        }
+        if !notAttached.isEmpty {
+            let count = notAttached.count
+            notes.append("**\(count) more annotated \(count == 1 ? "screenshot is" : "screenshots are") not attached "
+                + "(limit \(maxImages)). Open \(count == 1 ? "it" : "them") here:**\n\n" + notAttached.joined(separator: "\n"))
+        }
+        if !notes.isEmpty { markdown += "\n---\n\n" + notes.joined(separator: "\n\n") + "\n" }
         let blocks: [[String: Any]] = images.map {
             ["type": "image", "data": $0.data.base64EncodedString(), "mimeType": "image/jpeg"]
         }

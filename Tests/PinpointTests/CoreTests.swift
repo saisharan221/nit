@@ -24,7 +24,8 @@ import Testing
     @Test(arguments: [
         ("https://a.com/p?token=x", "https://a.com/p"),
         ("https://user:pw@a.com/p", "https://a.com/p"),
-        ("https://a.com/#access_token=x&state=1", "https://a.com/#state=1"),
+        ("https://a.com/#access_token=x&tab=1", "https://a.com/#tab=1"),
+        ("https://a.com/cb?code=x&state=y", "https://a.com/cb"),
         ("https://a.com/#/route?token=x&id=2", "https://a.com/#/route?id=2"),
         ("https://a.com/p?keyword=shoes&page=2", "https://a.com/p?keyword=shoes&page=2"),
         ("https://a.com/invite/eyJhbGciOiJI.eyJzdWIi.c2ln", "https://a.com/invite/[REDACTED]"),

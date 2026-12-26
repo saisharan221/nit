@@ -90,7 +90,7 @@ public struct KeyframeRef: Codable, Identifiable, Equatable, Sendable {
     /// Relative to the session directory, e.g. `keyframes/kf-001.jpg`.
     public let relativePath: String
     public let appName: String
-    public let url: String?
+    public var url: String?
     public var isPinned: Bool
     public let byteSize: Int
 
@@ -141,8 +141,8 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public var note: String
     public var expectedBehavior: String
     public let appName: String
-    public let windowTitle: String?
-    public let url: String?
+    public var windowTitle: String?
+    public var url: String?
     /// Numbered highlight boxes in drawing order; empty for a full-screen pin.
     public var selectionRects: [NormalizedRect] {
         didSet { selectionRect = selectionRects.first }
@@ -160,6 +160,8 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public var failedRequests: [FailedRequestSummary]
     public var linearIssueIdentifier: String?
     public var linearIssueURL: String?
+    /// Linear-hosted copies of this pin's screenshots, keyed by relative path, so a retried ship never uploads twice.
+    public var uploadedAssetURLs: [String: String]
     public var isSelectedForExport: Bool
 
     /// - Parameter selectionRect: Shorthand for a single box; ignored when `selectionRects` isn't empty.
@@ -185,6 +187,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         failedRequests: [FailedRequestSummary] = [],
         linearIssueIdentifier: String? = nil,
         linearIssueURL: String? = nil,
+        uploadedAssetURLs: [String: String] = [:],
         isSelectedForExport: Bool = true
     ) {
         self.id = id
@@ -208,6 +211,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         self.failedRequests = failedRequests
         self.linearIssueIdentifier = linearIssueIdentifier
         self.linearIssueURL = linearIssueURL
+        self.uploadedAssetURLs = uploadedAssetURLs
         self.isSelectedForExport = isSelectedForExport
     }
 
@@ -236,17 +240,32 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
             failedRequests: try values.decode([FailedRequestSummary].self, forKey: .failedRequests),
             linearIssueIdentifier: try values.decodeIfPresent(String.self, forKey: .linearIssueIdentifier),
             linearIssueURL: try values.decodeIfPresent(String.self, forKey: .linearIssueURL),
+            uploadedAssetURLs: try values.decodeIfPresent([String: String].self, forKey: .uploadedAssetURLs) ?? [:],
             isSelectedForExport: try values.decode(Bool.self, forKey: .isSelectedForExport)
         )
     }
 
-    /// `title`, else the first line of `note`, else e.g. "Bug 3".
+    /// `title`, else the first line of `note`, else e.g. "Bug 3". Redacted before it is cut, so a secret straddling
+    /// the cut can't survive in part.
     public var displayTitle: String {
         for candidate in [title, note] {
-            let line = candidate.trimmingCharacters(in: .whitespacesAndNewlines).prefix { !$0.isNewline }
+            let line = SecretRedactor.redact(candidate)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix { !$0.isNewline }
             if !line.isEmpty { return String(line.prefix(120)) }
         }
         return "\(type.label) \(index)"
+    }
+
+    /// Takes what the review window may change. Issue links and asset paths stay as stored, and a raw transcript the
+    /// user removed can be cleared but never brought back.
+    public mutating func applyEditableFields(from edited: PinItem) {
+        title = edited.title
+        note = edited.note
+        expectedBehavior = edited.expectedBehavior
+        type = edited.type
+        isSelectedForExport = edited.isSelectedForExport
+        if edited.rawVoiceTranscript == nil { rawVoiceTranscript = nil }
     }
 }
 
@@ -287,9 +306,25 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
     public var totalBytes: Int {
         keyframes.reduce(0) { $0 + $1.byteSize }
     }
+
+    /// Saves one step of a Linear ship as soon as it happens, so a later failure can't orphan it.
+    public mutating func record(_ event: LinearShipEvent) {
+        switch event {
+        case .uploaded(let path, let assetURL):
+            for index in pins.indices where [pins[index].annotatedImagePath, pins[index].croppedImagePath].contains(path) {
+                pins[index].uploadedAssetURLs[path] = assetURL
+            }
+        case .created(let pinIDs, let issue):
+            for index in pins.indices where pinIDs.contains(pins[index].id) {
+                pins[index].linearIssueIdentifier = issue.identifier
+                pins[index].linearIssueURL = issue.url
+            }
+        }
+    }
 }
 
-/// Lightweight listing row for the menubar, `--list`, and MCP; also the contents of `latest.json`.
+/// Lightweight listing row for the menubar, `--list`, and MCP; also the contents of `latest.json`. Titles are redacted
+/// and cover only pins selected for export, since agents read them.
 public struct SessionSummary: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let startedAt: Date
@@ -306,7 +341,7 @@ public struct SessionSummary: Codable, Identifiable, Equatable, Sendable {
         startedAt = session.startedAt
         endedAt = session.endedAt
         pinCount = session.pins.count
-        pinTitles = session.pins.map(\.displayTitle)
+        pinTitles = session.pins.filter(\.isSelectedForExport).map(\.displayTitle)
         directoryPath = directory.path
         bundleMarkdownPath = session.bundleMarkdownPath.map { directory.appendingPathComponent($0).path }
         self.totalBytes = totalBytes

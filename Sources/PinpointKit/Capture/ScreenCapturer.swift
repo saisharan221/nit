@@ -31,6 +31,23 @@ public struct ScreenCapturer: ScreenCapturing {
         return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.screens.first
     }
 
+    /// The display showing the frontmost window of `pid`, for pins started from the HUD, where the pointer is on the
+    /// pill's screen rather than the app under test's.
+    public static func display(ofFrontWindowOf pid: pid_t) -> CGDirectDisplayID? {
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[CFString: Any]] ?? []
+        let front = windows.first { $0[kCGWindowOwnerPID] as? pid_t == pid && $0[kCGWindowLayer] as? Int == 0 }
+        guard let info = front,
+              let bounds = (info[kCGWindowBounds] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0 as CFDictionary) })
+        else { return nil }
+        var display: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(CGPoint(x: bounds.midX, y: bounds.midY), 1, &display, &count) == .success,
+              count > 0
+        else { return nil }
+        return display
+    }
+
     // MARK: Capturing
 
     public func captureFreezeFrame() async throws -> CGImage {
@@ -38,9 +55,10 @@ public struct ScreenCapturer: ScreenCapturing {
     }
 
     /// Like `captureFreezeFrame()`, but also says which display was captured.
-    public func captureActiveDisplay() async throws -> FreezeFrame {
+    /// - Parameter preferredDisplay: Captured instead of the display under the pointer when it is connected.
+    public func captureActiveDisplay(preferring preferredDisplay: CGDirectDisplayID? = nil) async throws -> FreezeFrame {
         // No cursor: the real one is still on screen above the frozen frame.
-        try await capture(maxWidth: nil, showsCursor: false)
+        try await capture(maxWidth: nil, showsCursor: false, preferredDisplay: preferredDisplay)
     }
 
     public func captureKeyframeData(maxWidth: Int, quality: Double) async throws -> Data {
@@ -48,12 +66,18 @@ public struct ScreenCapturer: ScreenCapturing {
         return try Self.jpegData(from: frame.image, maxWidth: maxWidth, quality: quality)
     }
 
-    private func capture(maxWidth: Int?, showsCursor: Bool) async throws -> FreezeFrame {
+    private func capture(
+        maxWidth: Int?,
+        showsCursor: Bool,
+        preferredDisplay: CGDirectDisplayID? = nil
+    ) async throws -> FreezeFrame {
         guard CGPreflightScreenCaptureAccess() else { throw PinpointError.permissionDenied(.screenRecording) }
-        let activeID = await MainActor.run { Self.activeScreen()?.displayID } ?? CGMainDisplayID()
+        let pointerID = await MainActor.run { Self.activeScreen()?.displayID }
+        let activeID = preferredDisplay ?? pointerID ?? CGMainDisplayID()
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let display = content.displays.first(where: { $0.displayID == activeID })
+                ?? content.displays.first(where: { $0.displayID == pointerID })
                 ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
                 ?? content.displays.first
             else { throw PinpointError.captureFailed("No display is available.") }
@@ -294,10 +318,15 @@ enum CalloutLayout {
             ].map { CGRect(origin: $0, size: size) }.filter { frame in
                 CGRect(origin: .zero, size: bounds).contains(frame) && !placed.contains { $0.intersects(frame) }
             }
+            // The last resort sits inside the box, kept wholly on screen.
+            let inside = CGPoint(
+                x: max(0, min(box.minX, bounds.width - size.width)),
+                y: max(0, min(box.minY, bounds.height - size.height))
+            )
             placed.append(
                 candidates.first { frame in !boxes.contains { $0.intersects(frame) } }
                     ?? candidates.first
-                    ?? CGRect(origin: CGPoint(x: max(0, box.minX), y: max(0, box.minY)), size: size)
+                    ?? CGRect(origin: inside, size: size)
             )
         }
         return placed

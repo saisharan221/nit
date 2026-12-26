@@ -48,7 +48,10 @@ public final class SessionReviewModel: ObservableObject {
     public let directory: URL
 
     private let actions: SessionReviewActions
-    private var unsavedPinIDs: Set<PinItem.ID> = []
+    /// Pins edited since their own last successful save.
+    private(set) var unsavedPinIDs: Set<PinItem.ID> = []
+    /// `bundle.md` may be behind what is saved, so the next save, copy, ship or close regenerates it.
+    private(set) var needsBundleExport = false
     private var debounce: Task<Void, Never>?
     /// Writes run one after another, so an older edit can never land on top of a newer one.
     private var lastWrite: Task<Void, Never>?
@@ -95,18 +98,26 @@ public final class SessionReviewModel: ObservableObject {
 
     private func edit(_ id: PinItem.ID, _ change: (inout PinItem) -> Void) {
         guard let index = session.pins.firstIndex(where: { $0.id == id }) else { return }
-        var pin = session.pins[index]
+        let original = session.pins[index]
+        var pin = original
         change(&pin)
-        guard pin != session.pins[index] else { return }
+        // Words deleted from dictated text mustn't live on in the verbatim transcript.
+        if pin.note != original.note || pin.expectedBehavior != original.expectedBehavior {
+            pin.rawVoiceTranscript = nil
+        }
+        guard pin != original else { return }
         session.pins[index] = pin
         unsavedPinIDs.insert(id)
         scheduleSave()
     }
 
+    func removeRawVoice(_ id: PinItem.ID) {
+        edit(id) { $0.rawVoiceTranscript = nil }
+    }
+
     private func scheduleSave() {
         debounce?.cancel()
-        // `updatePin` replaces the whole pin, so saving mid-ship would erase the issue links being written.
-        guard !isShipping, !unsavedPinIDs.isEmpty else { return }
+        guard !unsavedPinIDs.isEmpty else { return }
         debounce = Task {
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled else { return }
@@ -114,23 +125,25 @@ public final class SessionReviewModel: ObservableObject {
         }
     }
 
-    /// Saves pending edits now. Returns once every earlier write has finished.
+    /// Saves pending edits now, then regenerates the bundle if needed. Returns once every earlier write has finished.
+    /// A pin counts as saved only once its own write succeeds, so a failure never drops an edit.
     public func saveEdits() async {
         debounce?.cancel()
-        let pending = session.pins.filter { unsavedPinIDs.contains($0.id) }
-        unsavedPinIDs = []
         await enqueueWrite {
-            guard !pending.isEmpty else { return }
-            for pin in pending {
-                do {
-                    try await self.actions.onUpdatePin(pin)
-                } catch {
-                    self.unsavedPinIDs.insert(pin.id)
-                    throw error
-                }
+            for pin in self.session.pins where self.unsavedPinIDs.contains(pin.id) {
+                try await self.actions.onUpdatePin(pin)
+                self.needsBundleExport = true
+                // Typed into again while it saved: still unsaved.
+                if self.session.pins.first(where: { $0.id == pin.id }) == pin { self.unsavedPinIDs.remove(pin.id) }
             }
-            try await self.actions.onReexportBundle()
+            try await self.exportBundleIfNeeded()
         }
+    }
+
+    private func exportBundleIfNeeded() async throws {
+        guard needsBundleExport else { return }
+        try await actions.onReexportBundle()
+        needsBundleExport = false
     }
 
     private func enqueueWrite(_ write: @escaping @MainActor () async throws -> Void) async {
@@ -162,7 +175,8 @@ public final class SessionReviewModel: ObservableObject {
                     self.session.pins.insert(pin, at: min(index, self.session.pins.count))
                     throw error
                 }
-                try await self.actions.onReexportBundle()
+                self.needsBundleExport = true
+                try await self.exportBundleIfNeeded()
             }
         }
     }
@@ -194,7 +208,6 @@ public final class SessionReviewModel: ObservableObject {
             errorMessage = error.localizedDescription
         }
         isShipping = false
-        scheduleSave()
     }
 
     /// Takes only the issue links, keeping edits typed meanwhile. Call it directly to show links from a ship that
@@ -209,7 +222,9 @@ public final class SessionReviewModel: ObservableObject {
 
     func openFolder() { actions.onOpenFolder() }
 
-    func fileURL(_ relativePath: String?) -> URL? { relativePath.map(directory.appendingPathComponent) }
+    func fileURL(_ relativePath: String?) -> URL? {
+        relativePath.flatMap { SessionStore.safeAssetURL(relativePath: $0, in: directory) }
+    }
 }
 
 // MARK: - Window
@@ -219,11 +234,26 @@ public final class SessionReviewModel: ObservableObject {
 public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     public private(set) var model: SessionReviewModel?
-    /// Called after the window closes, e.g. to refresh the menubar's session list.
+    /// Called after the window closes and its edits are saved, e.g. to refresh the menubar's session list.
     public var onClose: (() -> Void)?
+    /// Saving the edits of a model that was closed or swapped out.
+    private var retiringSave: Task<Void, Never>?
 
     public override init() {
         super.init()
+    }
+
+    /// Brings the window forward if it already shows `sessionID`, keeping its unsaved edits. Returns whether it did.
+    public func reveal(sessionID: String) -> Bool {
+        guard let window, model?.session.id == sessionID else { return false }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        return true
+    }
+
+    /// Returns once a closed or swapped-out window's edits are on disk, so reading the session sees them.
+    public func waitForPendingSaves() async {
+        await retiringSave?.value
     }
 
     /// Opens the window, or swaps the session shown if it is already open.
@@ -234,7 +264,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
         groupIssues: Bool,
         actions: SessionReviewActions
     ) {
-        if let model { Task { await model.saveEdits() } }
+        if let model { retire(model) }
         let model = SessionReviewModel(
             session: session,
             directory: directory,
@@ -274,12 +304,24 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
-        if let model { Task { await model.saveEdits() } }
+        if let model { retire(model) }
         window?.contentView = nil
         window?.delegate = nil
         window = nil
         model = nil
-        onClose?()
+        let onClose = onClose
+        Task {
+            await waitForPendingSaves()
+            onClose?()
+        }
+    }
+
+    private func retire(_ model: SessionReviewModel) {
+        let previous = retiringSave
+        retiringSave = Task {
+            await previous?.value
+            await model.saveEdits()
+        }
     }
 }
 
@@ -465,6 +507,9 @@ private struct PinDetail: View {
                 documentHeader
                 PinImageViewer(images: images)
                 editorialFields
+                if let transcript = pin.rawVoiceTranscript, !transcript.isEmpty {
+                    rawVoice(transcript)
+                }
                 Rectangle().fill(PinpointTheme.hairline).frame(height: 1)
                 CapturedContext(pin: pin)
             }
@@ -530,6 +575,33 @@ private struct PinDetail: View {
         }
     }
 
+    /// Always visible when present, because it is exported to T3 and Linear word for word.
+    private func rawVoice(_ transcript: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Raw voice · exported with this pin")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button("Remove raw voice", systemImage: "xmark.circle") { model.removeRawVoice(pin.id) }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .help("Stop exporting the word-for-word transcript; your note stays")
+            }
+            Text(transcript)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary.opacity(0.85))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(11)
+                .background(PinpointTheme.surface, in: .rect(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
+                }
+        }
+    }
+
     private var images: [PinImage] {
         [("Annotated", pin.annotatedImagePath), ("Crop", pin.croppedImagePath), ("Before", pin.beforeKeyframePath)]
             .compactMap { label, path in model.fileURL(path).map { PinImage(label: label, url: $0) } }
@@ -583,7 +655,7 @@ private struct PinImageViewer: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            DiskImage(url: current?.url, maxPixelSize: 2200, contentMode: .fit)
+            DiskImage(url: current?.url, maxPixelSize: 1600, contentMode: .fit)
                 .padding(12)
                 .frame(maxWidth: .infinity)
                 .containerRelativeFrame(.vertical) { height, _ in min(max(height * 0.48, 210), 500) }
@@ -814,19 +886,26 @@ private struct CapturedContext: View {
     }
 }
 
-/// Decodes off the main thread at display size, one image per view, and releases it when the view goes away.
+/// Decodes off the main thread at display size into a small shared cache, so the window never holds more than a
+/// few downscaled bitmaps. Leaving the view or changing its image cancels the decode.
 private struct DiskImage: View {
+    @MainActor private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+
     let url: URL?
     let maxPixelSize: Int
     let contentMode: ContentMode
 
-    @State private var image: CGImage?
+    @State private var image: NSImage?
     @State private var didFail = false
 
     var body: some View {
         ZStack {
             if let image {
-                Image(decorative: image, scale: 1)
+                Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: contentMode)
@@ -836,28 +915,34 @@ private struct DiskImage: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .task(id: url) {
-            let loaded = await Self.load(url, maxPixelSize: maxPixelSize)
+            image = nil
+            didFail = false
+            guard let url else { return didFail = true }
+            let key = "\(maxPixelSize)|\(url.path)" as NSString
+            if let cached = Self.cache.object(forKey: key) { return image = cached }
+            let decoded = await Self.decode(url, maxPixelSize: maxPixelSize)
             guard !Task.isCancelled else { return }
+            guard let decoded else { return didFail = true }
+            let loaded = NSImage(cgImage: decoded, size: NSSize(width: decoded.width, height: decoded.height))
+            Self.cache.setObject(loaded, forKey: key, cost: decoded.bytesPerRow * decoded.height)
             image = loaded
-            didFail = loaded == nil
         }
         .onDisappear { image = nil }
     }
 
-    private nonisolated static func load(_ url: URL?, maxPixelSize: Int) async -> CGImage? {
-        guard let url else { return nil }
-        return await Task.detached(priority: .userInitiated) {
-            guard let source = CGImageSourceCreateWithURL(
-                url as CFURL,
-                [kCGImageSourceShouldCache: false] as CFDictionary
-            ) else { return nil }
+    private nonisolated static func decode(_ url: URL, maxPixelSize: Int) async -> CGImage? {
+        let work = Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard !Task.isCancelled,
+                  let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+            else { return nil }
             return CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             ] as CFDictionary)
-        }.value
+        }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
     }
 }
 

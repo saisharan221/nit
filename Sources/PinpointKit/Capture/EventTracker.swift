@@ -15,6 +15,9 @@ public final class EventTracker: EventTracking {
     private var observations: [MainActorCleanup] = []
     private var settleTask: Task<Void, Never>?
     private let urlReader: BrowserURLReader
+    /// Signals queued or being processed, so a pin can wait briefly for the click right before it.
+    private var pendingSignals = 0
+    private var idleWaiters: [AsyncStream<Void>.Continuation] = []
 
     /// The app under test: the last active app that isn't Pinpoint.
     private var currentApp: TrackedApp?
@@ -34,13 +37,17 @@ public final class EventTracker: EventTracking {
         currentApp = NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
 
         let (signals, continuation) = AsyncStream.makeStream(of: Signal.self, bufferingPolicy: .bufferingNewest(Self.capacity))
-        if let currentApp { continuation.yield(.started(currentApp)) }
+        if let currentApp {
+            pendingSignals += 1
+            continuation.yield(.started(currentApp))
+        }
 
         // One consumer, so events are recorded in the order they happened even when a lookup is slow.
         let consumer = Task { [weak self] in
             for await signal in signals {
                 guard !Task.isCancelled else { return }
                 await self?.process(signal)
+                self?.signalProcessed()
             }
         }
         observations.append(MainActorCleanup {
@@ -58,6 +65,7 @@ public final class EventTracker: EventTracking {
                 // Returning from Pinpoint's own windows isn't a switch.
                 guard let self, app != self.currentApp else { return }
                 self.currentApp = app
+                self.pendingSignals += 1
                 continuation.yield(.activated(app, Date()))
             }
         }
@@ -68,11 +76,14 @@ public final class EventTracker: EventTracking {
         // Global monitors only see other apps' events, so clicks on Pinpoint's HUD are never recorded.
         let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let location = event.cgEvent?.location ?? CGEvent(source: nil)?.location else { return }
+            let isSecureInput = IsSecureEventInputEnabled()
+            self?.pendingSignals += 1
             continuation.yield(.clicked(
                 app: self?.currentApp,
                 location: location,
                 kind: event.type == .rightMouseDown ? .rightClick : .click,
-                canInspect: AXIsProcessTrusted() && !IsSecureEventInputEnabled(),
+                canInspect: AXIsProcessTrusted() && !isSecureInput,
+                isSecureInput: isSecureInput,
                 at: Date()
             ))
         }
@@ -87,6 +98,8 @@ public final class EventTracker: EventTracking {
         observations.removeAll()
         settleTask?.cancel()
         settleTask = nil
+        pendingSignals = 0
+        releaseIdleWaiters()
     }
 
     // MARK: Reading
@@ -95,18 +108,46 @@ public final class EventTracker: EventTracking {
         Array(events.suffix(max(0, limit)))
     }
 
+    /// The trail up to `date`, after giving a click that is still being inspected up to `timeout` to land.
+    public func settledEvents(before date: Date, limit: Int, timeout: Duration = .milliseconds(150)) async -> [ActionEvent] {
+        if pendingSignals > 0 {
+            let (idle, continuation) = AsyncStream.makeStream(of: Void.self)
+            idleWaiters.append(continuation)
+            let timer = Task {
+                try? await Task.sleep(for: timeout)
+                continuation.finish()
+            }
+            for await _ in idle {}
+            timer.cancel()
+        }
+        return Array(events.filter { $0.timestamp <= date }.suffix(max(0, limit)))
+    }
+
+    /// For a pin: reads the browser URL fresh instead of trusting a lookup from up to half a second ago.
     public func currentContext() async -> (appName: String, windowTitle: String?, url: String?) {
         let frontmost = NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
         guard let app = frontmost ?? currentApp else { return ("Unknown", nil, nil) }
         async let title = Self.windowTitle(pid: app.pid)
-        async let url = readURL(of: app)
+        async let url = readURL(of: app, fresh: true)
         return await (app.name, title.map(Self.cleaned), url)
+    }
+
+    private func signalProcessed() {
+        pendingSignals = max(0, pendingSignals - 1)
+        if pendingSignals == 0 { releaseIdleWaiters() }
+    }
+
+    private func releaseIdleWaiters() {
+        idleWaiters.forEach { $0.finish() }
+        idleWaiters.removeAll()
     }
 
     // MARK: Recording
 
     /// The only way into the buffer: everything is scrubbed here, before it is stored or handed to
     /// `onSignificantAction`. Public so the session controller can add its own steps, e.g. `.pin`.
+    /// - Parameter capturesKeyframe: False during Secure Input. A click on a sensitive field never triggers a
+    ///   background screenshot either way.
     @discardableResult
     public func record(
         _ kind: ActionKind,
@@ -115,7 +156,8 @@ public final class EventTracker: EventTracking {
         url: String? = nil,
         elementRole: String? = nil,
         elementTitle: String? = nil,
-        at timestamp: Date = Date()
+        at timestamp: Date = Date(),
+        capturesKeyframe: Bool = true
     ) -> ActionEvent {
         let title = elementTitle.flatMap { title in
             SecretRedactor.isSensitiveField(role: elementRole, subrole: nil, title: title)
@@ -136,7 +178,7 @@ public final class EventTracker: EventTracking {
         )
         events.append(event)
         if events.count > Self.capacity { events.removeFirst(events.count - Self.capacity) }
-        onSignificantAction?(event)
+        if capturesKeyframe, title != ElementInspector.sensitiveLabel { onSignificantAction?(event) }
         return event
     }
 
@@ -184,7 +226,7 @@ public final class EventTracker: EventTracking {
     private enum Signal: Sendable {
         case started(TrackedApp)
         case activated(TrackedApp, Date)
-        case clicked(app: TrackedApp?, location: CGPoint, kind: ActionKind, canInspect: Bool, at: Date)
+        case clicked(app: TrackedApp?, location: CGPoint, kind: ActionKind, canInspect: Bool, isSecureInput: Bool, at: Date)
     }
 
     private func process(_ signal: Signal) async {
@@ -203,7 +245,7 @@ public final class EventTracker: EventTracking {
             if let bundleID = app.bundleID, let currentURL { lastURLs[bundleID] = currentURL }
             record(.appSwitch, appName: app.name, windowTitle: windowTitle, url: currentURL, at: date)
 
-        case .clicked(let activeApp, let location, let kind, let canInspect, let date):
+        case .clicked(let activeApp, let location, let kind, let canInspect, let isSecureInput, let date):
             async let activeURL = readURL(of: activeApp)
             let element = canInspect ? await ElementInspector.element(at: location) : nil
             // The Dock, menu bar extras and background windows take clicks without being the active app.
@@ -223,7 +265,8 @@ public final class EventTracker: EventTracking {
                 url: url,
                 elementRole: element?.role,
                 elementTitle: element?.title,
-                at: date
+                at: date,
+                capturesKeyframe: !isSecureInput
             )
             scheduleNavigationCheck(app)
         }
@@ -250,9 +293,9 @@ public final class EventTracker: EventTracking {
         }
     }
 
-    private func readURL(of app: TrackedApp?) async -> String? {
+    private func readURL(of app: TrackedApp?, fresh: Bool = false) async -> String? {
         guard let bundleID = app?.bundleID, BrowserURLReader.isSupported(bundleID: bundleID) else { return nil }
-        return await urlReader.url(forBundleID: bundleID)
+        return await urlReader.url(forBundleID: bundleID, fresh: fresh)
     }
 
     /// Title of the app's frontmost window. Uses the window server, which needs only the Screen Recording permission

@@ -10,7 +10,8 @@ or Linear with screenshots, notes and repro steps attached. macOS 14+, Apple sil
 ```
 
 Grant **Screen Recording** (required) and **Accessibility** (names the elements you click). Dictation asks for the
-microphone the first time. Local builds are ad-hoc signed, so macOS may ask for permissions again after a rebuild.
+microphone the first time and runs entirely on-device; if your language has no on-device model, Pinpoint says so instead
+of sending audio to Apple. Local builds are ad-hoc signed, so macOS may ask for permissions again after a rebuild.
 
 ## Use it
 
@@ -43,7 +44,8 @@ Then ask an agent to "fix the bugs in my latest Pinpoint session". Tools: `pinpo
 ## Connect Linear
 
 Paste a personal API key (Linear → Settings → Security & access) into Pinpoint's Settings; it is stored in your Keychain.
-Without one, Pinpoint falls back to `LINEAR_API_KEY`, then Doppler when you ask for it. The default team is `VID`.
+Without one, Pinpoint falls back to `LINEAR_API_KEY`, then Doppler, which it runs only when you click **Detect via
+Doppler** or ship with no other key. The default team is `VID`.
 
 ## Release a DMG to the team
 

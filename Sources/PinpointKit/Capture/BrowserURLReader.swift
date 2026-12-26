@@ -17,8 +17,10 @@ public actor BrowserURLReader {
         bundleID.map { !scripts(for: $0).isEmpty } ?? false
     }
 
-    public func url(forBundleID bundleID: String) async -> String? {
-        if let cached = cache[bundleID], Date().timeIntervalSince(cached.readAt) < Self.cacheLifetime {
+    /// - Parameter fresh: Skips the cache, for a pin taken right after navigating. A read already under way still
+    ///   counts, since it started after the click that led here.
+    public func url(forBundleID bundleID: String, fresh: Bool = false) async -> String? {
+        if !fresh, let cached = cache[bundleID], Date().timeIntervalSince(cached.readAt) < Self.cacheLifetime {
             return cached.url
         }
         // Joining a pending read keeps an unanswered Automation prompt from stacking up requests.

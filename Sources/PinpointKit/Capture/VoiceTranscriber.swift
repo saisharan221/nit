@@ -1,7 +1,8 @@
 import AVFoundation
 import Speech
 
-/// Dictation with Apple's recognizer, on-device whenever the language supports it.
+/// Dictation with Apple's recognizer, strictly on-device: audio never leaves the Mac, and a language without an
+/// on-device model is refused rather than sent to Apple's servers.
 /// `transcript` can still receive its final, punctuated wording shortly after `stop()`.
 ///
 /// A continuous recording is for narrating a whole session: it survives silences and recognizer time limits, and keeps
@@ -19,6 +20,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
     private var recognizer: SFSpeechRecognizer?
     private var engineObservation: MainActorCleanup?
     private var dictation = DictationBuffer()
+    private var ownership = RecordingOwnership()
 
     /// Bumped by `start()` and `stop()`, so a start that was waiting on a permission prompt can tell it was superseded.
     private var attempt = 0
@@ -30,16 +32,20 @@ public final class VoiceTranscriber: VoiceTranscribing {
     /// About four minutes of nonstop speech, more than one pin ever needs.
     private static let continuousWordLimit = 600
     private static let maxQuickFailures = 3
+    static let onDeviceUnavailable = "On-device speech recognition isn't available for this language in macOS Settings."
 
     public init() {}
 
     /// Asks for permission on first use. On failure, sets `errorMessage` and throws the same error.
-    public func start() async throws {
+    @discardableResult
+    public func start() async throws -> UUID {
         try await start(continuous: false)
     }
 
-    public func start(continuous: Bool) async throws {
-        guard !isRecording else { return }
+    @discardableResult
+    public func start(continuous: Bool) async throws -> UUID {
+        if isRecording { return ownership.current ?? ownership.begin() }
+        let token = ownership.begin()
         attempt += 1
         let current = attempt
         task?.cancel()
@@ -50,19 +56,23 @@ public final class VoiceTranscriber: VoiceTranscribing {
         quickFailures = 0
         do {
             try await Self.requestPermissions()
-            guard current == attempt else { return }
+            guard current == attempt else { return token }
             try beginRecording(attempt: current, continuous: continuous)
         } catch {
-            guard current == attempt else { return }
+            guard current == attempt else { return token }
+            ownership.end()
             releaseAudio()
             task?.cancel()
             task = nil
             errorMessage = error.localizedDescription
             throw error
         }
+        return token
     }
 
-    public func stop() {
+    public func stop(token: UUID?) {
+        guard ownership.allowsStop(by: token) else { return }
+        ownership.end()
         attempt += 1
         guard isRecording else { return }
         isRecording = false
@@ -115,6 +125,9 @@ public final class VoiceTranscriber: VoiceTranscribing {
         guard let recognizer = SFSpeechRecognizer() ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
               recognizer.isAvailable
         else { throw PinpointError.voiceUnavailable("speech recognition isn't available right now.") }
+        guard recognizer.supportsOnDeviceRecognition else {
+            throw PinpointError.voiceUnavailable(Self.onDeviceUnavailable)
+        }
 
         // A new engine each time: a reused one keeps the format of a microphone that may since have been unplugged.
         let engine = AVAudioEngine()
@@ -124,7 +137,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
         }
         self.engine = engine
         self.recognizer = recognizer
-        let request = connectRequest(to: engine, recognizer: recognizer)
+        let request = connectRequest(to: engine)
 
         engine.prepare()
         do { try engine.start() } catch {
@@ -138,15 +151,12 @@ public final class VoiceTranscriber: VoiceTranscribing {
     }
 
     /// Routes the microphone into a new request, replacing the previous one.
-    private func connectRequest(
-        to engine: AVAudioEngine,
-        recognizer: SFSpeechRecognizer
-    ) -> SFSpeechAudioBufferRecognitionRequest {
+    private func connectRequest(to engine: AVAudioEngine) -> SFSpeechAudioBufferRecognitionRequest {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.taskHint = .dictation
-        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        request.requiresOnDeviceRecognition = true
 
         let input = engine.inputNode
         input.removeTap(onBus: 0)
@@ -181,7 +191,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
         guard quickFailures < Self.maxQuickFailures else { return false }
         attempt += 1
         dictation.endUtterance()
-        recognize(connectRequest(to: engine, recognizer: recognizer), with: recognizer, attempt: attempt)
+        recognize(connectRequest(to: engine), with: recognizer, attempt: attempt)
         return true
     }
 
@@ -261,6 +271,27 @@ public final class VoiceTranscriber: VoiceTranscribing {
             }
             DispatchQueue.main.async { deliver(update) }
         }
+    }
+}
+
+/// Whose recording is running. A caller stops only the recording its token names, so a late dismissal can't cut off
+/// a newer one.
+struct RecordingOwnership {
+    private(set) var current: UUID?
+
+    mutating func begin() -> UUID {
+        let token = UUID()
+        current = token
+        return token
+    }
+
+    /// Nil is an explicit "stop whatever is recording", e.g. the user pressing the mic button.
+    func allowsStop(by token: UUID?) -> Bool {
+        token == nil || token == current
+    }
+
+    mutating func end() {
+        current = nil
     }
 }
 

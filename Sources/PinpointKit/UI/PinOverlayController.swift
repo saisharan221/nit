@@ -14,6 +14,9 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
     private var panel: OverlayPanel?
     private var frame: FrozenFrame?
     private var onCancel: (() -> Void)?
+    /// The dictation this overlay started. Only that one is stopped on dismissal, never live narration or a newer
+    /// recording.
+    private var voiceToken: UUID?
 
     public init(voice: Voice) {
         self.voice = voice
@@ -76,8 +79,8 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
     }
 
     private func dismiss() {
-        // Live narration belongs to the session, not to this pin.
-        if !voice.isContinuous { voice.stop() }
+        if let voiceToken { voice.stop(token: voiceToken) }
+        voiceToken = nil
         onCancel = nil
         frame?.image = nil
         frame = nil
@@ -89,21 +92,25 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
 
     /// The first dictation shows macOS permission prompts, which open below this panel's normal level and would be
     /// invisible behind the frozen screen.
-    private func startVoice() async throws {
+    private func startVoice() async throws -> UUID {
         let willPrompt = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
             || SFSpeechRecognizer.authorizationStatus() == .notDetermined
-        guard willPrompt, let panel else { return try await voice.start() }
-
-        panel.level = .normal
+        let panel = panel
+        if willPrompt { panel?.level = .normal }
         defer {
-            if self.panel === panel {
+            if willPrompt, let panel, self.panel === panel {
                 panel.level = OverlayPanel.coveringLevel
                 panel.makeKeyAndOrderFront(nil)
-            } else {
-                voice.stop()
             }
         }
-        try await voice.start()
+        let token = try await voice.start()
+        // Dismissed while macOS asked for permission: nobody is left to use this recording.
+        guard let panel, self.panel === panel else {
+            voice.stop(token: token)
+            return token
+        }
+        voiceToken = token
+        return token
     }
 }
 
@@ -248,7 +255,7 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
     @ObservedObject var selection: SelectionModel
     let voice: Voice
     let initialVoiceText: String
-    let startVoice: () async throws -> Void
+    let startVoice: () async throws -> UUID?
     let onSubmit: (PinDraft) -> Void
     let onCancel: () -> Void
 

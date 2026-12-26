@@ -5,16 +5,10 @@ public enum SecretRedactor {
 
     // MARK: URLs
 
-    /// Drops credentials and sensitive parameters from the query and fragment, then scrubs what remains.
+    /// Drops credentials and sensitive parameters from the query and fragment, including inside nested redirect URLs,
+    /// then scrubs what remains.
     public static func sanitizeURL(_ string: String) -> String {
-        guard var components = URLComponents(string: string) else {
-            return redact(String(string.prefix { $0 != "?" && $0 != "#" }))
-        }
-        components.user = nil
-        components.password = nil
-        components.percentEncodedQuery = components.percentEncodedQuery.flatMap(strippingSensitivePairs)
-        components.percentEncodedFragment = components.percentEncodedFragment.flatMap(sanitizeFragment)
-        return redact(components.string ?? "")
+        redactTokens(strippingSecrets(fromURL: string, depth: 0))
     }
 
     public static func isSensitiveParameter(_ name: String) -> Bool {
@@ -23,33 +17,94 @@ public enum SecretRedactor {
     }
 
     private static let sensitiveNames: Set = [
-        "key", "auth", "authorization", "jwt", "session", "sessionid", "sid", "code", "sig", "bearer",
+        "key", "auth", "authorization", "jwt", "session", "sessionid", "sid", "code", "state", "sig", "bearer",
     ]
     private static let sensitiveFragments = [
         "token", "secret", "password", "passwd", "apikey", "signature", "credential",
     ]
+    /// Redirect chains rarely nest deeper; anything beyond is dropped rather than parsed.
+    private static let maxNesting = 3
+    /// URL-safe stand-in, so re-sanitizing an already redacted URL can't percent-encode the brackets.
+    private static let protectedPlaceholder = "PINPOINT_REDACTED_PLACEHOLDER"
 
-    private static func strippingSensitivePairs(_ query: String) -> String? {
-        let kept = query.split(separator: "&").filter { pair in
-            !isSensitiveParameter(String(pair.prefix { $0 != "=" }))
+    private static func strippingSecrets(fromURL string: String, depth: Int) -> String {
+        let protected = string.replacingOccurrences(of: placeholder, with: protectedPlaceholder)
+        guard depth < maxNesting, var components = URLComponents(string: protected) else {
+            return String(string.prefix { $0 != "?" && $0 != "#" })
+        }
+        components.user = nil
+        components.password = nil
+        components.percentEncodedQuery = components.percentEncodedQuery.flatMap { strippingPairs($0, depth: depth) }
+        components.percentEncodedFragment = components.percentEncodedFragment.flatMap { sanitizeFragment($0, depth: depth) }
+        return (components.string ?? "").replacingOccurrences(of: protectedPlaceholder, with: placeholder)
+    }
+
+    /// Drops sensitive pairs and scrubs values that carry their own query, e.g. `next=https%3A%2F%2F…%3Fcode%3D…`.
+    private static func strippingPairs(_ query: String, depth: Int) -> String? {
+        let kept = query.split(separator: "&").compactMap { pair -> String? in
+            let name = String(pair.prefix { $0 != "=" })
+            guard !isSensitiveParameter(name) else { return nil }
+            guard let equals = pair.firstIndex(of: "=") else { return String(pair) }
+            let value = String(pair[pair.index(after: equals)...])
+            return "\(name)=\(sanitizedValue(value, depth: depth))"
         }
         return kept.isEmpty ? nil : kept.joined(separator: "&")
     }
 
+    private static func sanitizedValue(_ value: String, depth: Int) -> String {
+        let decoded = value.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? value
+        guard decoded.contains("=") || decoded.contains("://") else { return value }
+        guard depth + 1 < maxNesting else { return "" }
+        let cleaned = decoded.contains("://")
+            ? strippingSecrets(fromURL: decoded, depth: depth + 1)
+            : strippingPairs(decoded, depth: depth + 1) ?? ""
+        guard cleaned != decoded else { return value }
+        return cleaned.addingPercentEncoding(withAllowedCharacters: valueCharacters) ?? ""
+    }
+
+    private static let valueCharacters = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+?#/:"))
+
     /// Handles OAuth-style `#access_token=…` and SPA-style `#/route?token=…`; plain anchors pass through.
-    private static func sanitizeFragment(_ fragment: String) -> String? {
+    private static func sanitizeFragment(_ fragment: String, depth: Int) -> String? {
         guard let queryStart = fragment.firstIndex(of: "?") else {
-            return fragment.contains("=") ? strippingSensitivePairs(fragment) : fragment
+            return fragment.contains("=") ? strippingPairs(fragment, depth: depth) : fragment
         }
         let route = String(fragment[..<queryStart])
-        let query = strippingSensitivePairs(String(fragment[fragment.index(after: queryStart)...]))
+        let query = strippingPairs(String(fragment[fragment.index(after: queryStart)...]), depth: depth)
         return query.map { "\(route)?\($0)" } ?? route
     }
 
     // MARK: Free text
 
-    /// Replaces recognizable secrets in arbitrary text with `[REDACTED]`.
+    /// Sanitizes URLs embedded anywhere in the text, then replaces recognizable secrets with `[REDACTED]`.
+    /// Idempotent, and always call it before truncating so a cut can't hide part of a secret.
     public static func redact(_ text: String) -> String {
+        redactTokens(sanitizingEmbeddedURLs(in: text))
+    }
+
+    /// `[REDACTED]` is the only bracketed run allowed, so an earlier pass's output is matched whole.
+    private static let embeddedURL = try! NSRegularExpression(
+        pattern: #"(?i)\b[a-z][a-z0-9+.-]*://(?:\[REDACTED\]|[^\s<>"'`\[\]])+"#
+    )
+    private static let trailingPunctuation = Set(".,;:!?)}'\"")
+
+    private static func sanitizingEmbeddedURLs(in text: String) -> String {
+        let matches = embeddedURL.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        guard !matches.isEmpty else { return text }
+        var result = text
+        for match in matches.reversed() {
+            guard var range = Range(match.range, in: result) else { continue }
+            // Sentence punctuation after a link isn't part of it.
+            while range.lowerBound < range.upperBound,
+                  trailingPunctuation.contains(result[result.index(before: range.upperBound)]) {
+                range = range.lowerBound..<result.index(before: range.upperBound)
+            }
+            result.replaceSubrange(range, with: strippingSecrets(fromURL: String(result[range]), depth: 0))
+        }
+        return result
+    }
+
+    private static func redactTokens(_ text: String) -> String {
         rules.reduce(text) { result, rule in
             rule.regex.stringByReplacingMatches(
                 in: result,
@@ -99,4 +154,66 @@ public enum SecretRedactor {
     private static let textInputRoles: Set = ["AXTextField", "AXTextArea", "AXComboBox"]
     private static let sensitiveTitlePattern =
         #"(?i)passw(?:or)?d|passcode|passphrase|secret|token|(?:api|private|access)[ _-]?key|card number|credit card|(?:security|verification|recovery|auth\w*)[ -]code|one[ -]time|social security|\b(?:otp|cvv|cvc|ssn)\b"#
+}
+
+// MARK: - Stored models
+
+/// What `SessionStore` writes: every free-text and URL field scrubbed, so nothing downstream (bundle, `latest.json`,
+/// MCP, Linear) can see a secret even if a caller forgot to redact.
+extension QASession {
+    func redacted() -> QASession {
+        var session = self
+        session.pins = pins.map { $0.redacted() }
+        session.recentEvents = recentEvents.map { $0.redacted() }
+        session.keyframes = keyframes.map { $0.redacted() }
+        return session
+    }
+}
+
+extension PinItem {
+    func redacted() -> PinItem {
+        var pin = self
+        pin.title = SecretRedactor.redact(title)
+        pin.note = SecretRedactor.redact(note)
+        pin.expectedBehavior = SecretRedactor.redact(expectedBehavior)
+        pin.rawVoiceTranscript = rawVoiceTranscript.map(SecretRedactor.redact)
+        pin.windowTitle = windowTitle.map(SecretRedactor.redact)
+        pin.url = url.map(SecretRedactor.sanitizeURL)
+        pin.reproSteps = reproSteps.map { $0.redacted() }
+        pin.consoleErrors = consoleErrors.map(SecretRedactor.redact)
+        pin.failedRequests = failedRequests.map { request in
+            FailedRequestSummary(
+                method: request.method,
+                url: SecretRedactor.sanitizeURL(request.url),
+                statusCode: request.statusCode,
+                timestamp: request.timestamp,
+                snippet: request.snippet.map(SecretRedactor.redact)
+            )
+        }
+        return pin
+    }
+}
+
+extension ActionEvent {
+    func redacted() -> ActionEvent {
+        ActionEvent(
+            id: id,
+            timestamp: timestamp,
+            kind: kind,
+            appName: appName,
+            windowTitle: windowTitle.map(SecretRedactor.redact),
+            url: url.map(SecretRedactor.sanitizeURL),
+            elementRole: elementRole,
+            elementTitle: elementTitle.map(SecretRedactor.redact),
+            summary: SecretRedactor.redact(summary)
+        )
+    }
+}
+
+extension KeyframeRef {
+    func redacted() -> KeyframeRef {
+        var keyframe = self
+        keyframe.url = url.map(SecretRedactor.sanitizeURL)
+        return keyframe
+    }
 }

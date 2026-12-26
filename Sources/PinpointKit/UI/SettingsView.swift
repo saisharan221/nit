@@ -7,19 +7,22 @@ public struct SettingsActions {
     public var onSaveLinearKey: @MainActor (String) async throws -> Void
     public var onClearLinearKey: @MainActor () async throws -> Void
     public var onResolveKeySource: @MainActor () async -> KeySource
+    public var onDetectDopplerKey: @MainActor () async -> KeySource
     public var onMeasureDiskUsage: @MainActor () async -> Int
     public var onPruneSessions: @MainActor (_ cutoff: Date) async throws -> Int
     public var onOpenDataFolder: @MainActor () -> Void
 
     /// - Parameters:
     ///   - onSaveSettings: Called on every change; also apply `maxUnpinnedKeyframes` to the live `SessionStore`.
-    ///   - onResolveKeySource: Return `.none` when no key is found. May take seconds if it asks Doppler.
+    ///   - onResolveKeySource: Keychain and environment only; return `.none` when no key is found.
+    ///   - onDetectDopplerKey: Like `onResolveKeySource`, then Doppler. Only on the user's request: it can take seconds.
     ///   - onPruneSessions: Returns how many sessions were deleted.
     public init(
         onSaveSettings: @escaping @MainActor (PinpointSettings) throws -> Void,
         onSaveLinearKey: @escaping @MainActor (String) async throws -> Void,
         onClearLinearKey: @escaping @MainActor () async throws -> Void,
         onResolveKeySource: @escaping @MainActor () async -> KeySource,
+        onDetectDopplerKey: @escaping @MainActor () async -> KeySource,
         onMeasureDiskUsage: @escaping @MainActor () async -> Int,
         onPruneSessions: @escaping @MainActor (_ cutoff: Date) async throws -> Int,
         onOpenDataFolder: @escaping @MainActor () -> Void
@@ -28,6 +31,7 @@ public struct SettingsActions {
         self.onSaveLinearKey = onSaveLinearKey
         self.onClearLinearKey = onClearLinearKey
         self.onResolveKeySource = onResolveKeySource
+        self.onDetectDopplerKey = onDetectDopplerKey
         self.onMeasureDiskUsage = onMeasureDiskUsage
         self.onPruneSessions = onPruneSessions
         self.onOpenDataFolder = onOpenDataFolder
@@ -164,6 +168,13 @@ private struct LinearSection: View {
                     .help("Remove the key saved in Keychain")
             }
             if let error { InlineError(message: error) }
+            if source == KeySource.none || source == .keychainDenied {
+                HStack {
+                    Spacer()
+                    Button("Detect via Doppler", action: detectDoppler)
+                        .help("Run `doppler secrets get LINEAR_API_KEY` once to find a key")
+                }
+            }
 
             LabeledContent("Team key") {
                 TextField("Team key", text: $teamKey, prompt: Text(PinpointSettings().linearTeamKey))
@@ -192,6 +203,11 @@ private struct LinearSection: View {
         update { try await actions.onClearLinearKey() }
     }
 
+    private func detectDoppler() {
+        source = nil
+        Task { source = await actions.onDetectDopplerKey() }
+    }
+
     private func update(_ change: @escaping @MainActor () async throws -> Void) {
         Task {
             do {
@@ -217,7 +233,7 @@ private struct KeySourceBadge: View {
 
     var body: some View {
         if let source {
-            let tone = source == .none ? PinpointTheme.warning : PinpointTheme.success
+            let tone = source == .none || source == .keychainDenied ? PinpointTheme.warning : PinpointTheme.success
             Text(label(source))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(tone)
@@ -237,6 +253,7 @@ private struct KeySourceBadge: View {
         case .keychain: "Keychain"
         case .environment: "Env Var"
         case .doppler: "Doppler"
+        case .keychainDenied: "Keychain access denied"
         case .none: "Not configured"
         }
     }
