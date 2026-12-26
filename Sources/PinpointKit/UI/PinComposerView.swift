@@ -29,9 +29,10 @@ public struct PinDraft: Equatable, Sendable {
     }
 }
 
-/// The card beside the selection. Always dark, because it sits on an arbitrary screenshot.
+/// Spotlight / Granola-inspired quick-capture card beside the selection.
+/// Always smoked obsidian dark glass because it floats above arbitrary screenshots.
 public struct PinComposerView<Voice: VoiceTranscribing>: View {
-    static var width: CGFloat { 360 }
+    static var width: CGFloat { 356 }
 
     private enum Field { case note, expected }
 
@@ -50,7 +51,6 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     @State private var isStartingVoice = false
     @State private var voiceError: String?
     @FocusState private var focus: Field?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// - Parameters:
     ///   - initialVoiceText: Narration from before the composer opened; starts the note.
@@ -81,23 +81,30 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             typeChips
             noteField
             expectedField
             boxRow
+            Rectangle()
+                .fill(PinpointTheme.darkDivider)
+                .frame(height: 1)
+                .padding(.top, 2)
             footer
         }
         .padding(14)
         .frame(width: Self.width)
         .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.ultraThickMaterial)
-            RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.black.opacity(0.35))
+            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThickMaterial)
+            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(PinpointTheme.obsidian.opacity(0.80))
+            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(PinpointTheme.darkSheen)
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
         }
-        .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+        .shadow(color: .black.opacity(0.38), radius: 20, y: 10)
+        .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
         .environment(\.colorScheme, .dark)
         .onAppear { focus = .note }
         .onChange(of: voice.transcript) { _, transcript in
@@ -119,22 +126,26 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     // MARK: Type
 
     private var typeChips: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             ForEach(Array(PinType.allCases.enumerated()), id: \.element) { offset, type in
-                TypeChip(type: type, isSelected: draft.type == type) { draft.type = type }
-                    .keyboardShortcut(KeyEquivalent(Character("\(offset + 1)")), modifiers: .command)
-                    .help("\(type.label) (⌘\(offset + 1))")
+                TypeChip(type: type, isSelected: draft.type == type, onDarkSurface: true) {
+                    draft.type = type
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(offset + 1)")), modifiers: .command)
+                .help("\(type.label) (⌘\(offset + 1))")
             }
+            Spacer(minLength: 0)
         }
     }
 
     // MARK: Fields
 
     private var noteField: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             TextField("What’s wrong?", text: $draft.note, axis: .vertical)
                 .textFieldStyle(.plain)
-                .font(.system(size: 14))
+                .font(.system(size: 13.5))
+                .foregroundStyle(.white.opacity(0.94))
                 .lineLimit(3...8)
                 .focused($focus, equals: .note)
                 .onSubmit(submit)
@@ -144,7 +155,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
                 if let message = voiceError ?? voice.errorMessage {
                     Text(message)
                         .font(.system(size: 11))
-                        .foregroundStyle(PinpointStyle.warning)
+                        .foregroundStyle(PinpointTheme.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
@@ -158,7 +169,8 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     private var expectedField: some View {
         TextField("Expected behavior (optional)", text: $draft.expectedBehavior, axis: .vertical)
             .textFieldStyle(.plain)
-            .font(.system(size: 13))
+            .font(.system(size: 12.5))
+            .foregroundStyle(.white.opacity(0.88))
             .lineLimit(1...4)
             .focused($focus, equals: .expected)
             .onSubmit(submit)
@@ -179,26 +191,44 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     // MARK: Dictation
 
     private var micButton: some View {
-        Button(action: toggleVoice) {
-            HStack(spacing: 5) {
-                Image(systemName: isListening ? "mic.fill" : "mic")
-                    .symbolEffect(.pulse, isActive: isListening && !reduceMotion)
-                Text(isListening ? "Listening" : "Dictate")
+        HoverReader { isHovered in
+            Button(action: toggleVoice) {
+                HStack(spacing: 5) {
+                    if isListening {
+                        AudioWaveform(isActive: true, color: PinpointTheme.ember, width: 15, height: 10)
+                    } else {
+                        Image(systemName: "mic")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    Text(isListening ? "Listening" : "Dictate")
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(
+                    isListening
+                        ? PinpointTheme.ember
+                        : .white.opacity(isHovered ? 0.84 : 0.56)
+                )
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(
+                    isListening
+                        ? PinpointTheme.emberWash
+                        : .white.opacity(isHovered ? 0.10 : 0.055),
+                    in: .capsule
+                )
+                .overlay {
+                    Capsule().strokeBorder(
+                        isListening ? PinpointTheme.emberBorder : .white.opacity(0.07),
+                        lineWidth: 0.75
+                    )
+                }
+                .contentShape(.capsule)
             }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(isListening ? PinpointStyle.coral : .secondary)
-            .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(
-                isListening ? PinpointStyle.coral.opacity(0.18) : .white.opacity(0.08),
-                in: .capsule
-            )
-            .contentShape(.capsule)
+            .buttonStyle(.plain)
+            .keyboardShortcut("d", modifiers: .command)
+            .disabled(isStartingVoice)
+            .help(isListening ? "Stop dictation (⌘D)" : "Dictate the note (⌘D)")
         }
-        .buttonStyle(.plain)
-        .keyboardShortcut("d", modifiers: .command)
-        .disabled(isStartingVoice)
-        .help(isListening ? "Stop dictation (⌘D)" : "Dictate the note (⌘D)")
     }
 
     private func toggleVoice() {
@@ -246,18 +276,26 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
 
     private var boxRow: some View {
         HStack(spacing: 8) {
-            Text(boxCount == 0 ? "Drag on the screen to add a box" : "Drag again to add #\(boxCount + 1)")
-                .foregroundStyle(.secondary)
+            Text(boxCount == 0 ? "Drag on screen to highlight" : "Drag again to add #\(boxCount + 1)")
+                .foregroundStyle(.white.opacity(0.42))
             Spacer(minLength: 0)
             if boxCount > 0 {
-                Button(action: onUndoBox) {
-                    Label("Undo Box", systemImage: "arrow.uturn.backward").contentShape(.rect)
+                HoverReader { isHovered in
+                    Button(action: onUndoBox) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 10, weight: .medium))
+                            Text("Undo #\(boxCount)")
+                        }
+                        .foregroundStyle(.white.opacity(isHovered ? 0.88 : 0.58))
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove highlight #\(boxCount)")
                 }
-                .buttonStyle(.plain)
-                .help("Remove box #\(boxCount)")
             }
         }
-        .font(.system(size: 11, weight: .medium))
+        .font(.system(size: 11))
         .padding(.horizontal, 2)
     }
 
@@ -266,24 +304,26 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     private var footer: some View {
         HStack(spacing: 8) {
             Button(action: onCancel) {
-                HStack(spacing: 6) {
-                    ShortcutBadge("Esc")
+                HStack(spacing: 5) {
+                    ShortcutBadge("Esc", fontSize: 10, opacity: 0.55)
                     Text("Cancel")
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
+                .padding(.horizontal, 9)
+                .frame(height: 28)
             }
-            .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 8))
+            .buttonStyle(TactileButtonStyle(.ghost, cornerRadius: 8, fontSize: 12, onDarkSurface: true))
+
             Spacer()
+
             Button(action: submit) {
-                HStack(spacing: 8) {
-                    Text("Save Pin")
-                    ShortcutBadge("⌘↵")
+                HStack(spacing: 6) {
+                    ShortcutBadge("⌘↵", fontSize: 10.5, opacity: 0.62)
+                    Text("Save")
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 30)
+                .frame(height: 28)
             }
-            .buttonStyle(TactileButtonStyle(.coral, cornerRadius: 8))
+            .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 8, fontSize: 12, onDarkSurface: true))
             .keyboardShortcut(.return, modifiers: .command)
         }
     }
@@ -298,37 +338,18 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     }
 }
 
-/// Also used by the review window.
-struct TypeChip: View {
-    let type: PinType
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: type.symbol)
-                    .font(.system(size: 10))
-                    .foregroundStyle(isSelected ? type.tint : .secondary)
-                Text(type.label)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(isSelected ? type.tint.opacity(0.22) : .primary.opacity(0.07), in: .capsule)
-            .contentShape(.capsule)
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
 private extension View {
     func fieldChrome(isFocused: Bool) -> some View {
-        background(.white.opacity(isFocused ? 0.1 : 0.06), in: .rect(cornerRadius: 9))
-            .overlay {
-                RoundedRectangle(cornerRadius: 9).strokeBorder(.white.opacity(isFocused ? 0.3 : 0), lineWidth: 1)
-            }
+        background(
+            .white.opacity(isFocused ? 0.068 : 0.038),
+            in: .rect(cornerRadius: 10, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isFocused ? PinpointTheme.darkHairlineFocused : .white.opacity(0.065),
+                    lineWidth: 0.75
+                )
+        }
     }
 }

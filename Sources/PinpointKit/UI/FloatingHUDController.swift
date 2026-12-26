@@ -1,10 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// The floating session pill. It never takes focus, so the app under test stays frontmost while you pin.
+/// The floating ambient session pill (Wispr Flow-inspired).
+/// Tucked near bottom-center above the Dock, draggable anywhere, and never takes focus so the app under test
+/// stays frontmost while you browse and pin.
 @MainActor
 public final class FloatingHUDController {
-    private static let gapBelowMenuBar: CGFloat = 10
+    private static let gapAboveDock: CGFloat = 14
 
     private let onPinIssue: () -> Void
     private let onEndSession: () -> Void
@@ -23,7 +25,7 @@ public final class FloatingHUDController {
         self.onToggleVoice = onToggleVoice
     }
 
-    /// Lights up the Live Voice button. The host keeps it in step with the microphone.
+    /// Lights up the Live Voice equalizer. The host keeps it in step with the microphone.
     public var isVoiceActive: Bool {
         get { model.isVoiceActive }
         set { model.isVoiceActive = newValue }
@@ -31,8 +33,8 @@ public final class FloatingHUDController {
 
     public var isVisible: Bool { panel?.isVisible ?? false }
 
-    /// Shows the pill top-center on the screen under the pointer. Calling again while visible only updates it, so a
-    /// pill the user dragged stays put.
+    /// Shows the pill bottom-center above the Dock on the screen under the pointer. Calling again while visible
+    /// only updates it, so a pill the user dragged stays put.
     public func show(_ status: LiveSessionStatus) {
         model.status = status
         guard panel == nil else { return }
@@ -53,7 +55,7 @@ public final class FloatingHUDController {
         panel.setFrame(
             NSRect(
                 x: (area.midX - size.width / 2).rounded(),
-                y: area.maxY - size.height - Self.gapBelowMenuBar,
+                y: (area.minY + Self.gapAboveDock).rounded(),
                 width: size.width,
                 height: size.height
             ),
@@ -66,7 +68,7 @@ public final class FloatingHUDController {
         model.status.pinCount = count
     }
 
-    /// Shows a problem in the pill for a few seconds, where the user is already looking.
+    /// Shows a quiet transient notice above the pill for a few seconds, where the user is already looking.
     public func showMessage(_ message: String) {
         model.message = message
         messageExpiry?.cancel()
@@ -88,8 +90,8 @@ public final class FloatingHUDController {
     private func resize(to size: CGSize) {
         guard let panel, size.width > 0, panel.frame.size != size else { return }
         var frame = panel.frame
+        // Keep horizontally centered and bottom-anchored so notices floating above never shift the pill.
         frame.origin.x = (frame.midX - size.width / 2).rounded()
-        frame.origin.y = frame.maxY - size.height
         frame.size = size
         panel.setFrame(frame, display: true)
         panel.invalidateShadow()
@@ -151,97 +153,145 @@ private struct HUDView: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            pill
             if let message = model.message {
                 Text(message)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.white.opacity(0.92))
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 360)
+                    .frame(maxWidth: 340)
                     .fixedSize()
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(.black.opacity(0.82), in: .rect(cornerRadius: 10))
+                    .background {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(PinpointTheme.obsidian.opacity(0.92))
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
+                    }
             }
+            pill
         }
         .fixedSize()
         .onGeometryChange(for: CGSize.self, of: \.size, action: onResize)
     }
 
     private var pill: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                RecordingIndicator()
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                RecordingIndicator(diameter: 6)
                 ElapsedTime(since: model.status.startedAt)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.86))
             }
             .accessibilityElement(children: .combine)
 
-            Text(PinpointStyle.pinCount(model.status.pinCount))
+            divider
+
+            Text(PinpointTheme.pinCount(model.status.pinCount))
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .contentTransition(reduceMotion ? .identity : .numericText(value: Double(model.status.pinCount)))
-                .animation(.snappy(duration: 0.25), value: model.status.pinCount)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .frame(height: 20)
-                .background(.white.opacity(0.1), in: .capsule)
+                .animation(.snappy(duration: 0.22), value: model.status.pinCount)
+                .foregroundStyle(.white.opacity(0.54))
+                .padding(.horizontal, 2)
+
+            divider
 
             HStack(spacing: 4) {
                 voiceButton
 
                 Button(action: onPinIssue) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Image(systemName: "viewfinder")
+                            .font(.system(size: 10.5, weight: .semibold))
                         Text("Pin")
-                        ShortcutBadge("⌘⇧P")
+                        ShortcutBadge("⌘⇧P", fontSize: 10, opacity: 0.56)
                     }
-                    .padding(.horizontal, 11)
-                    .frame(height: 28)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
                 }
-                .buttonStyle(TactileButtonStyle(.coral, cornerRadius: 14))
+                .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 12, fontSize: 11.5, onDarkSurface: true))
                 .help("Freeze the screen and pin an issue")
 
                 Button(action: onEndSession) {
-                    Text("End").padding(.horizontal, 12).frame(height: 28)
+                    Text("End")
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
                 }
-                .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 14))
+                .buttonStyle(TactileButtonStyle(.ghost, cornerRadius: 12, fontSize: 11.5, onDarkSurface: true))
                 .help("End the session and review (⌘⇧E)")
             }
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 6)
-        .frame(height: 40)
+        .padding(.leading, 12)
+        .padding(.trailing, 5)
+        .frame(height: 34)
         .background {
-            GlassBackground(cornerRadius: 20)
-            Capsule().fill(.black.opacity(0.5))
+            GlassBackground(material: .hudWindow, cornerRadius: 17)
+            Capsule().fill(PinpointTheme.obsidian.opacity(0.84))
+            Capsule().fill(PinpointTheme.darkSheen)
         }
-        .overlay { Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1) }
+        .overlay {
+            Capsule().strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
+        }
     }
 
-    /// Same size on and off, so toggling never shifts the pill under the pointer.
+    private var divider: some View {
+        Rectangle()
+            .fill(PinpointTheme.darkDivider)
+            .frame(width: 1, height: 13)
+    }
+
+    /// Fixed width across idle and listening states so toggling never shifts the pill under the pointer.
     private var voiceButton: some View {
-        Button(action: onToggleVoice) {
-            HStack(spacing: 5) {
-                Image(systemName: model.isVoiceActive ? "mic.fill" : "mic")
-                    .frame(width: 18, height: 18)
-                    .background {
-                        if model.isVoiceActive { PulsingDisc(diameter: 22, opacity: 0.45) }
+        HoverReader { isHovered in
+            Button(action: onToggleVoice) {
+                HStack(spacing: 5) {
+                    ZStack {
+                        if model.isVoiceActive {
+                            AudioWaveform(isActive: true, color: PinpointTheme.ember, width: 16, height: 11)
+                        } else {
+                            Image(systemName: "mic")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(isHovered ? 0.88 : 0.62))
+                        }
                     }
-                Text("Live Voice")
+                    .frame(width: 16, height: 12)
+
+                    Text("Voice")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(
+                            model.isVoiceActive
+                                ? .white.opacity(0.95)
+                                : .white.opacity(isHovered ? 0.90 : 0.68)
+                        )
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .background(voiceBackground(isHovered: isHovered), in: .capsule)
+                .overlay {
+                    Capsule().strokeBorder(voiceBorder(isHovered: isHovered), lineWidth: 0.75)
+                }
+                .contentShape(.capsule)
             }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white.opacity(model.isVoiceActive ? 1 : 0.8))
-            .padding(.leading, 7)
-            .padding(.trailing, 11)
-            .frame(height: 28)
-            .background(model.isVoiceActive ? PinpointStyle.coral.opacity(0.28) : .white.opacity(0.09), in: .capsule)
-            .overlay {
-                Capsule().strokeBorder(PinpointStyle.coral.opacity(model.isVoiceActive ? 0.7 : 0), lineWidth: 1)
-            }
-            .contentShape(.capsule)
+            .buttonStyle(.plain)
+            .help(model.isVoiceActive ? "Stop listening" : "Narrate while you browse; your next pin starts with what you just said")
+            .accessibilityLabel(model.isVoiceActive ? "Voice listening" : "Voice")
+            .accessibilityAddTraits(model.isVoiceActive ? .isSelected : [])
         }
-        .buttonStyle(.plain)
-        .help(model.isVoiceActive ? "Stop listening" : "Narrate while you browse; your next pin starts with what you just said")
-        .accessibilityAddTraits(model.isVoiceActive ? .isSelected : [])
+    }
+
+    private func voiceBackground(isHovered: Bool) -> Color {
+        if model.isVoiceActive {
+            return PinpointTheme.ember.opacity(isHovered ? 0.22 : 0.15)
+        }
+        return .white.opacity(isHovered ? 0.10 : 0.05)
+    }
+
+    private func voiceBorder(isHovered: Bool) -> Color {
+        if model.isVoiceActive {
+            return PinpointTheme.ember.opacity(isHovered ? 0.52 : 0.36)
+        }
+        return .white.opacity(isHovered ? 0.13 : 0.07)
     }
 }

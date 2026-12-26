@@ -258,7 +258,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
 
     private func makeWindow() -> NSWindow {
         let window = EditableWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 680),
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -293,9 +293,14 @@ public struct SessionReviewView: View {
     public var body: some View {
         HStack(spacing: 0) {
             ReviewSidebar(model: model)
-                .frame(width: 270)
+                .frame(width: 264)
                 .background { GlassBackground(material: .sidebar).ignoresSafeArea() }
-            Divider().ignoresSafeArea()
+
+            Rectangle()
+                .fill(PinpointTheme.hairline)
+                .frame(width: 1)
+                .ignoresSafeArea()
+
             VStack(spacing: 0) {
                 if let pin = model.selectedPin {
                     PinDetail(model: model, pin: pin).id(pin.id)
@@ -306,7 +311,7 @@ public struct SessionReviewView: View {
                         description: Text("Press ⌘⇧P during a session to freeze the screen and pin an issue.")
                     )
                 }
-                Divider()
+                Rectangle().fill(PinpointTheme.hairline).frame(height: 1)
                 ReviewActionBar(model: model)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -323,21 +328,28 @@ private struct ReviewSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(PinpointStyle.relativeDate(model.session.startedAt))
-                    .font(.system(size: 15, weight: .semibold))
-                HStack(spacing: 12) {
-                    Label(PinpointStyle.clock(model.session.durationSeconds), systemImage: "clock")
-                    Label(PinpointStyle.pinCount(model.session.pins.count), systemImage: "viewfinder")
-                    Label(PinpointStyle.byteCount(model.totalBytes), systemImage: "internaldrive")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(PinpointTheme.relativeDate(model.session.startedAt))
+                    .font(.system(size: 14, weight: .semibold))
+                    .tracking(-0.1)
+                HStack(spacing: 6) {
+                    Text(PinpointTheme.clock(model.session.durationSeconds))
+                    Text("·").foregroundStyle(.quaternary)
+                    Text(PinpointTheme.pinCount(model.session.pins.count))
+                    Text("·").foregroundStyle(.quaternary)
+                    Text(PinpointTheme.byteCount(model.totalBytes))
                 }
-                .labelStyle(TightLabelStyle())
                 .font(.system(size: 11).monospacedDigit())
                 .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 10)
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+
+            Rectangle()
+                .fill(PinpointTheme.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, 12)
 
             List(selection: $model.selectedPinID) {
                 ForEach(model.session.pins) { pin in
@@ -366,15 +378,6 @@ private struct ReviewSidebar: View {
     }
 }
 
-private struct TightLabelStyle: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.icon.font(.system(size: 10))
-            configuration.title
-        }
-    }
-}
-
 private struct PinRow: View {
     let pin: PinItem
     let thumbnailURL: URL?
@@ -389,110 +392,177 @@ private struct PinRow: View {
                 .toggleStyle(.checkbox)
                 .labelsHidden()
                 .help("Include in Copy for T3 and Linear")
+
             DiskImage(url: thumbnailURL, maxPixelSize: 160, contentMode: .fill)
-                .frame(width: 58, height: 42)
-                .background(.black.opacity(0.35))
-                .clipShape(.rect(cornerRadius: 5))
+                .frame(width: 54, height: 38)
+                .background(PinpointTheme.canvasBackdrop)
+                .clipShape(.rect(cornerRadius: 6, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
+                }
                 .overlay(alignment: .topLeading) {
-                    Text("\(pin.index)")
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 16, minHeight: 16)
-                        .background(pin.type.tint, in: .rect(cornerRadius: 4))
-                        .offset(x: -4, y: -4)
+                    Text(verbatim: "\(pin.index)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 4.5)
+                        .frame(minWidth: 16, minHeight: 15)
+                        .background(PinpointTheme.obsidian.opacity(0.88), in: .rect(cornerRadius: 4, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(.white.opacity(0.14), lineWidth: 0.5)
+                        }
+                        .padding(3)
                 }
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
+
+            VStack(alignment: .leading, spacing: 3) {
                 Text(pin.displayTitle)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(2)
-                Text(pin.linearIssueIdentifier ?? pin.type.label)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    if let identifier = pin.linearIssueIdentifier {
+                        Text(identifier)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(PinpointTheme.success)
+                    } else {
+                        Circle()
+                            .fill(pin.type.dotColor)
+                            .frame(width: 5, height: 5)
+                        Text(pin.type.shortLabel)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             Spacer(minLength: 0)
             Button("Delete Pin", systemImage: "trash", action: onDelete)
                 .labelStyle(.iconOnly)
-                .buttonStyle(IconButtonStyle())
+                .buttonStyle(IconButtonStyle(size: 22))
                 .opacity(isHovered ? 1 : 0)
                 .help("Delete pin")
         }
         .padding(.vertical, 5)
-        .opacity(isIncluded ? 1 : 0.55)
+        .opacity(isIncluded ? 1 : 0.48)
         .contentShape(.rect)
         .onHover { isHovered = $0 }
         .contextMenu { Button("Delete Pin", role: .destructive, action: onDelete) }
     }
 }
 
-// MARK: - Detail
+// MARK: - Detail (Granola Document Hierarchy)
 
 private struct PinDetail: View {
     @ObservedObject var model: SessionReviewModel
     let pin: PinItem
 
+    private enum Field { case note, expected }
+    @FocusState private var focusedField: Field?
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        TextField(
-                            "Title",
-                            text: model.binding(pin.id, \.title, default: ""),
-                            prompt: Text(verbatim: "")
-                        )
-                        .textFieldStyle(.plain)
-                        .overlay(alignment: .leading) {
-                            // A prompt is always grey on macOS, which makes the pin's name look disabled.
-                            if pin.title.isEmpty {
-                                Text(pin.displayTitle).lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
-                            }
-                        }
-                        .font(.system(size: 19, weight: .semibold))
-                        .accessibilityLabel("Title")
-                        if let identifier = pin.linearIssueIdentifier,
-                           let url = pin.linearIssueURL.flatMap(URL.init(string:)) {
-                            LinearIssueLink(identifier: identifier, url: url)
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        ForEach(PinType.allCases, id: \.self) { type in
-                            TypeChip(type: type, isSelected: pin.type == type) {
-                                model.binding(pin.id, \.type, default: type).wrappedValue = type
-                            }
-                        }
-                    }
-                }
-
+            VStack(alignment: .leading, spacing: 22) {
+                documentHeader
                 PinImageViewer(images: images)
-
-                HStack(alignment: .top, spacing: 16) {
-                    field("What’s wrong", prompt: "What happened?", \.note)
-                    field("Expected", prompt: "What should happen?", \.expectedBehavior)
-                }
-
+                editorialFields
+                Rectangle().fill(PinpointTheme.hairline).frame(height: 1)
                 CapturedContext(pin: pin)
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 8)
-            .padding(.bottom, 22)
+            .padding(.horizontal, 28)
+            .padding(.top, 12)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private var documentHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                TextField(
+                    "Title",
+                    text: model.binding(pin.id, \.title, default: ""),
+                    prompt: Text(verbatim: "")
+                )
+                .textFieldStyle(.plain)
+                .overlay(alignment: .leading) {
+                    // A prompt is always grey on macOS, which makes the pin's name look disabled.
+                    if pin.title.isEmpty {
+                        Text(pin.displayTitle)
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .font(.system(size: 21, weight: .semibold))
+                .tracking(-0.25)
+                .accessibilityLabel("Title")
+
+                if let identifier = pin.linearIssueIdentifier,
+                   let url = pin.linearIssueURL.flatMap(URL.init(string:)) {
+                    LinearIssueLink(identifier: identifier, url: url)
+                }
+            }
+
+            HStack(spacing: 6) {
+                ForEach(PinType.allCases, id: \.self) { type in
+                    TypeChip(type: type, isSelected: pin.type == type) {
+                        model.binding(pin.id, \.type, default: type).wrappedValue = type
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 5) {
+                    Text(pin.appName)
+                    Text("·").foregroundStyle(.quaternary)
+                    Text(pin.createdAt, format: .dateTime.hour().minute().second())
+                        .monospacedDigit()
+                }
+                .font(.system(size: 11.5))
+                .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private var editorialFields: some View {
+        HStack(alignment: .top, spacing: 16) {
+            field("What’s wrong", prompt: "What happened?", \.note, equals: .note)
+            field("Expected", prompt: "What should happen?", \.expectedBehavior, equals: .expected)
         }
     }
 
     private var images: [PinImage] {
-        [("Annotated", pin.annotatedImagePath), ("Cropped", pin.croppedImagePath), ("Before", pin.beforeKeyframePath)]
+        [("Annotated", pin.annotatedImagePath), ("Crop", pin.croppedImagePath), ("Before", pin.beforeKeyframePath)]
             .compactMap { label, path in model.fileURL(path).map { PinImage(label: label, url: $0) } }
     }
 
-    private func field(_ label: String, prompt: String, _ keyPath: WritableKeyPath<PinItem, String>) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+    private func field(
+        _ label: String,
+        prompt: String,
+        _ keyPath: WritableKeyPath<PinItem, String>,
+        equals focusTag: Field
+    ) -> some View {
+        let isFocused = focusedField == focusTag
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
             TextField(prompt, text: model.binding(pin.id, keyPath, default: ""), axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .lineLimit(3...12)
-                .padding(10)
-                .background(.primary.opacity(0.05), in: .rect(cornerRadius: 8))
+                .focused($focusedField, equals: focusTag)
+                .padding(11)
+                .background(
+                    isFocused ? PinpointTheme.surfaceElevated : PinpointTheme.surface,
+                    in: .rect(cornerRadius: 10, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isFocused ? PinpointTheme.hairlineFocused : PinpointTheme.hairline,
+                            lineWidth: 0.75
+                        )
+                }
                 .accessibilityLabel(label)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -504,6 +574,7 @@ private struct PinImage: Hashable {
     let url: URL
 }
 
+/// Crisp screenshot showcase with a quiet custom segmented toggle (`Annotated` / `Crop` / `Before`).
 private struct PinImageViewer: View {
     let images: [PinImage]
     @State private var selected: PinImage?
@@ -511,31 +582,77 @@ private struct PinImageViewer: View {
     private var current: PinImage? { selected ?? images.first }
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             DiskImage(url: current?.url, maxPixelSize: 2200, contentMode: .fit)
-                .padding(10)
+                .padding(12)
                 .frame(maxWidth: .infinity)
-                .containerRelativeFrame(.vertical) { height, _ in min(max(height * 0.5, 200), 520) }
-                .background(Color(white: 0.09), in: .rect(cornerRadius: 10))
+                .containerRelativeFrame(.vertical) { height, _ in min(max(height * 0.48, 210), 500) }
+                .background(PinpointTheme.canvasBackdrop, in: .rect(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(PinpointTheme.hairline, lineWidth: 1)
+                }
                 .accessibilityLabel("\(current?.label ?? "Missing") screenshot")
+
             if let current {
-                HStack {
+                HStack(spacing: 8) {
                     if images.count > 1 {
-                        Picker("Screenshot", selection: Binding(get: { current }, set: { selected = $0 })) {
-                            ForEach(images, id: \.self) { Text($0.label).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .fixedSize()
+                        quietSegmentedToggle(current: current)
                     }
                     Spacer()
-                    Button("Open Full Size", systemImage: "arrow.up.left.and.arrow.down.right") {
-                        NSWorkspace.shared.open(current.url)
+                    HoverReader { isHovered in
+                        Button {
+                            NSWorkspace.shared.open(current.url)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text("Open Full Size")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(isHovered ? .primary : .secondary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                            .background(
+                                isHovered ? PinpointTheme.surfaceHover : .clear,
+                                in: .rect(cornerRadius: 6, style: .continuous)
+                            )
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 12))
                 }
             }
+        }
+    }
+
+    private func quietSegmentedToggle(current: PinImage) -> some View {
+        HStack(spacing: 2) {
+            ForEach(images, id: \.self) { image in
+                let isActive = image == current
+                Button {
+                    selected = image
+                } label: {
+                    Text(image.label)
+                        .font(.system(size: 11.5, weight: isActive ? .medium : .regular))
+                        .foregroundStyle(isActive ? .primary : .secondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 22)
+                        .background(
+                            isActive ? PinpointTheme.mutedPillSelected : .clear,
+                            in: .rect(cornerRadius: 6, style: .continuous)
+                        )
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isActive ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(PinpointTheme.surface, in: .rect(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
         }
     }
 }
@@ -550,11 +667,14 @@ private struct LinearIssueLink: View {
                 Text(identifier).fontDesign(.monospaced)
                 Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .bold))
             }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(PinpointStyle.success)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(PinpointTheme.success)
             .padding(.horizontal, 8)
             .frame(height: 22)
-            .background(.green.opacity(0.15), in: .capsule)
+            .background(PinpointTheme.success.opacity(0.12), in: .capsule)
+            .overlay {
+                Capsule().strokeBorder(PinpointTheme.success.opacity(0.24), lineWidth: 0.75)
+            }
         }
         .fixedSize()
         .help("Open \(identifier) in Linear")
@@ -568,20 +688,25 @@ private struct CapturedContext: View {
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
-            VStack(alignment: .leading, spacing: 14) {
-                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 6) {
+            VStack(alignment: .leading, spacing: 16) {
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 6) {
                     if let url = pin.url {
                         GridRow {
                             label("URL")
                             HStack(spacing: 4) {
                                 if let destination = URL(string: url) {
-                                    Link(url, destination: destination).lineLimit(1).truncationMode(.middle)
+                                    Link(url, destination: destination)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 } else {
-                                    Text(url).lineLimit(1).truncationMode(.middle)
+                                    Text(url)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
                                 Button("Copy URL", systemImage: didCopyURL ? "checkmark" : "doc.on.doc") { copy(url) }
                                     .labelStyle(.iconOnly)
-                                    .buttonStyle(IconButtonStyle())
+                                    .buttonStyle(IconButtonStyle(size: 22))
+                                    .foregroundStyle(didCopyURL ? PinpointTheme.success : .secondary)
                                     .help("Copy URL")
                             }
                         }
@@ -597,33 +722,85 @@ private struct CapturedContext: View {
                         }
                     }
                 }
+
                 if !pin.reproSteps.isEmpty {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("Steps before this pin").foregroundStyle(.secondary)
-                        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 6) {
-                            ForEach(Array(pin.reproSteps.enumerated()), id: \.element.id) { offset, step in
-                                GridRow {
-                                    Text("\(offset + 1)").gridColumnAlignment(.trailing).foregroundStyle(.secondary)
-                                    Text(step.timestamp, format: .dateTime.hour().minute().second())
-                                        .foregroundStyle(.secondary)
-                                    Text(step.summary).textSelection(.enabled)
-                                }
-                            }
-                        }
-                        .monospacedDigit()
-                    }
+                    reproTimeline
                 }
             }
             .font(.system(size: 12))
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 10)
+            .padding(.top, 12)
         } label: {
-            Text("Captured context").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 8) {
+                Text("Captured context")
+                    .font(.system(size: 12.5, weight: .semibold))
+                if !pin.reproSteps.isEmpty {
+                    Text("\(pin.reproSteps.count) \(pin.reproSteps.count == 1 ? "step" : "steps")")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 18)
+                        .background(PinpointTheme.mutedPill, in: .capsule)
+                }
+            }
+        }
+    }
+
+    private var reproTimeline: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Repro timeline")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(pin.reproSteps.enumerated()), id: \.element.id) { offset, step in
+                    let isLast = offset == pin.reproSteps.count - 1
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(spacing: 0) {
+                            Circle()
+                                .fill(isLast ? PinpointTheme.ember.opacity(0.85) : Color.primary.opacity(0.24))
+                                .frame(width: 5.5, height: 5.5)
+                                .padding(.top, 5)
+                            if !isLast {
+                                Rectangle()
+                                    .fill(PinpointTheme.hairline)
+                                    .frame(width: 1)
+                                    .frame(maxHeight: .infinity)
+                                    .padding(.top, 3)
+                            }
+                        }
+                        .frame(width: 8)
+
+                        Text(step.timestamp, format: .dateTime.hour().minute().second())
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize()
+                            .padding(.top, 1)
+
+                        Text(step.summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .textSelection(.enabled)
+                            .padding(.bottom, isLast ? 0 : 9)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(PinpointTheme.surface, in: .rect(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
+            }
         }
     }
 
     private func label(_ text: String) -> some View {
-        Text(text).foregroundStyle(.secondary)
+        Text(text)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(.tertiary)
     }
 
     private func copy(_ url: String) {
@@ -654,7 +831,7 @@ private struct DiskImage: View {
                     .interpolation(.high)
                     .aspectRatio(contentMode: contentMode)
             } else if didFail {
-                Image(systemName: "photo.badge.exclamationmark").foregroundStyle(.gray)
+                Image(systemName: "photo.badge.exclamationmark").foregroundStyle(.secondary)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
@@ -694,15 +871,15 @@ private struct ReviewActionBar: View {
         VStack(alignment: .leading, spacing: 8) {
             if let message = model.errorMessage {
                 Label(message, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(PinpointStyle.warning)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(PinpointTheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
             if !model.linearIssues.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
-                        Text("In Linear").font(.system(size: 12)).foregroundStyle(.secondary)
+                        Text("In Linear").font(.system(size: 11.5)).foregroundStyle(.secondary)
                         ForEach(model.linearIssues, id: \.identifier) {
                             LinearIssueLink(identifier: $0.identifier, url: $0.url)
                         }
@@ -712,10 +889,10 @@ private struct ReviewActionBar: View {
             }
             HStack(spacing: 8) {
                 ViewThatFits(in: .horizontal) {
-                    barButton("Open Folder", symbol: "folder", .quiet, action: model.openFolder)
+                    barButton("Open Folder", symbol: "folder", .ghost, action: model.openFolder)
                     Button("Open Folder", systemImage: "folder", action: model.openFolder)
                         .labelStyle(.iconOnly)
-                        .buttonStyle(IconButtonStyle())
+                        .buttonStyle(IconButtonStyle(size: 28))
                 }
                 .help("Open Folder")
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -725,6 +902,7 @@ private struct ReviewActionBar: View {
                     Text("Grouped").tag(true)
                 }
                 .labelsHidden()
+                .controlSize(.small)
                 .fixedSize()
                 .disabled(model.isShipping)
 
@@ -732,8 +910,8 @@ private struct ReviewActionBar: View {
                 copyButton
             }
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 12)
     }
 
     private var shipButton: some View {
@@ -746,28 +924,43 @@ private struct ReviewActionBar: View {
                     ProgressView().controlSize(.small)
                     Text("Shipping…")
                 } else {
-                    Image(systemName: "paperplane.fill").font(.system(size: 11))
+                    Image(systemName: "paperplane")
+                        .font(.system(size: 11, weight: .medium))
                     Text(count > 0 && count < model.session.pins.count ? "Ship \(count) to Linear" : "Ship to Linear")
                 }
             }
             .padding(.horizontal, 12)
             .frame(height: 32)
         }
-        .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 8))
+        .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 8, fontSize: 12))
         .disabled(model.isShipping || count == 0)
         .fixedSize()
         .help(count == 0 ? "Every selected pin already has an issue, or none is selected" : "Create Linear issues")
     }
 
     private var copyButton: some View {
-        barButton(didCopy ? "Copied!" : "Copy for T3", symbol: didCopy ? "checkmark" : "doc.on.doc", .strong) {
+        Button {
             Task {
                 guard await model.copyForT3() else { return }
                 didCopy = true
                 try? await Task.sleep(for: .seconds(2))
                 didCopy = false
             }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 13)
+                Text(didCopy ? "Copied" : "Copy for T3")
+                if !didCopy {
+                    ShortcutBadge("⌘⇧C", fontSize: 10, opacity: 0.6)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 32)
         }
+        .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 8, fontSize: 12.5))
+        .fixedSize()
         .keyboardShortcut("c", modifiers: [.command, .shift])
         .disabled(model.session.pins.isEmpty)
         .help("Copy the agent-ready brief (⌘⇧C)")
@@ -781,13 +974,13 @@ private struct ReviewActionBar: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: symbol).font(.system(size: 11)).frame(width: 14)
+                Image(systemName: symbol).font(.system(size: 11, weight: .medium)).frame(width: 14)
                 Text(title)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 32)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
         }
-        .buttonStyle(TactileButtonStyle(prominence, cornerRadius: 8))
+        .buttonStyle(TactileButtonStyle(prominence, cornerRadius: 8, fontSize: 12))
         .fixedSize()
     }
 }

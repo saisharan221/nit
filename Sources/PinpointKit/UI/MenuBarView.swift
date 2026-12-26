@@ -70,16 +70,16 @@ public struct MenuBarView: View {
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(PinpointStyle.warning)
+                        .foregroundStyle(PinpointTheme.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 PermissionsSection(permissions: permissions)
             }
             .padding(14)
 
-            Divider()
+            Rectangle().fill(PinpointTheme.hairline).frame(height: 1)
             recents
-            Divider()
+            Rectangle().fill(PinpointTheme.hairline).frame(height: 1)
             footer
         }
         .frame(width: 320)
@@ -92,21 +92,29 @@ public struct MenuBarView: View {
     private var header: some View {
         HStack(spacing: 7) {
             Image(systemName: "dot.viewfinder")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(PinpointStyle.coral)
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.85))
                 .accessibilityHidden(true)
-            Text("Pinpoint").font(.system(size: 14, weight: .semibold))
+            Text("Pinpoint")
+                .font(.system(size: 13.5, weight: .semibold))
+                .tracking(-0.1)
             Spacer()
             if let liveSession {
-                HStack(spacing: 8) {
-                    RecordingIndicator()
+                HStack(spacing: 6) {
+                    RecordingIndicator(diameter: 6)
                     ElapsedTime(since: liveSession.startedAt)
-                    Text(PinpointStyle.pinCount(liveSession.pinCount)).foregroundStyle(.secondary)
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(PinpointTheme.pinCount(liveSession.pinCount))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
                 .font(.system(size: 11, weight: .medium))
                 .padding(.horizontal, 9)
                 .frame(height: 22)
-                .background(PinpointStyle.coral.opacity(0.14), in: .capsule)
+                .background(PinpointTheme.emberWash, in: .capsule)
+                .overlay {
+                    Capsule().strokeBorder(PinpointTheme.ember.opacity(0.28), lineWidth: 0.75)
+                }
                 .accessibilityElement(children: .combine)
             } else {
                 Text("Ready")
@@ -114,7 +122,10 @@ public struct MenuBarView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 9)
                     .frame(height: 22)
-                    .background(.primary.opacity(0.07), in: .capsule)
+                    .background(PinpointTheme.mutedPill, in: .capsule)
+                    .overlay {
+                        Capsule().strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
+                    }
             }
         }
     }
@@ -124,34 +135,40 @@ public struct MenuBarView: View {
         VStack(spacing: 6) {
             if liveSession == nil {
                 ActionButton("Start Session", symbol: "record.circle", shortcut: "⌘⇧R", action: onStartSession)
-                    .buttonStyle(TactileButtonStyle(.strong))
+                    .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 9, fontSize: 12.5))
                 // No shortcut shown: ⌘⇧P belongs to other apps until a session is live.
                 ActionButton("Quick Pin", symbol: "viewfinder", action: onPinIssue)
-                    .buttonStyle(TactileButtonStyle(.quiet))
+                    .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 9, fontSize: 12.5))
             } else {
                 ActionButton("Pin Issue", symbol: "viewfinder", shortcut: "⌘⇧P", action: onPinIssue)
-                    .buttonStyle(TactileButtonStyle(.coral))
+                    .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 9, fontSize: 12.5))
                 ActionButton("End & Review", symbol: "stop.fill", shortcut: "⌘⇧E", action: onEndSession)
-                    .buttonStyle(TactileButtonStyle(.quiet))
+                    .buttonStyle(TactileButtonStyle(.quiet, cornerRadius: 9, fontSize: 12.5))
             }
         }
     }
 
     private var recents: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("Recent sessions")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.bottom, 2)
+        VStack(alignment: .leading, spacing: 4) {
             if recentSessions.isEmpty {
-                Text("Your finished sessions will show up here, ready to review or hand to T3.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                if liveSession == nil {
+                    FirstUseWhisperStrip()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                } else {
+                    Text("Session in progress — press ⌘⇧P to highlight and pin anything.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                }
             } else {
+                Text("Recent sessions")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
                 ForEach(recentSessions.prefix(Self.recentLimit)) { session in
                     RecentSessionRow(
                         session: session,
@@ -178,6 +195,58 @@ public struct MenuBarView: View {
     }
 }
 
+// MARK: - Zero-Friction First-Use Whisper Strip
+
+/// Calm 3-step guide shown only when idle with zero recent sessions — zero banners or modal tutorials.
+private struct FirstUseWhisperStrip: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 7) {
+                step(badge: { KeycapPill("⌘⇧R") }, text: "Start session")
+                step(
+                    badge: {
+                        Image(systemName: "mic")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 20)
+                            .background(PinpointTheme.mutedPill, in: .rect(cornerRadius: 5, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
+                            }
+                    },
+                    text: "Talk while you browse"
+                )
+                step(badge: { KeycapPill("⌘⇧P") }, text: "Highlight anything to pin")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(PinpointTheme.surface, in: .rect(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(PinpointTheme.hairline, lineWidth: 0.75)
+            }
+
+            Text("Finished sessions show up here, ready for T3 or Linear.")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 2)
+        }
+    }
+
+    private func step<Badge: View>(@ViewBuilder badge: () -> Badge, text: String) -> some View {
+        HStack(spacing: 10) {
+            badge()
+                .frame(width: 48, alignment: .leading)
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 // MARK: - Permissions
 
 private struct PermissionsSection: View {
@@ -189,22 +258,24 @@ private struct PermissionsSection: View {
 
     var body: some View {
         if isReady {
-            Label {
-                Text("Permissions ready").foregroundStyle(.secondary)
-            } icon: {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(PinpointStyle.success)
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(PinpointTheme.success.opacity(0.85))
+                Text("Permissions ready")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
             }
-            .font(.system(size: 11))
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Label("Permissions needed", systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(PinpointStyle.warning)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(PinpointTheme.warning)
                     Spacer()
                     Button("Check again", systemImage: "arrow.clockwise", action: permissions.refresh)
                         .labelStyle(.iconOnly)
-                        .buttonStyle(IconButtonStyle())
+                        .buttonStyle(IconButtonStyle(size: 22))
                         .help("Check again")
                 }
                 if permissions.screenRecording != .granted {
@@ -219,14 +290,18 @@ private struct PermissionsSection: View {
                 }
             }
             .padding(10)
-            .background(.orange.opacity(0.12), in: .rect(cornerRadius: 9))
+            .background(PinpointTheme.warning.opacity(0.08), in: .rect(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(PinpointTheme.warning.opacity(0.22), lineWidth: 0.75)
+            }
         }
     }
 
     private func row(_ permission: Permission, reason: String, grant: @escaping () -> Void) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(permission.label).font(.system(size: 12, weight: .medium))
+                Text(permission.label).font(.system(size: 11.5, weight: .medium))
                 Text(reason)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -256,14 +331,14 @@ private struct RecentSessionRow: View {
         HStack(spacing: 8) {
             Button(action: onReview) {
                 HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(session.pinTitles.first ?? "No pins")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(session.pinTitles.isEmpty ? .secondary : .primary)
                             .lineLimit(1)
-                        Text(PinpointStyle.relativeDate(session.startedAt))
+                        Text(PinpointTheme.relativeDate(session.startedAt))
                             .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.tertiary)
                     }
                     Spacer(minLength: 4)
                 }
@@ -275,7 +350,7 @@ private struct RecentSessionRow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 40)
-        .background(.primary.opacity(isHovered ? 0.07 : 0), in: .rect(cornerRadius: 7))
+        .background(isHovered ? PinpointTheme.surfaceHover : .clear, in: .rect(cornerRadius: 7, style: .continuous))
         .onHover { hovering in
             isHovered = hovering
             if !hovering { isConfirmingDelete = false }
@@ -296,28 +371,29 @@ private struct RecentSessionRow: View {
         if isConfirmingDelete {
             Button("Delete", role: .destructive, action: onDelete)
                 .controlSize(.small)
-                .tint(.red)
+                .tint(PinpointTheme.ember)
                 .buttonStyle(.borderedProminent)
         } else if isHovered || didCopy {
             HStack(spacing: 2) {
                 Button("Review", systemImage: "arrow.up.right.square", action: onReview).help("Review")
                 Button("Copy for T3", systemImage: didCopy ? "checkmark" : "doc.on.doc", action: copy)
-                    .foregroundStyle(didCopy ? PinpointStyle.success : .primary)
+                    .foregroundStyle(didCopy ? PinpointTheme.success : .primary)
                     .help("Copy for T3")
                 Button("Delete", systemImage: "trash") { isConfirmingDelete = true }.help("Delete")
             }
             .labelStyle(.iconOnly)
             .buttonStyle(IconButtonStyle())
         } else {
-            HStack(spacing: 8) {
-                Text(PinpointStyle.byteCount(session.totalBytes))
+            HStack(spacing: 7) {
+                Text(PinpointTheme.byteCount(session.totalBytes))
                     .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                Text(PinpointTheme.pinCount(session.pinCount))
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(.secondary)
-                Text(PinpointStyle.pinCount(session.pinCount))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .padding(.horizontal, 7)
                     .frame(height: 19)
-                    .background(.primary.opacity(0.08), in: .capsule)
+                    .background(PinpointTheme.mutedPill, in: .capsule)
             }
             .fixedSize()
         }
@@ -333,160 +409,7 @@ private struct RecentSessionRow: View {
     }
 }
 
-// MARK: - Shared style
-
-enum PinpointStyle {
-    /// #FF3B30. Matches the highlight box burned into annotated PNGs.
-    static let coral = Color(red: 1, green: 59 / 255, blue: 48 / 255)
-    /// Darker, so white label text on it keeps 4.5:1 contrast.
-    static let coralFill = Color(red: 219 / 255, green: 51 / 255, blue: 41 / 255)
-    static let coralFillHover = Color(red: 204 / 255, green: 43 / 255, blue: 34 / 255)
-
-    /// System green and orange are too pale for small text on light backgrounds.
-    static let success = adaptive(light: NSColor(srgbRed: 0.07, green: 0.45, blue: 0.19, alpha: 1), dark: .systemGreen)
-    static let warning = adaptive(light: NSColor(srgbRed: 0.65, green: 0.32, blue: 0, alpha: 1), dark: .systemOrange)
-
-    private static func adaptive(light: NSColor, dark: NSColor) -> Color {
-        Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light })
-    }
-
-    private static let relativeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        formatter.doesRelativeDateFormatting = true
-        return formatter
-    }()
-
-    static func relativeDate(_ date: Date) -> String { relativeFormatter.string(from: date) }
-
-    static func pinCount(_ count: Int) -> String { count == 1 ? "1 pin" : "\(count) pins" }
-
-    static func byteCount(_ bytes: Int) -> String { Int64(bytes).formatted(.byteCount(style: .file)) }
-
-    /// `MM:SS`, or `H:MM:SS` from one hour.
-    static func clock(_ interval: TimeInterval) -> String {
-        let total = max(0, Int(interval))
-        let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60)
-        return hours > 0
-            ? String(format: "%d:%02d:%02d", hours, minutes, seconds)
-            : String(format: "%02d:%02d", minutes, seconds)
-    }
-}
-
-extension PinType {
-    var tint: Color {
-        switch self {
-        case .bug: PinpointStyle.coral
-        case .uxPolish: .orange
-        case .idea: .blue
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .bug: "ladybug.fill"
-        case .uxPolish: "paintbrush.pointed.fill"
-        case .idea: "lightbulb.fill"
-        }
-    }
-}
-
-struct ShortcutBadge: View {
-    let keys: String
-
-    init(_ keys: String) { self.keys = keys }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            if keys.first?.isLetter == true {
-                Text(keys)
-            } else {
-                // SF Mono draws ⌘ and ⇧ wider than its own cell, so they overlap unless each key gets a slot.
-                ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
-                    Text(String(key)).frame(width: 11)
-                }
-            }
-        }
-        .font(.system(size: 11, weight: .medium, design: .monospaced))
-        .opacity(0.75)
-        .accessibilityHidden(true)
-    }
-}
-
-struct ElapsedTime: View {
-    let startedAt: Date
-
-    init(since startedAt: Date) { self.startedAt = startedAt }
-
-    var body: some View {
-        TimelineView(.periodic(from: startedAt, by: 1)) { context in
-            Text(PinpointStyle.clock(context.date.timeIntervalSince(startedAt) + 0.05))
-                .fontDesign(.monospaced)
-        }
-    }
-}
-
-/// Pulses in the render server through Core Animation. A repeating SwiftUI animation would redraw on the
-/// main thread for the whole session.
-struct RecordingIndicator: View {
-    var body: some View {
-        PulsingDisc(diameter: 8)
-            .accessibilityElement()
-            .accessibilityLabel("Recording")
-    }
-}
-
-struct PulsingDisc: View {
-    let diameter: CGFloat
-    var opacity: Float = 1
-
-    var body: some View {
-        PulsingLayer(diameter: diameter, opacity: opacity).frame(width: diameter, height: diameter)
-    }
-
-    private struct PulsingLayer: NSViewRepresentable {
-        let diameter: CGFloat
-        let opacity: Float
-        func makeNSView(context: Context) -> PulsingView { PulsingView(diameter: diameter, opacity: opacity) }
-        func updateNSView(_ view: PulsingView, context: Context) {}
-    }
-
-    private final class PulsingView: NSView {
-        /// A sublayer, because SwiftUI resets the corner radius of the backing layer.
-        private let disc = CALayer()
-        private let diameter: CGFloat
-
-        init(diameter: CGFloat, opacity: Float) {
-            self.diameter = diameter
-            super.init(frame: .zero)
-            disc.opacity = opacity
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            wantsLayer = true
-            disc.frame = CGRect(x: 0, y: 0, width: diameter, height: diameter)
-            disc.cornerRadius = diameter / 2
-            disc.backgroundColor = NSColor(PinpointStyle.coral).cgColor
-            layer?.addSublayer(disc)
-            disc.removeAllAnimations()
-            guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-            let pulse = CABasicAnimation(keyPath: "opacity")
-            pulse.fromValue = disc.opacity
-            pulse.toValue = disc.opacity * 0.35
-            pulse.duration = 0.9
-            pulse.autoreverses = true
-            pulse.repeatCount = .infinity
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            pulse.isRemovedOnCompletion = false
-            disc.add(pulse, forKey: "pulse")
-        }
-    }
-}
+// MARK: - Local Button Chrome
 
 private struct ActionButton: View {
     let title: String
@@ -504,74 +427,15 @@ private struct ActionButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: symbol).frame(width: 16)
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(width: 16)
                 Text(title)
                 Spacer()
-                if let shortcut { ShortcutBadge(shortcut) }
+                if let shortcut { ShortcutBadge(shortcut, fontSize: 10.5, opacity: 0.65) }
             }
             .padding(.horizontal, 11)
-            .frame(height: 36)
-        }
-    }
-}
-
-/// Instant pressed feedback, and no dimming when the window isn't key, which the HUD never is.
-struct TactileButtonStyle: ButtonStyle {
-    enum Prominence { case strong, coral, quiet }
-
-    let prominence: Prominence
-    let cornerRadius: CGFloat
-    @Environment(\.isEnabled) private var isEnabled
-
-    init(_ prominence: Prominence, cornerRadius: CGFloat = 9) {
-        self.prominence = prominence
-        self.cornerRadius = cornerRadius
-    }
-
-    func makeBody(configuration: Configuration) -> some View {
-        HoverReader { isHovered in
-            configuration.label
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(foreground)
-                .background {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(fill(isHovered: isHovered))
-                }
-                .contentShape(.rect(cornerRadius: cornerRadius))
-                .scaleEffect(configuration.isPressed ? 0.975 : 1)
-                .opacity(isEnabled ? (configuration.isPressed ? 0.85 : 1) : 0.45)
-                .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
-        }
-    }
-
-    private var foreground: Color {
-        switch prominence {
-        case .strong: Color(nsColor: .windowBackgroundColor)
-        case .coral: .white
-        case .quiet: .primary
-        }
-    }
-
-    private func fill(isHovered: Bool) -> Color {
-        switch prominence {
-        case .strong: .primary.opacity(isHovered ? 0.88 : 1)
-        case .coral: isHovered ? PinpointStyle.coralFillHover : PinpointStyle.coralFill
-        case .quiet: .primary.opacity(isHovered ? 0.15 : 0.09)
-        }
-    }
-}
-
-struct IconButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HoverReader { isHovered in
-            configuration.label
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 26, height: 26)
-                .background(
-                    .primary.opacity(configuration.isPressed ? 0.16 : isHovered ? 0.09 : 0),
-                    in: .rect(cornerRadius: 6)
-                )
-                .contentShape(.rect)
+            .frame(height: 34)
         }
     }
 }
@@ -580,76 +444,15 @@ private struct FooterButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         HoverReader { isHovered in
             configuration.label
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundStyle(isHovered ? .primary : .secondary)
                 .padding(.horizontal, 8)
                 .frame(height: 26)
-                .background(.primary.opacity(configuration.isPressed ? 0.12 : isHovered ? 0.07 : 0), in: .rect(cornerRadius: 6))
+                .background(
+                    .primary.opacity(configuration.isPressed ? 0.10 : isHovered ? 0.06 : 0),
+                    in: .rect(cornerRadius: 6, style: .continuous)
+                )
                 .contentShape(.rect)
         }
-    }
-}
-
-private struct HoverReader<Content: View>: View {
-    @ViewBuilder let content: (Bool) -> Content
-    @State private var isHovered = false
-
-    var body: some View {
-        content(isHovered).onHover { isHovered = $0 }
-    }
-}
-
-/// Behind-window glass that stays vibrant in windows that never become active.
-struct GlassBackground: NSViewRepresentable {
-    var material: NSVisualEffectView.Material = .hudWindow
-    /// Clips through `maskImage`, which the window shadow follows; a layer corner radius would leave square shadows.
-    var cornerRadius: CGFloat = 0
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = .behindWindow
-        view.state = cornerRadius > 0 ? .active : .followsWindowActiveState
-        if cornerRadius > 0 {
-            let radius = cornerRadius
-            let side = radius * 2 + 1
-            let mask = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
-                NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-                return true
-            }
-            mask.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
-            mask.resizingMode = .stretch
-            view.maskImage = mask
-        }
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
-}
-
-/// Edit shortcuts for windows shown while no Edit menu is active, as in a menubar-only app. Without them ⌘V does
-/// nothing in the API key field or the pin composer.
-@MainActor
-enum EditingShortcuts {
-    static func perform(_ event: NSEvent, in window: NSWindow) -> Bool {
-        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        let action: Selector? = switch (flags, event.charactersIgnoringModifiers?.lowercased()) {
-        case (.command, "x"): #selector(NSText.cut(_:))
-        case (.command, "c"): #selector(NSText.copy(_:))
-        case (.command, "v"): #selector(NSText.paste(_:))
-        case (.command, "a"): #selector(NSText.selectAll(_:))
-        case (.command, "z"): Selector(("undo:"))
-        case ([.command, .shift], "z"): Selector(("redo:"))
-        case (.command, "w"): window.styleMask.contains(.closable) ? #selector(NSWindow.performClose(_:)) : nil
-        default: nil
-        }
-        guard let action else { return false }
-        return NSApp.sendAction(action, to: nil, from: window)
-    }
-}
-
-final class EditableWindow: NSWindow {
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        super.performKeyEquivalent(with: event) || EditingShortcuts.perform(event, in: self)
     }
 }

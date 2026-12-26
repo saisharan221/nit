@@ -266,7 +266,10 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
                     Callouts(boxes: boxes, bounds: selection.bounds)
                     if let rect = selection.draggedRect { dimensions(of: rect) }
                 } else if isFullScreenPin {
-                    Rectangle().strokeBorder(PinpointStyle.coral, lineWidth: 4)
+                    ZStack {
+                        Rectangle().strokeBorder(PinpointTheme.ember, lineWidth: 2)
+                        Rectangle().inset(by: 2).strokeBorder(.white.opacity(0.45), lineWidth: 0.75)
+                    }
                 } else {
                     hint
                 }
@@ -294,21 +297,36 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
     private var isFullScreenPin: Bool { selection.isComposing && selection.allRects.isEmpty }
 
     private var hint: some View {
-        HStack(spacing: 18) {
-            Text("Drag to highlight, again to add more")
-            Text("Click for full screen")
-            HStack(spacing: 6) {
-                ShortcutBadge("Esc")
-                Text("to cancel")
-            }
+        HStack(spacing: 8) {
+            Text("Drag to highlight")
+            whisperDot
+            Text("Drag again for #2")
+            whisperDot
+            ShortcutBadge("Esc", fontSize: 10.5, opacity: 0.78)
+                .padding(.horizontal, 5)
+                .frame(height: 18)
+                .background(.white.opacity(0.08), in: .rect(cornerRadius: 4, style: .continuous))
         }
-        .font(.system(size: 13, weight: .medium))
-        .foregroundStyle(.white)
-        .padding(.horizontal, 16)
-        .frame(height: 34)
-        .background(.black.opacity(0.72), in: .capsule)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(.white.opacity(0.88))
+        .padding(.horizontal, 14)
+        .frame(height: 30)
+        .background {
+            Capsule().fill(PinpointTheme.obsidian.opacity(0.86))
+            Capsule().fill(PinpointTheme.darkSheen)
+        }
+        .overlay {
+            Capsule().strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
+        }
+        .shadow(color: PinpointTheme.darkShadow, radius: 12, y: 4)
         .frame(maxWidth: .infinity)
-        .padding(.top, 56)
+        .padding(.top, 46)
+    }
+
+    private var whisperDot: some View {
+        Text("·")
+            .foregroundStyle(.white.opacity(0.32))
+            .accessibilityHidden(true)
     }
 
     private func dimensions(of rect: CGRect) -> some View {
@@ -318,15 +336,20 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
         let below = rect.maxY + 10
         let fitsBelow = below + 24 <= selection.bounds.height
         return Text(verbatim: "\(width) × \(height)")
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
-            .foregroundStyle(.white)
+            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.86))
             .padding(.horizontal, 7)
-            .frame(height: 22)
-            .background(.black.opacity(0.75), in: .rect(cornerRadius: 5))
+            .frame(height: 20)
+            .background(PinpointTheme.obsidian.opacity(0.86), in: .rect(cornerRadius: 6, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(PinpointTheme.darkHairline, lineWidth: 0.75)
+            }
+            .shadow(color: PinpointTheme.darkShadow, radius: 6, y: 2)
             .fixedSize()
             .offset(
                 x: min(max(rect.minX, 8), selection.bounds.width - 110),
-                y: fitsBelow ? below : max(rect.minY - 32, 8)
+                y: fitsBelow ? below : max(rect.minY - 30, 8)
             )
     }
 }
@@ -355,14 +378,14 @@ private struct Scrim: View {
             let shades = ScreenRegion.tiles(around: holes, in: bounds)
             ZStack(alignment: .topLeading) {
                 ForEach(shades.indices, id: \.self) { index in
-                    Color.black.opacity(0.32)
+                    Color.black.opacity(0.26)
                         .frame(width: shades[index].width, height: shades[index].height)
                         .offset(x: shades[index].minX, y: shades[index].minY)
                 }
             }
             .allowsHitTesting(false)
         } else if !isFullScreenPin {
-            Color.black.opacity(0.12).allowsHitTesting(false)
+            Color.black.opacity(0.08).allowsHitTesting(false)
         }
     }
 }
@@ -388,57 +411,53 @@ enum ScreenRegion {
     }
 }
 
-/// `#1`, `#2`, … placed exactly where the exported PNG will have them.
+/// Understated dark-glass `#1`, `#2`, … mono callout pills aligned with the exported PNG's layout.
 private struct Callouts: View {
-    private static let height: CGFloat = 22
+    private static let height: CGFloat = 20
 
     let boxes: [CGRect]
     let bounds: CGSize
 
     var body: some View {
-        let sizes = boxes.indices.map { CGSize(width: $0 < 9 ? 28 : 36, height: Self.height) }
+        let sizes = boxes.indices.map { CGSize(width: $0 < 9 ? 26 : 33, height: Self.height) }
         let frames = CalloutLayout.frames(for: boxes.map { $0.insetBy(dx: -4, dy: -4) }, badgeSizes: sizes, in: bounds)
         ForEach(frames.indices, id: \.self) { index in
-            Text(verbatim: "#\(index + 1)")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: frames[index].width, height: frames[index].height)
-                .background(PinpointStyle.coral, in: .rect(cornerRadius: 5))
-                .offset(x: frames[index].minX, y: frames[index].minY)
-                .accessibilityLabel("Box \(index + 1)")
+            HStack(spacing: 0.5) {
+                Text("#")
+                    .foregroundStyle(PinpointTheme.ember)
+                Text(verbatim: "\(index + 1)")
+                    .foregroundStyle(.white.opacity(0.95))
+            }
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .frame(width: frames[index].width, height: frames[index].height)
+            .background(PinpointTheme.obsidian.opacity(0.90), in: .rect(cornerRadius: 6, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(PinpointTheme.darkHairline, lineWidth: 0.75)
+            }
+            .shadow(color: PinpointTheme.darkShadow, radius: 5, y: 2)
+            .offset(x: frames[index].minX, y: frames[index].minY)
+            .accessibilityLabel("Box \(index + 1)")
         }
     }
 }
 
+/// Whisper-thin 1.5pt warm-ember highlight frame with a subtle white inner hairline for contrast on any background.
 private struct Highlight: View {
     let rect: CGRect
 
     var body: some View {
-        let outer = rect.insetBy(dx: -2.5, dy: -2.5)
-        ZStack(alignment: .topLeading) {
-            Rectangle().strokeBorder(PinpointStyle.coral, lineWidth: 2.5)
-            CornerTicks().stroke(PinpointStyle.coral, style: StrokeStyle(lineWidth: 5, lineCap: .square))
+        let outer = rect.insetBy(dx: -2, dy: -2)
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(PinpointTheme.ember, lineWidth: 1.5)
+                .shadow(color: .black.opacity(0.30), radius: 4, y: 1)
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .inset(by: 1.5)
+                .strokeBorder(.white.opacity(0.58), lineWidth: 0.75)
         }
         .frame(width: outer.width, height: outer.height)
         .offset(x: outer.minX, y: outer.minY)
-    }
-
-    private struct CornerTicks: Shape {
-        func path(in rect: CGRect) -> Path {
-            let length = min(14, rect.width / 3, rect.height / 3)
-            var path = Path()
-            for (corner, dx, dy) in [
-                (CGPoint(x: rect.minX, y: rect.minY), length, length),
-                (CGPoint(x: rect.maxX, y: rect.minY), -length, length),
-                (CGPoint(x: rect.maxX, y: rect.maxY), -length, -length),
-                (CGPoint(x: rect.minX, y: rect.maxY), length, -length),
-            ] {
-                path.move(to: CGPoint(x: corner.x + dx, y: corner.y))
-                path.addLine(to: corner)
-                path.addLine(to: CGPoint(x: corner.x, y: corner.y + dy))
-            }
-            return path
-        }
     }
 }
 

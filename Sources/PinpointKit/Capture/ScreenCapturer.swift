@@ -143,13 +143,13 @@ public struct ScreenCapturer: ScreenCapturing {
         context.fillPath(using: .evenOdd)
 
         context.saveGState()
-        // Clipped to the outside so the glow never tints the highlighted content.
+        // Clipped to the outside so the ambient shadow never tints the highlighted content.
         context.addRect(bounds)
         context.addPath(highlighted)
         context.clip(using: .evenOdd)
-        context.setShadow(offset: .zero, blur: lineWidth * 3, color: coral.copy(alpha: 0.6))
+        context.setShadow(offset: .zero, blur: lineWidth * 1.5, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.24))
         context.addPath(highlighted)
-        context.setStrokeColor(white)
+        context.setStrokeColor(white.copy(alpha: 0.78)!)
         context.setLineWidth(lineWidth + hairline * 2)
         context.strokePath()
         context.restoreGState()
@@ -170,9 +170,8 @@ public struct ScreenCapturer: ScreenCapturing {
 
     /// `#1`, `#2`, … Sized to stay legible after agents get the image downscaled to 1280px.
     private static func drawCallouts(for boxes: [CGRect], in context: CGContext, size: CGSize) {
-        let height = max(20, (size.width / 75).rounded())
-        let font = CTFontCreateUIFontForLanguage(.emphasizedSystem, height * 0.68, nil)
-            ?? CTFontCreateWithName("Helvetica-Bold" as CFString, height * 0.68, nil)
+        let height = max(20, (size.width / 78).rounded())
+        let font = NSFont.monospacedSystemFont(ofSize: height * 0.62, weight: .semibold) as CTFont
         let labels = boxes.indices.map { index in
             CTLineCreateWithAttributedString(NSAttributedString(
                 string: "#\(index + 1)",
@@ -180,13 +179,23 @@ public struct ScreenCapturer: ScreenCapturing {
             ))
         }
         let sizes = labels.map { label in
-            CGSize(width: (CTLineGetTypographicBounds(label, nil, nil, nil) + height * 0.6).rounded(), height: height)
+            CGSize(width: (CTLineGetTypographicBounds(label, nil, nil, nil) + height * 0.65).rounded(), height: height)
         }
         for (label, frame) in zip(labels, CalloutLayout.frames(for: boxes, badgeSizes: sizes, in: size)) {
             let badge = flipped(frame, imageHeight: size.height)
-            context.addPath(roundedPath(badge, radius: height * 0.22))
+            let path = roundedPath(badge, radius: height * 0.28)
+            context.saveGState()
+            context.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28))
+            context.addPath(path)
             context.setFillColor(coral)
             context.fillPath()
+            context.restoreGState()
+
+            context.addPath(path)
+            context.setStrokeColor(white.copy(alpha: 0.26)!)
+            context.setLineWidth(1)
+            context.strokePath()
+
             let glyphs = CTLineGetBoundsWithOptions(label, .useGlyphPathBounds)
             context.textPosition = CGPoint(x: badge.midX - glyphs.midX, y: badge.midY - glyphs.midY)
             CTLineDraw(label, context)
@@ -227,9 +236,9 @@ public struct ScreenCapturer: ScreenCapturing {
         CGRect(x: rect.minX, y: imageHeight - rect.maxY, width: rect.width, height: rect.height)
     }
 
-    /// 4px on a 1x display, 5px on a 1440pt Retina display, 6px on 5K and up.
+    /// Crisp 4px stroke (2pt on 2x Retina displays) — whisper-thin yet legible when downscaled for agents.
     static func borderWidth(forImageWidth width: Int) -> CGFloat {
-        min(6, max(4, (CGFloat(width) / 600).rounded()))
+        width >= 4800 ? 5 : 4
     }
 
     private static func roundedPath(_ rect: CGRect, radius: CGFloat) -> CGPath {

@@ -47,7 +47,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         permissions.refresh()
         if window == nil {
             let window = EditableWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 480, height: 420),
+                contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
                 styleMask: [.titled, .closable, .resizable],
                 backing: .buffered,
                 defer: false
@@ -129,7 +129,7 @@ private struct InlineError: View {
     var body: some View {
         Label(message, systemImage: "exclamationmark.triangle.fill")
             .font(.system(size: 11))
-            .foregroundStyle(PinpointStyle.warning)
+            .foregroundStyle(PinpointTheme.warning)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -217,12 +217,16 @@ private struct KeySourceBadge: View {
 
     var body: some View {
         if let source {
+            let tone = source == .none ? PinpointTheme.warning : PinpointTheme.success
             Text(label(source))
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(source == .none ? PinpointStyle.warning : PinpointStyle.success)
+                .foregroundStyle(tone)
                 .padding(.horizontal, 8)
                 .frame(height: 20)
-                .background((source == .none ? Color.orange : .green).opacity(0.14), in: .capsule)
+                .background(tone.opacity(0.11), in: .capsule)
+                .overlay {
+                    Capsule().strokeBorder(tone.opacity(0.22), lineWidth: 0.75)
+                }
         } else {
             ProgressView().controlSize(.small)
         }
@@ -252,12 +256,13 @@ private struct T3Section: View {
             LabeledContent("Command") {
                 Text("\(executable) --mcp")
                     .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .multilineTextAlignment(.trailing)
             }
             HStack {
                 Spacer()
-                Button(didCopy ? "Copied!" : "Copy MCP Config", systemImage: didCopy ? "checkmark" : "doc.on.doc", action: copy)
+                Button(didCopy ? "Copied" : "Copy MCP Config", systemImage: didCopy ? "checkmark" : "doc.on.doc", action: copy)
             }
         } header: {
             Text("T3 Code")
@@ -312,12 +317,17 @@ private struct StorageSection: View {
                     }
                     .labelsHidden()
                     .frame(width: 150)
-                    Text("\(Int(keyframes))").monospacedDigit().frame(width: 22, alignment: .trailing)
+                    Text("\(Int(keyframes))")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, alignment: .trailing)
                 }
             }
             LabeledContent("Used in ~/.pinpoint") {
                 if let diskUsage {
-                    Text(PinpointStyle.byteCount(diskUsage)).monospacedDigit()
+                    Text(PinpointTheme.byteCount(diskUsage))
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(.secondary)
                 } else {
                     ProgressView().controlSize(.small)
                 }
@@ -366,9 +376,9 @@ private struct StorageSection: View {
 private struct ShortcutsSection: View {
     var body: some View {
         Section("Shortcuts") {
-            LabeledContent("Start or end a session") { ShortcutBadge("⌘⇧R") }
-            LabeledContent("Pin an issue, during a session") { ShortcutBadge("⌘⇧P") }
-            LabeledContent("End and review, during a session") { ShortcutBadge("⌘⇧E") }
+            LabeledContent("Start or end a session") { KeycapPill("⌘⇧R") }
+            LabeledContent("Pin an issue, during a session") { KeycapPill("⌘⇧P") }
+            LabeledContent("End and review, during a session") { KeycapPill("⌘⇧E") }
         }
     }
 }
@@ -389,11 +399,15 @@ private struct PermissionStatusSection: View {
         LabeledContent(permission.label) {
             switch status {
             case .granted:
-                Label("Granted", systemImage: "checkmark.circle.fill").foregroundStyle(PinpointStyle.success)
+                Label("Granted", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(PinpointTheme.success)
             case .denied:
                 Button("Grant", action: grant).accessibilityLabel("Grant \(permission.label)")
             case .notDetermined:
-                Text("Asked on first dictation").foregroundStyle(.secondary)
+                Text("Asked on first dictation")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
             }
         }
     }
