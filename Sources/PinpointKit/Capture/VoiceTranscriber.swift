@@ -122,7 +122,10 @@ public final class VoiceTranscriber: VoiceTranscribing {
     /// recognizer revises its last words until the audio ends, so a dictation the pin owns is ended and its final
     /// result awaited, also when the user just stopped it. Live narration keeps running, since it outlives the pin.
     public func finishPendingSpeech() async {
-        if let whisper { return await whisper.flush(timeout: Self.tailTimeout) }
+        if let whisper {
+            await whisper.flush(timeout: Self.tailTimeout)
+            return
+        }
         guard !isContinuous, let task else { return }
         await finalResult.wait(upTo: Self.speechFlushTimeout) { [sink, request] in
             sink?.route(to: nil)

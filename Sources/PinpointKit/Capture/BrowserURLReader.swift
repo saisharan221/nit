@@ -168,11 +168,11 @@ enum AccessibilityURLReader {
         guard !isSecureInput(), !isExpired() else { return nil }
         if let url = window.values(["AXDocument"])["AXDocument"].flatMap(addressURL(fromValue:)) { return url }
 
-        var queue: [(node: Node, depth: Int)] = [(window, 0)]
+        var queue: [(node: Node, depth: Int, isInToolbar: Bool)] = [(window, 0, false)]
         var next = 0
         var addressBar: String?
         while next < queue.count, next < maxNodes, !isExpired() {
-            let (node, depth) = queue[next]
+            let (node, depth, isInToolbar) = queue[next]
             next += 1
             let values = node.values(BrowserField.attributes)
             let field = BrowserField(values)
@@ -184,12 +184,13 @@ enum AccessibilityURLReader {
                 continue
             }
             if field.isTextInput {
-                guard addressBar == nil, field.isAddressBar, !isExpired() else { continue }
+                guard addressBar == nil, field.isAddressBar(inToolbar: isInToolbar), !isExpired() else { continue }
                 addressBar = node.values([kAXValueAttribute])[kAXValueAttribute].flatMap(addressURL(fromValue:))
                 continue
             }
             guard depth < maxDepth, !isExpired() else { continue }
-            queue.append(contentsOf: node.children(limit: maxChildren).map { ($0, depth + 1) })
+            let holdsToolbarItems = isInToolbar || field.role == "AXToolbar"
+            queue.append(contentsOf: node.children(limit: maxChildren).map { ($0, depth + 1, holdsToolbarItems) })
         }
         return isSecureInput() ? nil : addressBar
     }
@@ -199,27 +200,38 @@ enum AccessibilityURLReader {
         static let attributes = [
             kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute,
         ]
-        private static let markers = ["address", "location", "url", "search"]
+        private static let addressBarIdentifiers: Set = [
+            "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", "OmniboxViewViews", "urlbar-input",
+        ]
+        /// Whole labels, since "Search bookmarks" and "Search history" are fields too.
+        private static let addressBarLabels: Set = [
+            "address and search bar", "address", "address bar", "location", "smart search field", "url",
+        ]
 
         let role: String?
         let subrole: String?
         let labels: [String]
+        let identifier: String?
 
         init(_ values: [String: Any]) {
             role = values[kAXRoleAttribute] as? String
             subrole = values[kAXSubroleAttribute] as? String
-            labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute].compactMap { values[$0] as? String }
+            labels = [kAXTitleAttribute, kAXDescriptionAttribute].compactMap { values[$0] as? String }
+            identifier = values[kAXIdentifierAttribute] as? String
         }
 
         var isTextInput: Bool { ["AXTextField", "AXComboBox", "AXSecureTextField", "AXTextArea"].contains(role ?? "") }
 
-        /// Only a field that says it is the address bar, never one that might hold a secret.
-        var isAddressBar: Bool {
+        /// Only a field known to be the address bar, never one that might hold a secret. When in doubt, it isn't.
+        func isAddressBar(inToolbar: Bool) -> Bool {
             guard role == "AXTextField" || role == "AXComboBox",
-                  !SecretRedactor.isSensitiveField(role: role, subrole: subrole, title: labels.joined(separator: " "))
+                  !SecretRedactor.isSensitiveField(
+                      role: role, subrole: subrole, title: (labels + [identifier ?? ""]).joined(separator: " ")
+                  )
             else { return false }
-            return subrole == "AXSearchField" || labels.contains { label in
-                Self.markers.contains { label.localizedCaseInsensitiveContains($0) }
+            if let identifier, Self.addressBarIdentifiers.contains(identifier) { return true }
+            return inToolbar && labels.contains {
+                Self.addressBarLabels.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             }
         }
     }

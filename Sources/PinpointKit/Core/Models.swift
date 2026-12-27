@@ -438,7 +438,7 @@ public struct HotKeyBindings: Codable, Equatable, Sendable {
     public var toggleSession = commandShift(kVK_ANSI_R, "R")
     public var pinIssue = commandShift(kVK_ANSI_P, "P")
     public var endSession = commandShift(kVK_ANSI_E, "E")
-    public var toggleVoice = commandShift(kVK_ANSI_V, "V")
+    public var toggleVoice = commandShift(kVK_ANSI_M, "M")
 
     public init() {}
 

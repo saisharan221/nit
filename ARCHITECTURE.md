@@ -50,7 +50,7 @@ Sources/Pinpoint/
     ScreenCapturer.swift        # ScreenCaptureKit SCScreenshotManager (off-main encode, annotate, crop)
     EventTracker.swift          # Global click/app-switch tracker + AX element label + ring buffer (60 events)
     BrowserURLReader.swift      # Page URL via AppleScript, else Accessibility (never fields inside a page; off during Secure Input)
-    HotKeyManager.swift         # Carbon RegisterEventHotKey, user-configurable (defaults ⌘⇧R, ⌘⇧P, ⌘⇧E, ⌘⇧V)
+    HotKeyManager.swift         # Carbon RegisterEventHotKey, user-configurable (defaults ⌘⇧R, ⌘⇧P, ⌘⇧E, ⌘⇧M)
     VoiceTranscriber.swift      # Native Apple SFSpeechRecognizer dictation + continuous HUD narration
     VoiceFeedbackStructurer.swift # Dictation -> title / note / expected behavior, plain text rules
   UI/                           # Wave 2B (Craft macOS UI)
@@ -102,7 +102,7 @@ scripts/
   3. `pinpoint_get_session` (sessionId: String, includeImages: Bool = true) — fetches a specific session by ID.
 - **Built-in CLI mode:** `Pinpoint --latest` prints the latest session's `bundle.md` to stdout; `Pinpoint --list` prints recent sessions as JSON.
 - **`Copy Brief`** in the Review window copies the clean Markdown brief (with absolute image paths) straight to the clipboard for pasting into any AI chat.
-- **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Cursor, Codex, Windsurf, VS Code or Gemini CLI. It changes only the `pinpoint` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. A config it can't read is never written.
+- **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Cursor, Codex, Windsurf, VS Code or Gemini CLI. It changes only the `pinpoint` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. A config it can't read is never written, and a `pinpoint` entry some other server owns is never changed or removed.
 
 ## 7. Linear Ticket Strategy
 - Team key is empty by default: a workspace with one team is picked automatically, otherwise shipping asks for a team key and lists the choices.

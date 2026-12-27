@@ -543,7 +543,7 @@ public final class SessionController: ObservableObject {
                 onSaveSettings: { [weak self] in try self?.applySettings($0) },
                 onRecordingShortcut: { [weak self] isRecording in
                     self?.isRecordingShortcut = isRecording
-                    _ = self?.applyHotKeys()
+                    self?.applyHotKeys()
                 },
                 onSaveLinearKey: { key in
                     try await Task.detached { try KeychainHelper.saveLinearAPIKey(key) }.value
@@ -570,18 +570,32 @@ public final class SessionController: ObservableObject {
         )
     }
 
-    private func applySettings(_ settings: PinpointSettings) throws {
+    /// A shortcut macOS refuses is never saved: the previous ones stay, everything else is kept, and this throws.
+    func applySettings(_ settings: PinpointSettings) throws {
         var settings = settings
+        let refused = refusedShortcuts(in: settings.hotKeys)
+        if !refused.isEmpty { settings.hotKeys = shortcuts }
         // Changed by the model's own Download and Remove, which the window's copy doesn't see.
         settings.whisperModelRemoved = whisperModel.isRemovedByUser
         try settingsStore.save(settings)
         whisperModel.select(settings.whisperModel)
         Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
+        guard refused.isEmpty else { throw PinpointError.shortcutsTaken(refused) }
         guard settings.hotKeys != shortcuts else { return }
         shortcuts = settings.hotKeys
         hud.shortcuts = shortcuts
-        let refused = applyHotKeys()
-        guard refused.isEmpty else { throw PinpointError.shortcutsTaken(refused) }
+        applyHotKeys()
+    }
+
+    /// Registers changed shortcuts for a moment to learn which ones macOS refuses, for display. Includes those that
+    /// only apply during a session, which would otherwise fail once it starts.
+    private func refusedShortcuts(in bindings: HotKeyBindings) -> [String] {
+        let changed = HotKeyAction.allCases.filter { !bindings[$0].matches(shortcuts[$0]) }
+        guard !changed.isEmpty else { return [] }
+        let wanted = activeHotKeys.union(changed).map { ($0, bindings[$0]) }
+        let refused = hotKeys.register(Dictionary(uniqueKeysWithValues: wanted)).intersection(changed)
+        applyHotKeys()
+        return refused.map { bindings[$0].displayString }.sorted()
     }
 
     // MARK: Helpers
@@ -601,6 +615,7 @@ public final class SessionController: ObservableObject {
     }
 
     /// Returns the shortcuts macOS refused, for display.
+    @discardableResult
     private func applyHotKeys() -> [String] {
         guard !isRecordingShortcut else {
             hotKeys.unregisterAll()

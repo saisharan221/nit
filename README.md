@@ -20,7 +20,7 @@ of sending audio to Apple. Local builds are ad-hoc signed, so macOS may ask for 
 | `⌘⇧R` | Start or end a session |
 | `⌘⇧P` | Freeze the screen, drag one or more numbered boxes, type or dictate a note |
 | `⌘⇧E` | End the session and review every pin |
-| `⌘⇧V` | Turn Live Voice on or off |
+| `⌘⇧M` | Turn Live Voice on or off |
 
 Change any of them in **Settings → Shortcuts**. All but the first belong to Pinpoint only while a session is live; when
 idle, use **Quick Pin** in the menubar.

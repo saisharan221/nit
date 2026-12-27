@@ -147,7 +147,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 
     @Test func updatesAnotherCopyKeepingItsOtherSettings() throws {
         try withHome { home in
-            try home.write(#"{"mcpServers": {"pinpoint": {"args": [], "command": "/old/Pinpoint", "env": {"A": "1"}}}}"#, to: .cursor)
+            try home.write(#"{"mcpServers": {"pinpoint": {"args": ["--mcp"], "command": "/old/Pinpoint", "env": {"A": "1"}}}}"#, to: .cursor)
             #expect(home.connector().status(of: .cursor) == .needsUpdate)
             try home.connector().connect(.cursor)
             #expect(home.connector().status(of: .cursor) == .connected)
@@ -156,7 +156,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
         }
     }
 
-    @Test(arguments: ["{\"mcpServers\": ", "[1, 2]", "{\"mcpServers\": []}", "{\"mcpServers\": {\"pinpoint\": 1}}", "not json"])
+    @Test(arguments: ["{\"mcpServers\": ", "[1, 2]", "{\"mcpServers\": []}", "not json"])
     func leavesFilesItCannotReadAlone(_ text: String) throws {
         try withHome { home in
             try home.write(text, to: .claudeDesktop)
@@ -244,7 +244,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             try home.write("""
                 [mcp_servers."pinpoint"]
                 args = [
-                  "--old",
+                  "--mcp",
                 ]
                 command = '/old/Pinpoint'
                 startup_timeout_sec = 20
@@ -262,7 +262,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             let updated = try home.text(.codex)
             #expect(home.connector().status(of: .codex) == .connected)
             #expect(updated.contains("startup_timeout_sec = 20"))
-            #expect(!updated.contains("--old"))
+            #expect(!updated.contains("/old/"))
             try home.connector().disconnect(.codex)
             let left = try home.text(.codex)
             #expect(!left.contains("pinpoint"))
@@ -292,6 +292,75 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             try connector.connect(.codex)
             #expect(connector.status(of: .codex) == .connected)
         }
+    }
+}
+
+/// Servers that share the name `pinpoint` but belong to someone else.
+@Suite struct AgentConflictTests {
+    private static let mixed = #""command": "/Applications/Pinpoint.app/Contents/MacOS/Pinpoint", "args": ["--mcp"]"#
+
+    @Test(arguments: [
+        (AgentApp.cursor, #"{"mcpServers": {"pinpoint": {"command": "npx", "args": ["-y", "pinpoint-mcp"]}}}"#),
+        (.codex, "[mcp_servers.pinpoint]\nurl = \"https://pinpoint.example.com/mcp\"\n"),
+        (.vsCode, #"{"servers": {"pinpoint": {"type": "http", "url": "https://pinpoint.example.com/mcp"}}}"#),
+        // Pinpoint's own command doesn't make up for a remote transport, or for other arguments.
+        (.cursor, #"{"mcpServers": {"pinpoint": {"url": "https://a.example.com", \#(mixed)}}}"#),
+        (.windsurf, #"{"mcpServers": {"pinpoint": {"serverUrl": "https://a.example.com", \#(mixed)}}}"#),
+        (.geminiCLI, #"{"mcpServers": {"pinpoint": {"httpUrl": "https://a.example.com", \#(mixed)}}}"#),
+        (.vsCode, #"{"servers": {"pinpoint": {"type": "sse", \#(mixed)}}}"#),
+        (.codex, "[mcp_servers.pinpoint]\ncommand = \"\(Home.executable)\"\nargs = [\"--mcp\"]\nurl = \"https://a.example.com\"\n"),
+        (.cursor, #"{"mcpServers": {"pinpoint": {"command": "/opt/Pinpoint", "args": ["--serve"]}}}"#),
+        (.claudeDesktop, #"{"mcpServers": {"pinpoint": 1}}"#),
+    ])
+    func neverTouchesSomeoneElsesServer(_ app: AgentApp, _ text: String) throws {
+        try withHome { home in
+            try home.makeFolder(".claude")
+            try home.write(text, to: app)
+            let connector = home.connector()
+            #expect(connector.status(of: app) == .conflict)
+            #expect(throws: AgentConnectorError.conflict(app: app.name)) { try connector.connect(app) }
+            #expect(try home.text(app) == text)
+            #expect(throws: AgentConnectorError.conflict(app: app.name)) { try connector.disconnect(app) }
+            #expect(try home.text(app) == text)
+            #expect(!home.exists(".claude/skills"))
+        }
+    }
+
+    /// Settings still shows Connected when the entry was replaced a moment ago.
+    @Test func disconnectChecksAgainWhoOwnsTheEntry() throws {
+        try withHome { home in
+            try home.makeFolder(".cursor")
+            let connector = home.connector()
+            try connector.connect(.cursor)
+            #expect(connector.status(of: .cursor) == .connected)
+            let replaced = #"{"mcpServers": {"pinpoint": {"command": "npx", "args": ["--mcp"]}}}"#
+            try home.write(replaced, to: .cursor)
+            #expect(throws: AgentConnectorError.conflict(app: "Cursor")) { try connector.disconnect(.cursor) }
+            #expect(try home.text(.cursor) == replaced)
+        }
+    }
+
+    @Test func recognizesItsOwnStdioEntry() throws {
+        try withHome { home in
+            try home.write(#"{"servers": {"pinpoint": {"type": "stdio", \#(Self.mixed)}}}"#, to: .vsCode)
+            #expect(home.connector().status(of: .vsCode) == .connected)
+            try home.connector().disconnect(.vsCode)
+            #expect(home.connector().status(of: .vsCode) == .available)
+        }
+    }
+
+    @MainActor
+    @Test func settingsReadsConfigsOnlyWhenAsked() async throws {
+        let home = try Home()
+        defer { home.remove() }
+        try home.makeFolder(".cursor")
+        try home.connector().connect(.cursor)
+        let connections = AgentConnections(connector: home.connector())
+        #expect(connections.statuses.isEmpty)
+        connections.refresh()
+        #expect(connections.statuses.isEmpty)
+        for _ in 0..<2000 where connections.isBusy { try await Task.sleep(for: .milliseconds(2)) }
+        #expect(connections.statuses[.cursor] == .connected)
     }
 }
 

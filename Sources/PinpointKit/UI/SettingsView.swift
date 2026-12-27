@@ -100,6 +100,7 @@ public struct SettingsView: View {
     @State private var section: SettingsSection
     @State private var keyStatus: LinearKeyStatus?
     @State private var saveError: String?
+    @State private var isRestoringShortcuts = false
     @StateObject private var connections: AgentConnections
     @ObservedObject private var permissions: PermissionsManager
     @ObservedObject private var voiceModel: WhisperModelManager
@@ -163,15 +164,23 @@ public struct SettingsView: View {
                 .background(PinpointTheme.canvas)
             }
         }
-        .onChange(of: settings) { _, settings in
+        .onChange(of: settings) { old, new in
+            // Putting refused shortcuts back isn't a change to save, and the reason stays on screen.
+            if isRestoringShortcuts { return isRestoringShortcuts = false }
             do {
-                try actions.onSaveSettings(settings)
+                try actions.onSaveSettings(new)
                 saveError = nil
             } catch {
                 saveError = error.localizedDescription
+                guard case PinpointError.shortcutsTaken = error else { return }
+                isRestoringShortcuts = true
+                settings.hotKeys = old.hotKeys
             }
         }
-        .task { keyStatus = await actions.onResolveKeyStatus() }
+        .task {
+            connections.refresh()
+            keyStatus = await actions.onResolveKeyStatus()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
             connections.refresh()
@@ -193,6 +202,7 @@ public struct SettingsView: View {
     private func status(of section: SettingsSection) -> String {
         switch section {
         case .aiApps:
+            if connections.statuses.isEmpty { return "Checking" }
             let count = connections.connectedCount
             return count == 0 ? "None connected" : "\(count) connected"
         case .shortcuts:
@@ -365,6 +375,7 @@ private struct FieldChrome: ViewModifier {
 /// Which AI apps are here and connected. Reads and writes their settings off the main thread.
 @MainActor
 final class AgentConnections: ObservableObject {
+    /// Empty until the first `refresh()`.
     @Published private(set) var statuses: [AgentApp: AgentConnectionStatus] = [:]
     @Published private(set) var isBusy = false
     @Published private(set) var errorMessage: String?
@@ -375,7 +386,6 @@ final class AgentConnections: ObservableObject {
 
     init(connector: AgentConnector) {
         self.connector = connector
-        statuses = Self.statuses(connector)
     }
 
     var connectedCount: Int { statuses.values.count { $0 == .connected } }
@@ -457,14 +467,19 @@ private struct AIAppsSettings: View {
     }
 
     private func row(_ app: AgentApp) -> some View {
-        let status = connections.statuses[app] ?? .notInstalled
-        return HStack(spacing: 12) {
+        HStack(spacing: 12) {
             AppIcon(bundleURL: connections.connector.bundleURL(for: app))
             Text(app.name).fontWeight(.medium)
             Spacer(minLength: 0)
-            switch status {
+            switch connections.statuses[app] {
+            case nil:
+                EmptyView()
             case .notInstalled:
                 Note("Not installed").padding(.trailing, 12)
+            case .conflict:
+                Note("Another MCP server named pinpoint already exists")
+                    .multilineTextAlignment(.trailing)
+                    .padding(.trailing, 12)
             case .available:
                 SettingsButton("Connect", app == .claudeDesktop ? .strong : .quiet) { connections.connect(app) }
                     .accessibilityLabel("Connect \(app.name)")

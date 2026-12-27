@@ -21,9 +21,9 @@ private func isRejected(_ capture: HotKeyCapture, mentioning text: String) -> Bo
 @Suite struct ShortcutTests {
     private static let optionK = HotKeyBinding(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(optionKey), key: "K")
 
-    @Test func defaultsMatchTheOriginalShortcuts() {
+    @Test func defaultShortcuts() {
         let bindings = HotKeyBindings()
-        #expect(HotKeyAction.allCases.map { bindings[$0].displayString } == ["⌘⇧R", "⌘⇧P", "⌘⇧E", "⌘⇧V"])
+        #expect(HotKeyAction.allCases.map { bindings[$0].displayString } == ["⌘⇧R", "⌘⇧P", "⌘⇧E", "⌘⇧M"])
         #expect(bindings.customizedCount == 0)
     }
 
@@ -86,6 +86,51 @@ private func isRejected(_ capture: HotKeyCapture, mentioning text: String) -> Bo
         recorder.stop()
         #expect(states == [true, false])
         #expect(captured == [Self.optionK])
+    }
+
+    /// Held by another registration, as when another app got there first.
+    @MainActor
+    @Test func aRefusedShortcutIsRolledBackAndNeverSaved() throws {
+        func binding(_ keyCode: Int, _ key: String) -> HotKeyBinding {
+            HotKeyBinding(keyCode: UInt32(keyCode), modifiers: UInt32(controlKey | optionKey | shiftKey | cmdKey), key: key)
+        }
+        let suite = "pinpoint.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let base = FileManager.default.temporaryDirectory.appending(path: suite)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let settingsStore = SettingsStore(defaults: defaults)
+        var settings = PinpointSettings()
+        settings.hotKeys[.toggleSession] = binding(kVK_F17, "F17")
+        try settingsStore.save(settings)
+        let controller = SessionController(store: SessionStore(baseURL: base), settingsStore: settingsStore)
+
+        let taken = binding(kVK_F18, "F18")
+        let other = HotKeyManager()
+        defer { other.unregisterAll() }
+        try #require(other.register([.pinIssue: taken]).isEmpty)
+
+        // The second applies only during a session, and is still tried now.
+        for action in [HotKeyAction.toggleSession, .toggleVoice] {
+            var changed = settings
+            changed.hotKeys[action] = taken
+            changed.linearTeamKey = action.label
+            #expect { try controller.applySettings(changed) } throws: { error in
+                error.localizedDescription.contains(taken.displayString)
+            }
+            #expect(controller.shortcuts == settings.hotKeys)
+            #expect(settingsStore.load().hotKeys == settings.hotKeys)
+            // The rest of the change is kept.
+            #expect(settingsStore.load().linearTeamKey == action.label)
+        }
+        // The previous shortcut is registered again, so nobody else can take it.
+        #expect(HotKeyManager().register([.toggleSession: settings.hotKeys.toggleSession]) == [.toggleSession])
+
+        other.unregisterAll()
+        settings.hotKeys[.toggleVoice] = taken
+        try controller.applySettings(settings)
+        #expect(controller.shortcuts == settings.hotKeys)
+        #expect(settingsStore.load().hotKeys == settings.hotKeys)
     }
 
     /// Unlikely combinations, so the test can't take a shortcut someone is using.

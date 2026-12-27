@@ -217,21 +217,20 @@ public final class WhisperModelManager: ObservableObject {
     }
 
     nonisolated static func deleteFiles(of variant: WhisperModelVariant, in baseURL: URL) throws {
-        let folders = [
-            modelFolder(variant, in: baseURL),
-            tokenizerFolder(variant, in: baseURL),
-            downloadCacheFolder(variant, in: baseURL),
-        ]
-        for folder in folders where FileManager.default.fileExists(atPath: folder.path) {
+        for folder in folders(of: variant, in: baseURL) where FileManager.default.fileExists(atPath: folder.path) {
             try FileManager.default.removeItem(at: folder)
         }
     }
 
-    /// A model that won't load no longer counts as downloaded, and its tokenizer is fetched again, so Try Again
-    /// repairs it instead of failing the same way.
+    private nonisolated static func folders(of variant: WhisperModelVariant, in baseURL: URL) -> [URL] {
+        [modelFolder(variant, in: baseURL), tokenizerFolder(variant, in: baseURL), downloadCacheFolder(variant, in: baseURL)]
+    }
+
+    /// Deletes a model that won't load, so Retry downloads it from scratch instead of failing the same way. The marker
+    /// goes first: if a folder can't be deleted, the model still doesn't count as downloaded.
     nonisolated static func invalidate(_ variant: WhisperModelVariant, in baseURL: URL) {
-        try? FileManager.default.removeItem(at: modelFolder(variant, in: baseURL).appendingPathComponent(completeMarker))
-        try? FileManager.default.removeItem(at: tokenizerFolder(variant, in: baseURL))
+        let marker = modelFolder(variant, in: baseURL).appendingPathComponent(completeMarker)
+        for url in [marker] + folders(of: variant, in: baseURL) { try? FileManager.default.removeItem(at: url) }
     }
 
     /// The Hub client falls back to its own resource bundle when the tokenizer config is missing or doesn't name its
@@ -397,7 +396,7 @@ final class WhisperRunner: WhisperTranscribing, @unchecked Sendable {
 
 /// Runs one job at a time and keeps at most one waiting. A newer request replaces the waiting one, which gets nil,
 /// so audio from a pin that is already gone never queues ahead of the current recording. Cancelling a caller's task
-/// withdraws its request, or cancels its job if it is running.
+/// hands back nil at once and withdraws its request, or cancels its job if it is running.
 final class DecodeScheduler<Output: Sendable>: @unchecked Sendable {
     typealias Job = @Sendable ([Float]) async -> Output?
 
@@ -439,16 +438,20 @@ final class DecodeScheduler<Output: Sendable>: @unchecked Sendable {
                 replaced.map(Self.reject)
             }
         } onCancel: {
-            let withdrawn: Request? = lock.withLock {
+            // Taken under the lock, so a job finishing right now can't answer the caller a second time.
+            let caller: CheckedContinuation<Output?, Never>? = lock.withLock {
                 request.isCancelled = true
                 if waiting === request {
                     waiting = nil
-                    return request
+                } else if running?.request === request {
+                    running?.task.cancel()
+                } else {
+                    return nil
                 }
-                if running?.request === request { running?.task.cancel() }
-                return nil
+                defer { request.continuation = nil }
+                return request.continuation
             }
-            withdrawn.map(Self.reject)
+            caller?.resume(returning: nil)
         }
     }
 
@@ -639,16 +642,18 @@ final class WhisperLiveTranscription {
         segmentStart = end
     }
 
-    /// Decodes whatever hasn't been, giving up after `timeout`. Keeps listening.
-    func flush(timeout: Duration) async {
+    /// Decodes whatever hasn't been, giving up after `timeout`. Keeps listening. Returns whether it got to the end.
+    @discardableResult
+    func flush(timeout: Duration) async -> Bool {
         await Self.wait(for: enqueue(force: true), upTo: timeout)
     }
 
-    /// Stops the periodic decode and reads the tail.
+    /// Stops the periodic decode and reads the tail. Past `timeout` the tail is given up for good, so it neither shows
+    /// up late nor holds up the next recording.
     func finish(timeout: Duration) async {
         loop?.cancel()
         loop = nil
-        await flush(timeout: timeout)
+        if await !flush(timeout: timeout) { cancel() }
     }
 
     /// Stops listening and cancels every decode, queued or running.
@@ -704,18 +709,21 @@ final class WhisperLiveTranscription {
         deliver(.open(plan.open))
     }
 
-    private static func wait(for task: Task<Void, Never>, upTo timeout: Duration) async {
-        let (done, continuation) = AsyncStream.makeStream(of: Void.self)
-        let waiter = Task {
+    /// Returns whether `task` finished in time.
+    private static func wait(for task: Task<Void, Never>, upTo timeout: Duration) async -> Bool {
+        let (result, continuation) = AsyncStream.makeStream(of: Bool.self)
+        Task {
             await task.value
+            continuation.yield(true)
             continuation.finish()
         }
         let timer = Task {
             try? await Task.sleep(for: timeout)
+            continuation.yield(false)
             continuation.finish()
         }
-        for await _ in done {}
-        waiter.cancel()
-        timer.cancel()
+        defer { timer.cancel() }
+        for await finished in result { return finished }
+        return false
     }
 }

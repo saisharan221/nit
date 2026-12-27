@@ -77,12 +77,15 @@ public enum AgentConnectionStatus: Equatable, Sendable {
     /// Connected to a copy of Pinpoint somewhere else.
     case needsUpdate
     case connected
+    /// Someone else's server has the name `pinpoint`. It is never changed or removed.
+    case conflict
 }
 
 public enum AgentConnectorError: LocalizedError, Equatable {
     /// The file isn't in a form Pinpoint can edit safely, so it was left alone.
     case unreadableConfig(app: String, path: String)
     case busyConfig(app: String)
+    case conflict(app: String)
     case writeFailed(path: String)
 
     public var errorDescription: String? {
@@ -90,6 +93,8 @@ public enum AgentConnectorError: LocalizedError, Equatable {
         case .unreadableConfig(let app, let path):
             "\(app)’s settings couldn’t be edited safely, so nothing was changed. Check \(path)."
         case .busyConfig(let app): "\(app) keeps changing its settings. Quit it and try again."
+        case .conflict(let app):
+            "Another MCP server named pinpoint already exists in \(app)’s settings, so nothing was changed."
         case .writeFailed(let path): "Couldn’t save \(path)."
         }
     }
@@ -137,7 +142,14 @@ public struct AgentConnector: Sendable {
         let isInstalled = app.traces.contains { Self.exists(homeURL.appending(path: $0)) } || bundleURL(for: app) != nil
         guard isInstalled else { return .notInstalled }
         guard let text = try? Self.read(configURL(for: app)), let entry = try? app.entry(in: text) else { return .available }
+        guard isOwn(entry) else { return .conflict }
         return entry == server ? .connected : .needsUpdate
+    }
+
+    /// Whether some copy of Pinpoint wrote the entry, rather than another server that happens to share its name.
+    private func isOwn(_ entry: ServerEntry) -> Bool {
+        !entry.isRemote && entry.arguments == Self.arguments
+            && (entry.command == executablePath || entry.command.split(separator: "/").last == "Pinpoint")
     }
 
     /// Also teaches agents when to use Pinpoint, through a small skill.
@@ -154,7 +166,8 @@ public struct AgentConnector: Sendable {
 
     private var server: ServerEntry { ServerEntry(command: executablePath, arguments: Self.arguments) }
 
-    /// Apps rewrite these files while running, so the edit starts over if the file changed underneath it.
+    /// Apps rewrite these files while running, so the edit starts over, ownership check included, if the file changed
+    /// underneath it.
     private func update(_ app: AgentApp, _ change: ConfigChange) throws {
         let url = configURL(for: app).resolvingSymlinksInPath()
         for _ in 0..<3 {
@@ -164,6 +177,7 @@ public struct AgentConnector: Sendable {
             let edited: String
             do {
                 guard let text = String(data: original ?? Data(), encoding: .utf8) else { throw ConfigSyntaxError() }
+                if let existing = try app.entry(in: text), !isOwn(existing) { throw AgentConnectorError.conflict(app: app.name) }
                 edited = try app.edit(text, change)
                 guard try app.entry(in: edited) == (change == .disconnect ? nil : server) else { throw ConfigSyntaxError() }
             } catch is ConfigSyntaxError {
@@ -266,8 +280,13 @@ public struct AgentConnector: Sendable {
 }
 
 struct ServerEntry: Equatable {
+    /// Keys that point at a server over the network, under each app's own name for it.
+    static let remoteKeys = ["url", "serverUrl", "httpUrl"]
+
     var command: String
     var arguments: [String]
+    /// Has a URL or a transport other than stdio, even if it names a command too.
+    var isRemote = false
 }
 
 enum ConfigChange: Equatable {
@@ -288,7 +307,9 @@ enum JSONServerEditor {
         let values = server as? [String: Any]
         return ServerEntry(
             command: values?["command"] as? String ?? "",
-            arguments: values?["args"] as? [String] ?? []
+            arguments: values?["args"] as? [String] ?? [],
+            isRemote: ServerEntry.remoteKeys.contains { values?[$0] != nil }
+                || values?["type"].map { $0 as? String != "stdio" } ?? false
         )
     }
 
@@ -578,10 +599,12 @@ enum TOMLServerEditor {
         guard document.tables.contains(where: { $0.path.starts(with: table) }) else { return nil }
         let values = document.tables.first { $0.path == table }?.statements ?? []
         func value(_ key: String) -> String? { values.first { $0.key == [key] }?.value }
-        let arguments = value("args").map { $0.filter { !$0.isWhitespace } }
+        let arguments = value("args").map { $0.filter { !$0.isWhitespace }.replacing(",]", with: "]") }
         return ServerEntry(
             command: value("command").flatMap(string) ?? "",
-            arguments: arguments == rendered(AgentConnector.arguments) || arguments == "['--mcp']" ? AgentConnector.arguments : []
+            arguments: arguments == rendered(AgentConnector.arguments) || arguments == "['--mcp']" ? AgentConnector.arguments : [],
+            isRemote: ServerEntry.remoteKeys.contains { value($0) != nil }
+                || value("type").map { string($0) != "stdio" } ?? false
         )
     }
 

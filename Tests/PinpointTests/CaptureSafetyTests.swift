@@ -61,8 +61,9 @@ private func address(_ window: FakeNode, secureInput: Bool = false, expiresAfter
         let bar = FakeNode("AXTextField", ["AXDescription": "Address and search bar", "AXValue": "typed.example.com/x"])
         let page = FakeNode("AXWebArea", ["AXURL": try #require(URL(string: "https://page.example.com/a"))])
         #expect(address(FakeNode("AXWindow", ["AXDocument": "https://doc.example.com"], [bar, page])) == "https://doc.example.com")
-        #expect(address(FakeNode("AXWindow", [:], [bar, page])) == "https://page.example.com/a")
-        #expect(address(FakeNode("AXWindow", [:], [bar, FakeNode("AXWebArea")])) == "https://typed.example.com/x")
+        let toolbar = FakeNode("AXToolbar", [:], [FakeNode("AXGroup", [:], [bar])])
+        #expect(address(FakeNode("AXWindow", [:], [toolbar, page])) == "https://page.example.com/a")
+        #expect(address(FakeNode("AXWindow", [:], [toolbar, FakeNode("AXWebArea")])) == "https://typed.example.com/x")
     }
 
     @Test func addressBarIsSanitizedBeforeItIsStored() throws {
@@ -79,10 +80,29 @@ private func address(_ window: FakeNode, secureInput: Bool = false, expiresAfter
             FakeNode("AXTextField", ["AXValue": "d.example.com", "AXTitle": "Search password"]),
             FakeNode("AXTextArea", ["AXValue": "e.example.com", "AXTitle": "Address"]),
         ]
-        #expect(address(FakeNode("AXWindow", [:], fields)) == nil)
+        #expect(address(FakeNode("AXWindow", [:], [FakeNode("AXToolbar", [:], fields)])) == nil)
         #expect(fields.allSatisfy { !$0.reads.contains("AXValue") })
-        let search = FakeNode("AXTextField", ["AXValue": "f.example.com", "AXSubrole": "AXSearchField"])
-        #expect(address(FakeNode("AXWindow", [:], [search])) == "https://f.example.com")
+    }
+
+    /// Someone looking for `private.example.com` in their history isn't on that page.
+    @Test(arguments: ["Search bookmarks", "Search history", "Search tabs", "Find", "Search", ""])
+    func ignoresTheBrowsersOwnSearchFields(_ label: String) {
+        for container in ["AXGroup", "AXToolbar"] {
+            for name in ["AXTitle", "AXDescription", "AXIdentifier"] {
+                let field = FakeNode("AXTextField", [name: label, "AXValue": "private.example.com", "AXSubrole": "AXSearchField"])
+                #expect(address(FakeNode("AXWindow", [:], [FakeNode(container, [:], [field])])) == nil)
+                #expect(!field.reads.contains("AXValue"))
+            }
+        }
+    }
+
+    @Test func acceptsAnAddressBarByItsToolbarOrItsIdentifier() {
+        let labelled = FakeNode("AXTextField", ["AXDescription": "Address and search bar", "AXValue": "a.example.com"])
+        #expect(address(FakeNode("AXWindow", [:], [FakeNode("AXToolbar", [:], [labelled])])) == "https://a.example.com")
+        // The same label elsewhere, say in a contact form of the browser's own, proves nothing.
+        #expect(address(FakeNode("AXWindow", [:], [FakeNode("AXGroup", [:], [labelled])])) == nil)
+        let known = FakeNode("AXTextField", ["AXIdentifier": "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD", "AXValue": "b.example.com"])
+        #expect(address(FakeNode("AXWindow", [:], [known])) == "https://b.example.com")
     }
 
     @Test func boundsChildrenAndStopsWhenTimeIsUp() {
@@ -240,13 +260,20 @@ private final class SlowDecoder: WhisperTranscribing, @unchecked Sendable {
     private let lock = NSLock()
     private var gate: CheckedContinuation<Void, Never>?
     private var decoded = 0
+    private var cancelled = 0
 
+    /// Decodes that were told to stop before they answered.
+    var cancelledCount: Int { lock.withLock { cancelled } }
     var isDecoding: Bool { lock.withLock { gate != nil } }
     var count: Int { lock.withLock { decoded } }
 
     func transcribe(_ samples: [Float], isCurrent: @escaping @Sendable () -> Bool) async -> WhisperDecode? {
         lock.withLock { decoded += 1 }
-        await withCheckedContinuation { continuation in lock.withLock { gate = continuation } }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in lock.withLock { gate = continuation } }
+        } onCancel: {
+            lock.withLock { cancelled += 1 }
+        }
         return WhisperDecode(segments: [.init(start: 0, text: " Old words.")])
     }
 
@@ -276,7 +303,7 @@ private let speech = (0..<AudioBufferStore.sampleRate).map { 0.2 * sin(Float($0)
         let (decoder, heard) = (SlowDecoder(), Heard())
         let live = make(decoder, heard)
         live.store.append(speech)
-        let flush = Task { await live.flush(timeout: .seconds(5)) }
+        let flush = Task { _ = await live.flush(timeout: .seconds(5)) }
         await waitUntil { decoder.isDecoding }
         live.store.append(speech)
         live.discard()
@@ -294,7 +321,7 @@ private let speech = (0..<AudioBufferStore.sampleRate).map { 0.2 * sin(Float($0)
         let (decoder, heard) = (SlowDecoder(), Heard())
         let live = make(decoder, heard)
         live.store.append(speech)
-        let flush = Task { await live.flush(timeout: .seconds(5)) }
+        let flush = Task { _ = await live.flush(timeout: .seconds(5)) }
         await waitUntil { decoder.isDecoding }
         live.cancel()
         decoder.answer()
@@ -302,11 +329,37 @@ private let speech = (0..<AudioBufferStore.sampleRate).map { 0.2 * sin(Float($0)
         #expect(heard.texts.isEmpty)
     }
 
+    @Test func finishingCancelsADecodeThatTakesTooLong() async {
+        let (decoder, heard) = (SlowDecoder(), Heard())
+        let live = make(decoder, heard)
+        live.store.append(speech)
+        await live.finish(timeout: .milliseconds(25))
+        await waitUntil { decoder.isDecoding }
+        #expect(decoder.cancelledCount == 1)
+        // Answers anyway, as a decode that ignores cancellation would.
+        decoder.answer()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(heard.texts.isEmpty)
+    }
+
+    /// Only the last read of a recording is given up; a save during narration keeps listening.
+    @Test func aSlowSaveDoesNotCancelNarration() async {
+        let (decoder, heard) = (SlowDecoder(), Heard())
+        let live = make(decoder, heard)
+        live.store.append(speech)
+        #expect(await !live.flush(timeout: .milliseconds(25)))
+        await waitUntil { decoder.isDecoding }
+        decoder.answer()
+        await waitUntil { !heard.texts.isEmpty }
+        #expect(decoder.cancelledCount == 0)
+        #expect(heard.texts == ["Old words."])
+    }
+
     @Test func wordsReachTheTranscriptOtherwise() async {
         let (decoder, heard) = (SlowDecoder(), Heard())
         let live = make(decoder, heard)
         live.store.append(speech)
-        let flush = Task { await live.flush(timeout: .seconds(5)) }
+        let flush = Task { _ = await live.flush(timeout: .seconds(5)) }
         await waitUntil { decoder.isDecoding }
         decoder.answer()
         await flush.value
@@ -356,6 +409,19 @@ private final class JobLog: @unchecked Sendable {
         #expect(await scheduler.run([4], isCurrent: { false }) == nil)
         #expect(log.ran == [1, 3])
     }
+
+    @Test func cancellingARunningJobFreesItsCallerAtOnce() async {
+        let log = JobLog()
+        let scheduler = DecodeScheduler<Float> { await log.run($0) }
+        let first = Task { await scheduler.run([1], isCurrent: { true }) }
+        await waitUntil { log.isBlocked }
+        first.cancel()
+        #expect(await first.value == nil)
+        #expect(log.isBlocked)
+        let next = Task { await scheduler.run([2], isCurrent: { true }) }
+        log.release()
+        #expect(await next.value == 2)
+    }
 }
 
 @Suite struct AudioRingTests {
@@ -380,8 +446,11 @@ private enum ModelFailure: Error { case broken }
 private final class Attempts: @unchecked Sendable {
     private let lock = NSLock()
     private var fetched = 0
+    private var fetchedWeights = 0
     var count: Int { lock.withLock { fetched } }
+    var weightsCount: Int { lock.withLock { fetchedWeights } }
     func add() { lock.withLock { fetched += 1 } }
+    func addWeights() { lock.withLock { fetchedWeights += 1 } }
 }
 
 @MainActor
@@ -399,6 +468,12 @@ private final class Attempts: @unchecked Sendable {
                 attempts.add()
                 let folder = WhisperModelManager.modelFolder(variant, in: base)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                // Like the Hub client, keeps files that are already there.
+                let weights = folder.appending(path: "weights.bin")
+                if !FileManager.default.fileExists(atPath: weights.path) { attempts.addWeights() }
+                try Data().write(to: weights)
+                let cache = WhisperModelManager.downloadCacheFolder(variant, in: base)
+                try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
                 try Data().write(to: folder.appending(path: ".pinpoint-complete"))
             },
             load: { _, _ in throw ModelFailure.broken }
@@ -412,11 +487,12 @@ private final class Attempts: @unchecked Sendable {
         model.download()
         await waitUntil { isFailed(model) }
         #expect(isFailed(model))
-        // Not taken for a good download, yet Remove is still offered.
-        #expect(!model.isDownloaded && model.hasFilesOnDisk)
+        // Nothing damaged is left for Retry to pick up again.
+        #expect(!model.isDownloaded && !model.hasFilesOnDisk)
+        #expect(!FileManager.default.fileExists(atPath: WhisperModelManager.downloadCacheFolder(.fast, in: base).path))
         model.download()
         await waitUntil { attempts.count == 2 && isFailed(model) }
-        #expect(attempts.count == 2)
+        #expect(attempts.count == 2 && attempts.weightsCount == 2)
     }
 
     @Test func removingAFailedModelIsRememberedUntilTheNextDownload() async {
