@@ -127,7 +127,7 @@ private final class Events: @unchecked Sendable {
 
 private let nowhere = URL(filePath: "/nonexistent/pinpoint-session")
 
-private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-\(kind) -->" }
+private func marker(_ kind: String) -> String { "\n\n_Tracked by Pinpoint · `pinpoint-\(kind)`_" }
 
 @Suite struct LinearUpdateTests {
     private static let words = ["Alpha", "Bravo", "Charlie"]
@@ -155,7 +155,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
     @Test func aGroupedIssueIsRewrittenInPlace() async throws {
         let linear = FakeLinear(["VID-1": .init(
             description: "Old\n\n## Recording\n\nOld" + marker("session-s-original"),
-            comments: ["chat": "Looks bad!", "context": "Old\n\n<!-- pinpoint-context: pinpoint-session-s-original -->"]
+            comments: ["chat": "Looks bad!", "context": "Old\n\n_Pinpoint context · `pinpoint-session-s-original`_"]
         )])
         let updated = try await linear.client.updateShippedIssues(
             in: session(["VID-1", "VID-1"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
@@ -171,7 +171,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
         #expect(issue.comments.count == 2 && issue.comments["chat"] == "Looks bad!")
         let context = try #require(issue.comments["context"])
         #expect(context.contains("Spoken story.") && context.contains("BravoError") && !context.contains("Old"))
-        #expect(context.hasSuffix("<!-- pinpoint-context: pinpoint-session-s-original -->"))
+        #expect(context.hasSuffix("_Pinpoint context · `pinpoint-session-s-original`_"))
     }
 
     /// Whether this one issue about one highlight is about the session is stored or, for an older one, seen in Linear.
@@ -180,7 +180,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
         let isInComment = evidence == "comment"
         let linear = FakeLinear(["VID-3993": .init(
             description: (evidence == "stored" || isInComment ? "" : evidence) + marker("session-s-a"),
-            comments: isInComment ? ["new": "### Walkthrough Timeline\n\n<!-- pinpoint-context: pinpoint-session-s-a -->"] : [:]
+            comments: isInComment ? ["new": "### Walkthrough Timeline\n\n_Pinpoint context · `pinpoint-session-s-a`_"] : [:]
         )])
         var session = session(["VID-3993"])
         if evidence == "stored" { session.pins[0].linearIncludesWalkthrough = true }
@@ -190,7 +190,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
         #expect(issue.description.contains("app/recording)") && issue.description.hasSuffix(marker("session-s-a")))
         #expect(linear.writes == ["issueUpdate VID-3993", isInComment ? "commentUpdate new" : "commentCreate VID-3993"])
         #expect(issue.comments["new"]?.contains("Spoken story.") == true)
-        #expect(issue.comments["new"]?.hasSuffix("<!-- pinpoint-context: pinpoint-session-s-a -->") == true)
+        #expect(issue.comments["new"]?.hasSuffix("_Pinpoint context · `pinpoint-session-s-a`_") == true)
     }
 
     @Test func separateIssuesEachKeepToTheirHighlight() async throws {
@@ -248,7 +248,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
     /// #3: what was removed may still be in the comment, so nobody is told that all is well.
     @Test(arguments: ["commentUpdate", "commentCreate"])
     func aFailedCommentIsReported(operation: String) async throws {
-        let comments = operation == "commentUpdate" ? ["c": "<!-- pinpoint-context: pinpoint-pin-s-a -->"] : [:]
+        let comments = operation == "commentUpdate" ? ["c": "_Pinpoint context · `pinpoint-pin-s-a`_"] : [:]
         let linear = FakeLinear(["VID-1": .init(description: marker("pin-s-a"), comments: comments)], failing: operation)
         let error = await #expect(throws: PinpointError.self) {
             _ = try await linear.client.updateShippedIssues(
@@ -276,13 +276,13 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
     /// What the user removed since doesn't live on in the comment.
     @Test func aCommentWithNothingLeftToSayIsEmptied() async throws {
         let linear = FakeLinear(["VID-1": .init(
-            description: marker("pin-s-a"), comments: ["c": "AlphaError\n\n<!-- pinpoint-context: pinpoint-pin-s-a -->"]
+            description: marker("pin-s-a"), comments: ["c": "AlphaError\n\n_Pinpoint context · `pinpoint-pin-s-a`_"]
         )])
         var session = session(["VID-1"])
         session.pins[0].consoleErrors = []
         _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
         let comment = try #require(linear["VID-1"].comments["c"])
-        #expect(!comment.contains("AlphaError") && comment.contains("<!-- pinpoint-context: pinpoint-pin-s-a -->"))
+        #expect(!comment.contains("AlphaError") && comment.contains("_Pinpoint context · `pinpoint-pin-s-a`_"))
     }
 
     @Test func anIssueThatIsGoneDoesNotHoldUpTheOthers() async throws {
@@ -320,7 +320,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
         try await withFiles(["pins/1.png", "pins/2.png", "pins/2-crop.png"]) { directory in
             let linear = FakeLinear(["VID-1": .init(
                 description: "## Recording\n\nBravo" + marker("session-s-a"),
-                comments: ["c": "Bravo\n\n<!-- pinpoint-context: pinpoint-session-s-a -->"]
+                comments: ["c": "Bravo\n\n_Pinpoint context · `pinpoint-session-s-a`_"]
             )])
             var session = session(["VID-1", "VID-1"])
             for index in 0...1 { session.pins[index].uploadedAssetURLs = [:] }
@@ -423,13 +423,42 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
 
     // MARK: Identity
 
+    /// Issues carry HTML comments from older versions, or the footer with its italics as sent or as Linear returns them.
+    @Test(arguments: [
+        ("<!-- pinpoint-id: KEY -->", "<!-- pinpoint-context: KEY -->"),
+        ("_Tracked by Pinpoint · `KEY`_", "_Pinpoint context · `KEY`_"),
+        ("*Tracked by Pinpoint ·* `KEY`", "*Pinpoint context ·* `KEY`"),
+    ])
+    func everyFormOfTheMarkersIsRecognizedAndBecomesTheFooter(id: String, context: String) async throws {
+        let key = "pinpoint-session-s-a"
+        let other = "Theirs\n\n" + context.replacing("KEY", with: key + "b")
+        let linear = FakeLinear(["VID-3993": .init(
+            description: "Old\n\n" + id.replacing("KEY", with: key),
+            comments: ["context": "Old\n\n" + context.replacing("KEY", with: key), "other": other]
+        )])
+        _ = try await linear.client.updateShippedIssues(in: session(["VID-3993"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
+        #expect(linear.writes == ["issueUpdate VID-3993", "commentUpdate context"])
+        let issue = linear["VID-3993"]
+        #expect(issue.description.hasSuffix("\n\n_Tracked by Pinpoint · `\(key)`_"))
+        #expect(issue.comments["context"]?.hasSuffix("\n\n_Pinpoint context · `\(key)`_") == true)
+        #expect(!issue.description.contains("<!--") && issue.comments["context"]?.contains("<!--") == false)
+        #expect(issue.comments["other"] == other)
+    }
+
+    /// The query must let the comments of every version through.
+    @Test func markersAreFoundByTheirKey() {
+        #expect(LinearClient.issueForUpdateQuery.contains(#"comments(filter: { body: { contains: "pinpoint-" } }"#))
+        #expect(LinearClient.issueLookupQuery.contains("description: { contains: $key }"))
+        #expect(LinearClient.issueLookupQuery.contains("body: { contains: $key }"))
+    }
+
     /// #4: the same identifier in another workspace, or of another session, is somebody else's issue.
     @Test(arguments: [
         "Their issue", "Theirs" + marker("session-other-a"), "Theirs" + marker("pin-s2-a"), "Theirs" + marker("walkthrough-s"),
         marker("session-s-a") + marker("session-other-a"),
     ])
     func anIssueThatIsNotOursIsNeverTouched(description: String) async throws {
-        let linear = FakeLinear(["VID-3993": .init(description: description, comments: ["c": "<!-- pinpoint-context: pinpoint-session-s-a -->"])])
+        let linear = FakeLinear(["VID-3993": .init(description: description, comments: ["c": "_Pinpoint context · `pinpoint-session-s-a`_"])])
         let error = await #expect(throws: PinpointError.self) {
             _ = try await linear.client.updateShippedIssues(
                 in: session(["VID-3993"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
@@ -452,7 +481,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
 
     /// #4
     @Test func onlyTheCommentOfThisIssueIsRewritten() async throws {
-        let other = "Theirs\n\n<!-- pinpoint-context: pinpoint-pin-s-b -->"
+        let other = "Theirs\n\n_Pinpoint context · `pinpoint-pin-s-b`_"
         let linear = FakeLinear(["VID-1": .init(description: marker("pin-s-a"), comments: ["other": other])])
         _ = try await linear.client.updateShippedIssues(in: session(["VID-1"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
         #expect(linear.writes == ["issueUpdate VID-1", "commentCreate VID-1"] && linear["VID-1"].comments["other"] == other)
@@ -495,7 +524,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
     /// #8
     @Test(arguments: [true, false])
     func everyDuplicateOfTheCommentIsRewritten(fails: Bool) async throws {
-        let old = "AlphaSecret\n\n<!-- pinpoint-context: pinpoint-pin-s-a -->"
+        let old = "AlphaSecret\n\n_Pinpoint context · `pinpoint-pin-s-a`_"
         let linear = FakeLinear(
             ["VID-1": .init(description: marker("pin-s-a"), comments: ["one": old, "two": old])], failing: fails ? "commentUpdate" : nil
         )

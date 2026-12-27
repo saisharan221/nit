@@ -201,7 +201,7 @@ public struct LinearClient: LinearShipping {
                 "\(issue.identifier) doesn’t carry this session’s Pinpoint marker, so it was left unchanged. It may belong to another session or Linear workspace."
             )
         }
-        let comments = filed.comments.nodes.filter { $0.body.contains(Self.contextMarker(key)) }
+        let comments = filed.comments.nodes.filter { Self.isContext($0.body, of: key) }
         let grouped = pins.count != 1 || key.hasPrefix(Self.sessionKeyPrefix)
         let known = pins.map(\.linearIncludesWalkthrough)
         let includesWalkthrough = pins.isEmpty || grouped && !known.contains(false)
@@ -295,7 +295,11 @@ public struct LinearClient: LinearShipping {
 
     /// The submission key an issue was filed with. The last one, since the marker ends the description.
     private static func key(in description: String) -> String? {
-        description.matches(of: /<!--\s*pinpoint-id:\s*(\S+)\s*-->/).last.map { String($0.output.1) }
+        description.matches(of: /(?:<!--\s*pinpoint-id:\s*|Tracked by Pinpoint ·[\s*_]*`)(pinpoint-[^\s`]+)/).last.map { String($0.output.1) }
+    }
+
+    private static func isContext(_ comment: String, of key: String) -> Bool {
+        comment.matches(of: /(?:<!--\s*pinpoint-context:\s*|Pinpoint context ·[\s*_]*`)(pinpoint-[^\s`]+)/).contains { $0.output.1 == key }
     }
 
     /// Whether an issue with this key was filed for these highlights, or without any, for the walkthrough of `session`.
@@ -354,7 +358,7 @@ public struct LinearClient: LinearShipping {
     private func findIssue(key: String, teamID: String, authorization: String) async throws -> FoundIssue? {
         let data: IssuesData = try await send(Self.request(
             Self.issueLookupQuery,
-            variables: ["teamId": teamID, "marker": Self.marker(key), "contextMarker": Self.contextMarker(key)],
+            variables: ["teamId": teamID, "key": key],
             authorization: authorization
         ))
         return data.issues.nodes.first
@@ -539,11 +543,12 @@ public struct LinearClient: LinearShipping {
         fileUpload(contentType: $contentType, filename: $filename, size: $size) { \
         success uploadFile { uploadUrl assetUrl headers { key value } } } }
         """
+    /// By the key alone, which is the same in every form of the markers.
     static let issueLookupQuery = """
-        query IssueLookup($teamId: ID!, $marker: String!, $contextMarker: String!) { \
-        issues(filter: { team: { id: { eq: $teamId } }, description: { contains: $marker } }, first: 1) { \
+        query IssueLookup($teamId: ID!, $key: String!) { \
+        issues(filter: { team: { id: { eq: $teamId } }, description: { contains: $key } }, first: 1) { \
         nodes { id identifier url title \
-        comments(filter: { body: { contains: $contextMarker } }, first: 1) { nodes { id } } } } }
+        comments(filter: { body: { contains: $key } }, first: 1) { nodes { id } } } } }
         """
     static let issueCreateMutation = """
         mutation IssueCreate($input: IssueCreateInput!) { \
@@ -553,10 +558,11 @@ public struct LinearClient: LinearShipping {
         mutation CommentCreate($input: CommentCreateInput!) { \
         commentCreate(input: $input) { success comment { id } } }
         """
-    /// Linear takes an identifier like `VID-1` for the ID. Only Pinpoint's comments, however long the discussion is.
+    /// Linear takes an identifier like `VID-1` for the ID. Every key starts with `pinpoint-`, so this leaves out
+    /// most of a long discussion.
     static let issueForUpdateQuery = """
         query IssueForUpdate($id: String!) { issue(id: $id) { id identifier url title description \
-        comments(filter: { body: { contains: "pinpoint-context:" } }, first: 50) { nodes { id body } } } }
+        comments(filter: { body: { contains: "pinpoint-" } }, first: 50) { nodes { id body } } } }
         """
     static let issueUpdateMutation = """
         mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { \
@@ -655,9 +661,11 @@ public struct LinearClient: LinearShipping {
 
     private static func walkthroughKey(of session: QASession) -> String { "pinpoint-walkthrough-\(session.id)" }
 
-    static func marker(_ key: String) -> String { "<!-- pinpoint-id: \(key) -->" }
+    /// A visible footer, since Linear shows HTML comments, which older versions used, as text. Linear also takes the
+    /// italics off the key, so what it returns must never be compared with this exactly.
+    static func marker(_ key: String) -> String { "_Tracked by Pinpoint · `\(key)`_" }
 
-    static func contextMarker(_ key: String) -> String { "<!-- pinpoint-context: \(key) -->" }
+    static func contextMarker(_ key: String) -> String { "_Pinpoint context · `\(key)`_" }
 
     private static func uploadedURLs(_ session: QASession, _ pins: [PinItem]) -> [String: String] {
         var urls = pins.reduce(into: [String: String]()) { $0.merge($1.uploadedAssetURLs) { kept, _ in kept } }

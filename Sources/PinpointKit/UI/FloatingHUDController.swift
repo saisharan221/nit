@@ -129,7 +129,6 @@ private final class HUDPanel: NSPanel {
             defer: false
         )
         level = .floating
-        sharingType = .none
         hidesOnDeactivate = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isMovableByWindowBackground = true

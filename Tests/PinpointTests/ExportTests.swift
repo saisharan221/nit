@@ -452,8 +452,8 @@ extension LinearStub {
     /// - Parameter comments: What the lookup says about context comments, as JSON.
     static func finding(comments: String) -> Handler {{ call, prior in
         guard call.isOperation("issues") else { return LinearStub.happyPath(call, prior) }
-        let marker = call.variables["marker"] as? String ?? "?"
-        let filed = prior.operations("issueCreate").firstIndex { ($0.input["description"] as? String)?.contains(marker) == true }
+        let key = call.variables["key"] as? String ?? "?"
+        let filed = prior.operations("issueCreate").firstIndex { ($0.input["description"] as? String)?.contains(key) == true }
         guard let filed else { return (200, #"{"data":{"issues":{"nodes":[]}}}"#) }
         let number = filed + 1
         return (200, """
@@ -856,7 +856,7 @@ extension [LinearStub.Call] {
             let key = try #require(afterFailure.pins[0].linearSubmissionKey)
             #expect(afterFailure.groupedLinearSubmissionKey == (grouped ? key : nil))
             let filed = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
-            #expect(filed.hasSuffix("<!-- pinpoint-id: \(key) -->"))
+            #expect(filed.hasSuffix("_Tracked by Pinpoint · `\(key)`_"))
 
             let results = try await client.shipSession(
                 LinearClient.unshipped(afterFailure, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
@@ -865,7 +865,7 @@ extension [LinearStub.Call] {
             #expect(results.map(\.identifier) == ["VID-1"])
             #expect(calls().operations("issueCreate").count == 1)
             let lookup = try #require(calls().operations("issues").last)
-            #expect(lookup.variables["marker"] as? String == "<!-- pinpoint-id: \(key) -->")
+            #expect(lookup.variables["key"] as? String == key)
             #expect(lookup.variables["teamId"] as? String == "team-1")
             let reconciled = try await store.loadSession(id: created.id)
             #expect(identifiers(reconciled) == ["VID-1"])
@@ -901,10 +901,10 @@ extension [LinearStub.Call] {
             let bodies = calls().operations("commentCreate").compactMap { $0.input["body"] as? String }
             try #require(!bodies.isEmpty)
             #expect(bodies.count == (comments.areMissing ? 2 : 1))
-            #expect(Set(bodies).count == 1 && bodies[0].contains("Checkout") && bodies[0].hasSuffix("<!-- pinpoint-context: \(key) -->"))
+            #expect(Set(bodies).count == 1 && bodies[0].contains("Checkout") && bodies[0].hasSuffix("_Pinpoint context · `\(key)`_"))
             #expect(calls().operations("commentCreate").allSatisfy { $0.input["issueId"] as? String == "i1" })
             let lookup = try #require(calls().operations("issues").last)
-            #expect(lookup.variables["contextMarker"] as? String == "<!-- pinpoint-context: \(key) -->")
+            #expect(lookup.variables["key"] as? String == key)
             #expect(try await store.loadSession(id: created.id).pins[0].linearIssueIdentifier == "VID-1")
         }
     }
@@ -1092,7 +1092,7 @@ extension [LinearStub.Call] {
             for present in [
                 "**Observed:** Too much at once, [REDACTED].", "**Expected:** Show less.",
                 "**Page:** [app.videntic.com/clients/1844](https://app.videntic.com/clients/1844?tab=actions)",
-                "![Annotated](https://uploads.linear.app/1-annotated)", "<!-- pinpoint-id: pinpoint-",
+                "![Annotated](https://uploads.linear.app/1-annotated)", "_Tracked by Pinpoint · `pinpoint-",
             ] where grouped || description == descriptions[0] { #expect(description.contains(present), "\(present)") }
             for absent in [
                 "Strawberry", "Cropped", "-crop", "Raw voice", "Timeline", "Um", "[00:", "Clicked", "Console", "Component",
@@ -1108,7 +1108,7 @@ extension [LinearStub.Call] {
             for present in [
                 "> **Raw voice:** um so there is way too much here [REDACTED]", "![Cropped](https://uploads.linear.app/\(index + 1)-crop)",
                 "Clicked Tab \(index + 1)", "**Component:** ActionList (div)", "**Console Errors:**", "`GET https://a.com/api` → 500",
-                "**Window:** Project | Videntic (Strawberry)", "_Session `20261227-rich` • 1m 52s_", "<!-- pinpoint-context: pinpoint-",
+                "**Window:** Project | Videntic (Strawberry)", "_Session `20261227-rich` • 1m 52s_", "_Pinpoint context · `pinpoint-",
             ] { #expect(body.contains(present), "\(present)") }
             for secret in ["hunter2", "ghp_voice", "sk-console"] { #expect(!body.contains(secret)) }
             #expect(body.contains("- [00:03] “The inbox is clumped.”") == grouped)
@@ -1184,7 +1184,7 @@ extension [LinearStub.Call] {
 
                 The loader is really choppy. And, it never stops.
 
-                <!-- pinpoint-id: pinpoint-walkthrough-
+                _Tracked by Pinpoint · `pinpoint-walkthrough-
                 """))
             let comment = try #require(calls().operations("commentCreate").first?.input["body"] as? String)
             #expect(comment.contains("- [00:06] “Um...”") && comment.contains("- [00:08] “And, um, it never stops.”"))

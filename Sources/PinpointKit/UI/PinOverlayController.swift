@@ -228,7 +228,6 @@ private final class OverlayPanel: NSPanel {
             defer: false
         )
         level = Self.coveringLevel
-        sharingType = .none
         hidesOnDeactivate = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         animationBehavior = .none
