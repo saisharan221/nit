@@ -17,7 +17,7 @@ When you actually use your own product, your eye catches five things in two minu
 
 Filing them the normal way kills your momentum: stop clicking, open DevTools, take a screenshot, type out what you were doing, upload a heavy video, repeat five times. Half the time, those details never even get reported — and when they do, your AI agent still has to guess what you meant.
 
-**Nit gets out of your way.** Hit `⌘⇧R`, use your app like a real user, talk naturally, sketch what you want changed, and hand the whole walkthrough to Claude, Codex, Cursor, Antigravity, T3 Code, or Linear in one click.
+**Nit gets out of your way.** Hit `⌘⇧R`, use your app like a real user, talk naturally, sketch what you want changed, and hand the whole walkthrough to Claude, Codex, Cursor, Antigravity, VS Code, or Linear in one click.
 
 ```sh
 git clone https://github.com/saisharan221/nit.git && cd nit && ./scripts/install-local.sh
@@ -44,7 +44,7 @@ Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xc
 
 - **One walkthrough, not five interrupted bug reports.** Keep browsing and talking naturally — every word is transcribed on your Mac when you end the session and synced to every page, click, and a lightweight local H.265 recording.
 - **Sketch what you mean — zero forms.** Press `⌘⇧P` to freeze the screen, circle what's broken or draw an arrow to where it should go while still talking, hit `Return`, and keep moving. Nothing to type.
-- **Full context for AI agents *and* non-technical teammates.** Your co-founder uses **Claude Desktop**, which Nit connects on its own; engineers use **Claude Code, Codex, Cursor, Antigravity, VS Code, or T3 Code** over local MCP. No cloud uploads, no browser-extension lock-in, works on any Mac app or browser.
+- **Full context for AI agents *and* non-technical teammates.** Your co-founder uses **Claude Desktop**, which Nit connects on its own; engineers use **Claude Code, Codex, Cursor, Antigravity, or VS Code** over local MCP. No cloud uploads, no browser-extension lock-in, works on any Mac app or browser.
 
 ## How it works
 
@@ -66,7 +66,6 @@ Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xc
   <img src="docs/badges/codex.svg" height="32" alt="Codex">
   <img src="docs/badges/cursor.svg" height="32" alt="Cursor">
   <img src="docs/badges/antigravity.svg" height="32" alt="Antigravity">
-  <img src="docs/badges/t3-code.svg" height="32" alt="T3 Code">
   <img src="docs/badges/vs-code.svg" height="32" alt="VS Code">
 </p>
 
@@ -74,7 +73,7 @@ Once Nit is in your Applications folder, it connects the AI apps it finds each t
 
 > *"Pull my latest Nit session and fix the bugs I walked through."*
 
-Your agent gets the full timestamped transcript, annotated Retina screenshots, page URLs, click trail, console/API errors, and recording path over local stdio MCP (`~11 ms`, no background server). For T3 Code or any other MCP client, click **Copy Config**.
+Your agent gets the full timestamped transcript, annotated Retina screenshots, page URLs, click trail, console/API errors, and recording path over local stdio MCP (`~11 ms`, no background server). For any other MCP client, click **Copy Config**.
 
 <p align="center">
   <img src="docs/images/settings-ai-apps.png" width="720" alt="Nit Settings showing AI Apps with real brand logos for Claude Desktop, Claude Code, Codex, Cursor, Antigravity and VS Code and one-click Connect buttons">
