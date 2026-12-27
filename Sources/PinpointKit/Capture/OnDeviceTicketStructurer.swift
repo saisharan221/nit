@@ -226,11 +226,13 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
         var note = VoiceFeedbackStructurer.structure(SecretRedactor.redactLabelled(draft.observed)).note
         var expected = VoiceFeedbackStructurer.structure(SecretRedactor.redactLabelled(draft.expectedBehavior)).note
         guard !title.isEmpty, !note.isEmpty, !contradicts(title, speech), !contradicts(note, speech),
-              !AppContextNaming.namesUnspokenBrowser(title, speech: speech)
+              !AppContextNaming.namesUnspokenBrowser(title, speech: speech),
+              !AppContextNaming.namesUnspokenBrowser(note, speech: speech)
         else {
             throw Failure.unusable
         }
-        if isFragment(expected) || contradicts(expected, speech) || !isWish(expected, statedIn: speech) { expected = "" }
+        if isFragment(expected) || contradicts(expected, speech) || !isWish(expected, statedIn: speech)
+            || AppContextNaming.namesUnspokenBrowser(expected, speech: speech) { expected = "" }
         // The model never saw the end of it, so its summary would lose what was said there.
         if speech.count > speechLimit { note = VoiceFeedbackStructurer.structure(speech).note }
         return StructuredTicketResult(

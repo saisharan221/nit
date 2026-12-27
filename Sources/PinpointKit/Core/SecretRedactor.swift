@@ -91,8 +91,39 @@ public enum SecretRedactor {
         redact(text).replacingOccurrences(of: labelledSecret, with: "$1\(placeholder)", options: .regularExpression)
     }
 
-    private static let labelledSecret =
-        #"(?i)\b([\w-]*(?:password|passwd|passcode|passphrase|secret|api[ _-]?key|token)\s*:\s*)(?!\[REDACTED\])(?:"[^"]*"|“[^”]*”|\S+)"#
+    /// For texts that follow each other, like the segments of a transcript: also hides a secret whose label or first
+    /// words are in an earlier one. Returns one text for each.
+    static func redactLabelled(_ texts: [String]) -> [String] {
+        var texts = texts.map(redact)
+        var ranges: [NSRange] = []
+        for text in texts {
+            ranges.append(NSRange(location: ranges.last.map { $0.upperBound + 1 } ?? 0, length: text.utf16.count))
+        }
+        let joined = texts.joined(separator: "\n")
+        for match in secretAcrossTexts.matches(in: joined, range: NSRange(joined.startIndex..., in: joined)).reversed() {
+            // One within a single text is found again below, however long its quote is.
+            guard !ranges.contains(where: { NSIntersectionRange($0, match.range) == match.range }) else { continue }
+            for index in texts.indices {
+                let part = NSIntersectionRange(ranges[index], match.range(at: 2))
+                guard part.length > 0 else { continue }
+                let local = NSRange(location: part.location - ranges[index].location, length: part.length)
+                texts[index] = (texts[index] as NSString).replacingCharacters(in: local, with: placeholder)
+            }
+        }
+        return texts.map(redactLabelled)
+    }
+
+    private static let labelledSecret = labelledSecretPattern(quoteLength: "*")
+    /// A quote that is never closed must not take the rest of the transcript with it.
+    private static let secretAcrossTexts = try! NSRegularExpression(pattern: labelledSecretPattern(quoteLength: "{0,200}"))
+
+    /// An apostrophe inside a word doesn't close a single quote.
+    private static func labelledSecretPattern(quoteLength: String) -> String {
+        let label = #"(?i)\b([\w-]*(?:password|passwd|passcode|passphrase|secret|api[\s_-]?key|token)\s*:\s*)"#
+        let quotes = [#""[^"]"#, #"“[^”]"#, #"'(?:[^']|'(?=\w))"#, #"‘(?:[^’]|’(?=\w))"#]
+        let quoted = zip(quotes, ["\"", "”", #"'(?!\w)"#, #"’(?!\w)"#]).map { $0 + quoteLength + $1 }
+        return label + #"(?!\[REDACTED\])("# + (quoted + [#"\S+"#]).joined(separator: "|") + ")"
+    }
 
     /// `[REDACTED]` is the only bracketed run allowed, so an earlier pass's output is matched whole.
     private static let embeddedURL = try! NSRegularExpression(
@@ -180,9 +211,8 @@ extension QASession {
         session.pins = pins.map { $0.redacted() }
         session.recentEvents = recentEvents.map { $0.redacted() }
         session.keyframes = keyframes.map { $0.redacted() }
-        for index in session.transcriptSegments.indices {
-            session.transcriptSegments[index].text = SecretRedactor.redactLabelled(session.transcriptSegments[index].text)
-        }
+        let spoken = SecretRedactor.redactLabelled(transcriptSegments.map(\.text))
+        for (index, text) in spoken.enumerated() { session.transcriptSegments[index].text = text }
         return session
     }
 }

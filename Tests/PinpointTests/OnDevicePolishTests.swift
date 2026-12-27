@@ -225,6 +225,24 @@ private func withReview(
         #expect(await title("Search broken", note: "Search is broken.") == "Search broken")
     }
 
+    /// M2: nor does it belong in the note, or in what should happen instead.
+    @Test func aNoteNamingAnUnspokenBrowserIsRefused() async throws {
+        func polish(_ observed: String, expected: String = "", note: String) async throws -> StructuredTicketResult {
+            try await structurer { _ in
+                Draft(title: "Search broken", observed: observed, expectedBehavior: expected, kind: "bug")
+            }.polish(TicketInput(note: note))
+        }
+        await #expect(throws: OnDeviceTicketStructurer.Failure.self) {
+            try await polish("Search is broken in Strawberry.", note: "Search is broken.")
+        }
+        #expect(try await polish("Search is broken in Chrome.", note: "Search is broken in Chrome.").note == "Search is broken in Chrome.")
+        let result = try await polish(
+            "Search is broken.", expected: "Search should show matching results in Safari.",
+            note: "Search is broken. Search should show matching results."
+        )
+        #expect(result.note == "Search is broken." && result.expectedBehavior.isEmpty)
+    }
+
     @Test func dropsAnExpectationThatWasTurnedAround() async throws {
         func expectation(_ expected: String) async throws -> String {
             try await structurer { _ in

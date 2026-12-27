@@ -58,6 +58,26 @@ import Testing
         #expect(SecretRedactor.redact(text) == text)
     }
 
+    @Test(arguments: [
+        ("Password: 'my secret phrase' works", "Password: [REDACTED] works"),
+        ("Password: ‘my secret phrase’ works", "Password: [REDACTED] works"),
+        ("Password: 'don't tell anyone'.", "Password: [REDACTED]."),
+        ("Password: 'hunter2 and it doesn't work", "Password: [REDACTED] and it doesn't work"),
+        ("Password: \"my secret phrase\" works", "Password: [REDACTED] works"),
+    ])
+    func redactsQuotedSecretsWhole(input: String, expected: String) {
+        #expect(SecretRedactor.redactLabelled(input) == expected)
+        #expect(SecretRedactor.redactLabelled(expected) == expected)
+    }
+
+    @Test func redactsAcrossTextsWithoutTouchingTheRest() {
+        let texts = ["Look at the password: \"", "It is cut off.", String(repeating: "More words. ", count: 30), "Say \"hi\"."]
+        #expect(SecretRedactor.redactLabelled(texts) == ["Look at the password: [REDACTED]"] + texts.dropFirst())
+        #expect(SecretRedactor.redactLabelled(["Password: a", "Next one."]) == ["Password: [REDACTED]", "Next one."])
+        #expect(SecretRedactor.redactLabelled(["Password:", "[REDACTED] works."]) == ["Password:", "[REDACTED] works."])
+        #expect(SecretRedactor.redactLabelled([String]()) == [])
+    }
+
     @Test func detectsSensitiveFields() {
         #expect(SecretRedactor.isSensitiveField(role: "AXTextField", subrole: "AXSecureTextField", title: nil))
         #expect(SecretRedactor.isSensitiveField(role: "AXTextField", subrole: nil, title: "New Password"))

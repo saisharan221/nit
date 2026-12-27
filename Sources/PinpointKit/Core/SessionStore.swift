@@ -167,16 +167,16 @@ public actor SessionStore {
     }
 
     /// Deletes every recording of the user's voice in a session's folder. Not isolated, so it can run in a `defer`.
-    /// Returns whether there was any. Throws if some is still there afterwards.
+    /// Returns whether there was any. Throws if some is still there afterwards, or if there is no telling.
     @discardableResult
     nonisolated func discardTemporaryAudio(sessionID: String) throws -> Bool {
         let directory = directory(for: sessionID)
         guard Self.isValidID(sessionID), Self.isContained(directory.path, in: sessionsURL) else { return false }
-        let found = Self.temporaryAudio(in: directory)
+        let found = try Self.temporaryAudio(in: directory)
         var remaining = found
         for _ in 0..<3 where !remaining.isEmpty {
             for file in remaining { try? FileManager.default.removeItem(at: file) }
-            remaining = Self.temporaryAudio(in: directory)
+            remaining = try Self.temporaryAudio(in: directory)
             if !remaining.isEmpty {
                 try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             }
@@ -190,6 +190,7 @@ public actor SessionStore {
     func discardLeftoverAudio() -> (sessions: Set<String>, failure: (any Error)?) {
         var sessions: Set<String> = []
         var failure: (any Error)?
+        do { _ = try Self.contents(of: sessionsURL) } catch { failure = error }
         for id in sessionIDs() where !isInUse(id) {
             do {
                 if try discardTemporaryAudio(sessionID: id) { sessions.insert(id) }
@@ -201,10 +202,25 @@ public actor SessionStore {
         return (sessions, failure)
     }
 
-    static func temporaryAudio(in directory: URL) -> [URL] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+    private static func temporaryAudio(in directory: URL) throws -> [URL] {
+        try contents(of: directory)
             .filter { $0.hasPrefix(temporaryAudioPrefix) || $0.hasSuffix(".m4a") }
             .map(directory.appendingPathComponent)
+    }
+
+    /// Empty if there is no such folder. One that lost its permissions gets them back first.
+    private static func contents(of directory: URL) throws -> [String] {
+        func list() throws -> [String] {
+            do {
+                return try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            } catch CocoaError.fileReadNoSuchFile {
+                return []
+            }
+        }
+        do { return try list() } catch {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            do { return try list() } catch { throw PinpointError.audioNotDeleted(directory.path) }
+        }
     }
 
     // MARK: Editing

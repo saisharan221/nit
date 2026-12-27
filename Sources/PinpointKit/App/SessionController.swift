@@ -782,14 +782,25 @@ public final class SessionController: ObservableObject {
         )
     }
 
+    /// No session starts meanwhile, and Quit waits for it.
     private func discardSession(_ id: String) async {
+        isTransitioning = true
+        defer { isTransitioning = false }
+        await finalization.run { [weak self] in await self?.tearDown(id) }
+    }
+
+    private func tearDown(_ id: String) async {
         // First, so nothing said for a cancelled pin is still written while the session is being deleted.
         stopCapturing()
-        _ = await voice.endSession()
-        recording?.discard()
+        // Taken before anything is waited for, so only what belongs to this session is ever stopped.
+        let (starting, recorded, keyframe) = (videoStart, recording, keyframeTask)
+        videoStart = nil
         recording = nil
-        _ = await finishVideo()
-        await keyframeTask?.value
+        recorded?.discard()
+        _ = await voice.endSession()
+        // One that was still starting tears itself down, however long that takes.
+        await starting?.value(within: .seconds(1))
+        await keyframe?.value
         // Even if the rest of the folder can't be deleted.
         discardAudio(of: id)
         do { try await store.deleteSession(id: id) } catch { report(error) }

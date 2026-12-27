@@ -49,12 +49,12 @@ struct SessionTranscript: Equatable, Sendable {
 }
 
 extension SpokenPassage {
-    /// One piece for each stretch that other highlights quote, so correcting the words of one never touches another's.
-    /// A passage quoted once at most stays whole.
+    /// One piece for each stretch that other highlights quote, and for what none does, so correcting the words of one
+    /// never touches another's or adds any to it. A passage quoted whole, or not at all, stays whole.
     fileprivate func split(for quoted: [Range<Int>]) -> [(words: Range<Int>, piece: SpokenPassage)] {
         let words = SentenceEnd.words(text)
         let whole = 0..<words.count
-        guard quoted.count > 1, words.count == heard.count else { return [(whole, self)] }
+        guard quoted.contains(where: { $0 != whole }), words.count == heard.count else { return [(whole, self)] }
         let cuts = Set([0, words.count] + quoted.flatMap { [$0.lowerBound, $0.upperBound] }).sorted()
         return zip(cuts, cuts.dropFirst()).map { lower, upper in
             (lower..<upper, SpokenPassage(

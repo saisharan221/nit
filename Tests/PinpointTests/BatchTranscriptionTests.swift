@@ -381,14 +381,14 @@ extension LiveSessionTests {
             // The silent clip is never read, and each other one exactly once.
             #expect(whisper.heard == [5, 2] && whisper.loadCount == 1)
             #expect(session.transcriptSegments.map(\.text) == [
-                "This is hard coded.", "We can take primitives from other, Um.", "kind of providers. The logo is blurry.",
+                "This is hard coded.", "We can take primitives from other, Um.", "kind of providers.", "The logo is blurry.",
                 "The key is [REDACTED].",
             ])
             // What was said before the session began counts from its start.
             #expect(session.transcriptSegments[0].offsetSeconds == 0)
             let gap = base.timeIntervalSince(session.startedAt)
             #expect(abs(session.transcriptSegments[2].offsetSeconds - (1.5 + gap)) < 0.01)
-            #expect(abs(session.transcriptSegments[3].offsetSeconds - (30.5 + gap)) < 0.01)
+            #expect(abs(session.transcriptSegments[4].offsetSeconds - (30.5 + gap)) < 0.01)
 
             let pin = session.pins[0]
             #expect(pin.rawVoiceTranscript == "This is hard coded. We can take primitives from other, Um. kind of providers.")
@@ -397,7 +397,7 @@ extension LiveSessionTests {
 
             #expect(audioFiles(in: directory).isEmpty)
             let bundle = try String(contentsOf: directory.appending(path: "bundle.md"), encoding: .utf8)
-            #expect(bundle.contains("“kind of providers. The logo is blurry.”") && !bundle.contains("Still being written"))
+            #expect(bundle.contains("“kind of providers.”") && bundle.contains("“The logo is blurry.”") && !bundle.contains("Still being written"))
             let json = try String(contentsOf: directory.appending(path: "session.json"), encoding: .utf8)
             #expect(!json.contains("lin_api_") && !bundle.contains("lin_api_"))
         }
@@ -673,6 +673,42 @@ extension LiveSessionTests {
             #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).allSatisfy {
                 !$0.hasSuffix(".wav") && !$0.hasSuffix(".m4a")
             })
+            #expect(try !store.discardTemporaryAudio(sessionID: id))
+        }
+    }
+
+    /// H1: a folder that can't be listed isn't a folder without recordings.
+    @Test(arguments: [true, false])
+    func anUnreadableFolderIsRepairedOrReported(isRepairable: Bool) async throws {
+        try await withSession(environment(FakeWhisper())) { _, store, _ in
+            let id = try await store.createSession().id
+            let folder = store.directory(for: id)
+            for name in ["audio.tmp-1.wav", "audio.tmp-1-1.m4a", "notes.wav", "audio.txt"] {
+                try Data("voice".utf8).write(to: folder.appending(path: name))
+            }
+            defer {
+                chflags(folder.path, 0)
+                chmod(folder.path, 0o700)
+            }
+            #expect(chmod(folder.path, 0) == 0)
+            // Locked, not even its owner can change its permissions.
+            if !isRepairable { #expect(chflags(folder.path, UInt32(UF_IMMUTABLE)) == 0) }
+
+            if isRepairable {
+                #expect(try store.discardTemporaryAudio(sessionID: id))
+            } else {
+                #expect(throws: PinpointError.self) { try store.discardTemporaryAudio(sessionID: id) }
+                let (sessions, failure) = await store.discardLeftoverAudio()
+                #expect(sessions == [id] && failure != nil)
+                #expect(chflags(folder.path, 0) == 0 && chmod(folder.path, 0o700) == 0)
+            }
+            #expect(audioFiles(in: folder).isEmpty == isRepairable)
+            // Nothing else is Pinpoint's to delete.
+            for name in ["notes.wav", "audio.txt", "session.json"] {
+                #expect(FileManager.default.fileExists(atPath: folder.appending(path: name).path))
+            }
+            // A session that is gone has no recordings either.
+            try await store.deleteSession(id: id)
             #expect(try !store.discardTemporaryAudio(sessionID: id))
         }
     }
@@ -1150,6 +1186,31 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
             ).transcribe([clip])
             #expect(outcome.passages.map(\.text) == ["Kept."] && outcome.status == .partial)
             #expect(outcome.notice?.hasPrefix("Some of what you said is missing.") == true)
+        }
+    }
+
+    /// H4: Whisper on this Mac only replaces what the service had read with words of its own.
+    @MainActor
+    @Test(arguments: [("", "Kept.", TranscriptionStatus.partial), ("[BLANK_AUDIO]", "Kept.", .partial), ("All of it.", "All of it.", .completed)])
+    func anEmptyLocalTranscriptNeverReplacesAPartialOne(local: String, text: String, status: TranscriptionStatus) async throws {
+        try await withFolder { folder in
+            let clip = try await clip(in: folder, [sound(3), sound(1, amplitude: 0), sound(2)])
+            let requests = Log<Int>()
+            let key = "gsk_\(UUID().uuidString)"
+            StubbedServer.answer(key) {
+                requests.append($0.body.count)
+                return requests.values.count == 1 ? (200, #"{"segments":[{"start":0.5,"end":1,"text":"Kept."}]}"#) : (500, "{}")
+            }
+            try installModel(in: folder)
+            let whisper = FakeWhisper([.success(local.isEmpty ? [] : [TimedSpeech(start: 0, end: 5, text: local)])])
+            await whisper.gate.open()
+            let model = WhisperModelManager(variant: .accurate, baseURL: folder, backend: whisper.backend)
+            let outcome = try await SessionTranscriber(
+                provider: .groq, models: model, speechKey: { _ in .found(key) }, urlSession: StubbedServer.session, cloudPartDuration: 2
+            ).transcribe([clip])
+            #expect(whisper.heard.count == 1)
+            #expect(outcome.passages.map(\.text) == [text] && outcome.status == status)
+            #expect(outcome.notice?.hasPrefix("Some of what you said is missing.") == (status == .partial))
         }
     }
 

@@ -66,6 +66,7 @@ struct SessionTranscriber: Sendable {
     /// A clip that can't be read costs only its own words, and only those not read yet. Throws only when cancelled.
     func transcribe(_ clips: [AudioClip]) async throws -> Outcome {
         var outcome = Outcome()
+        var heard: [(speech: TimedSpeech, clip: AudioClip)] = []
         var usesCloud = provider != .local
         for clip in clips {
             try Task.checkCancellation()
@@ -82,12 +83,22 @@ struct SessionTranscriber: Sendable {
                 outcome.isMissingWords = true
                 outcome.notice = "Some of what you said is missing. \(interrupted.reason.localizedDescription)"
             }
-            outcome.passages += speech.compactMap { SpokenPassage($0, in: clip) }
+            heard += speech.map { ($0, clip) }
         }
+        outcome.passages = Self.passages(heard)
         return outcome
     }
 
-    /// Reads the clip on this Mac instead, and all later ones, if the service fails and Whisper is here.
+    /// Redacted together, since a password may be said in the segment after its label, or even in the next clip.
+    static func passages(_ heard: [(speech: TimedSpeech, clip: AudioClip)]) -> [SpokenPassage] {
+        let texts = SecretRedactor.redactLabelled(heard.map { WhisperTextFilter.clean($0.speech.text, hadSpeech: true) })
+        return zip(heard, texts).compactMap { heard, text in
+            SpokenPassage(TimedSpeech(start: heard.speech.start, end: heard.speech.end, text: text), in: heard.clip)
+        }
+    }
+
+    /// Reads the clip on this Mac instead, and all later ones, if the service fails and Whisper is here. What the
+    /// service had read by then is only given up for words.
     private func transcribeInCloud(_ clip: AudioClip, usesCloud: inout Bool, notice: inout String?) async throws -> [TimedSpeech] {
         do {
             return try await cloudClient().transcribe(clip)
@@ -97,13 +108,17 @@ struct SessionTranscriber: Sendable {
             guard await models.isDownloaded else { throw interrupted }
             usesCloud = false
             notice = "\(interrupted.reason.localizedDescription) Your words were transcribed on this Mac instead."
+            func hasWords(_ speech: [TimedSpeech]) -> Bool { speech.contains { SpokenPassage($0, in: clip) != nil } }
+            let speech: [TimedSpeech]
             do {
-                return try await transcribeLocally(clip)
+                speech = try await transcribeLocally(clip)
             } catch {
                 let local = InterruptedTranscription(error)
-                let heardMore = (local.speech.last?.end ?? 0) > (interrupted.speech.last?.end ?? 0)
+                let heardMore = hasWords(local.speech) && (local.speech.last?.end ?? 0) > (interrupted.speech.last?.end ?? 0)
                 throw InterruptedTranscription(speech: heardMore ? local.speech : interrupted.speech, reason: local.reason)
             }
+            if hasWords(interrupted.speech), !hasWords(speech) { throw interrupted }
+            return speech
         }
     }
 
