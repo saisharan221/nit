@@ -222,6 +222,7 @@ private struct HUDView: View {
                         Text("Pin")
                         ShortcutBadge(model.shortcuts.pinIssue.displayString, fontSize: 10, opacity: 0.56)
                     }
+                    .fixedSize()
                     .padding(.horizontal, 10)
                     .frame(height: 24)
                 }
