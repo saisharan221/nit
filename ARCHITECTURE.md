@@ -5,7 +5,7 @@
 Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` and think out loud → press `⌘⇧P` whenever you spot something to freeze the screen, sketch on it and press Return → press `⌘⇧E` (or click **End**) to review the whole walkthrough and ship it as **Agent-Ready Markdown** or **Linear issues** (with embedded annotated screenshots and the recording) in one click. Nothing in between asks for typing: a session without a single pin is still a complete brief.
 
 ## 2. Hard Performance & Simplicity Budgets
-- **One third-party dependency:** WhisperKit, for on-device Whisper dictation. Everything else is Apple frameworks (`SwiftUI`, `AppKit`, `ScreenCaptureKit`, `Carbon`, `AVFoundation`, `AVKit`, `Speech`, `Network`, `ImageIO`, `UniformTypeIdentifiers`, `Security`).
+- **One third-party dependency:** WhisperKit, for on-device Whisper dictation. Everything else is Apple frameworks (`SwiftUI`, `AppKit`, `ScreenCaptureKit`, `Carbon`, `AVFoundation`, `AVKit`, `Speech`, `Network`, `ImageIO`, `UniformTypeIdentifiers`, `Security`, and `FoundationModels`, weakly linked, on macOS 26 and later).
 - **SwiftPM executable (`swift-tools-version: 6.0`, macOS 14+, arm64):** Compiles cleanly in seconds with zero Xcode project files.
 - **Memory:** `< 25 MB` idle, `< 80 MB` active session. Honest exception: annotating a pin on a 5K display briefly peaks around `~120 MB` (one full-resolution frame plus its annotated copy during PNG encoding) and drops back below `65 MB` as soon as the bitmaps are released. The Review window decodes screenshots at display size (`CGImageSourceCreateThumbnailAtIndex`, ≤1600px previews, 160px thumbnails) into one shared `NSCache` capped at `24 MB`, and cancels decodes when a view disappears. **Never retain `CGImage` / `IOSurface` frames** in long-lived arrays or SwiftUI `@State` — immediately encode to JPEG/PNG off the main thread and release bitmaps. Only the single active freeze-frame lives in memory while the pin overlay is open, and is nilled immediately on dismiss.
 - **CPU:** `< 0.5%` idle, `< 3%` active session. **No tight polling loops** — event-driven keyframe capture on clicks and app switches, throttled to `>= 2.5s`.
@@ -56,6 +56,7 @@ Sources/Pinpoint/
     VideoRecorder.swift         # SCStream -> AVAssetWriter (HEVC), one file per session
     VoiceTranscriber.swift      # Session-long narration: local Whisper, or Apple's on-device recognizer until it is ready
     VoiceFeedbackStructurer.swift # Speech -> title / note, plain text rules
+    OnDeviceTicketStructurer.swift # Speech -> title / note / expected / type, Apple's on-device model
     TelemetryBridge.swift       # Loopback HTTP listener for web/pinpoint-bridge.js, live only during a session
   UI/                           # Wave 2B (Craft macOS UI)
     MenuBarView.swift           # Menubar popover (Start/End, Pin, Permissions badges, Recent sessions)
@@ -100,7 +101,12 @@ scripts/
 - **Sketch, box, arrow:** `selectionRects`, `sketchStrokes` and `arrows` are stored in normalized top-left coordinates and drawn from the same paths on the live overlay and in the PNG. Boxes keep their numbered `#1`, `#2` badges; the pen is `#FF5A47` with a dark halo. The crop covers every mark. The frozen `CGImage` is dropped on Done or Esc.
 - **Exports are the whole story or only the chosen highlights.** With every highlight checked, or without any, a brief has the timeline and the video. With some unchecked it has neither, since they would give away the moment that was left out (`QASession.exportsWalkthrough`). With all of them unchecked there is nothing to copy or ship.
 - **Review never drops an edit silently.** Closing the window, opening another session and quitting all wait for `finishEditing()`. If saving fails, the window stays open with the edits, and only the user can discard them.
-- **Instant Local Transcript Structuring (Zero Extra API Keys):** `VoiceFeedbackStructurer` cleans filler words (`um`, `uh`, `like`) and derives a clean `title`, skipping openers such as "All right."; expected behavior is only ever typed by hand in Review.
+- **Instant Local Transcript Structuring (Zero Extra API Keys):** `VoiceFeedbackStructurer` cleans filler words (`um`, `uh`, `like`) and derives a clean `title`, skipping openers such as "All right.".
+- **On-device polish (Apple Intelligence, macOS 26+):** Review opens at once with that text; then `OnDeviceTicketStructurer` rewrites each untouched dictated highlight in the background (`structureTicketsOnDevice`), or any highlight on **Polish**. Without the model, after 8 s, or when it mentions a number nobody said, the text stays as it was. An expected behavior is kept only if the tester voiced one.
+  - Everything is redacted before the model sees it and again before it is used. Nothing leaves the Mac.
+  - `SessionReviewModel.polishQueue` decides whether a result still counts: editing or deleting a highlight, or the speech it came from, takes it out. Closing, switching sessions and quitting empty the queue and cancel the model.
+  - Polished text stays generated text. It keeps its links to the transcript (`sourceSegmentIDs`, `expectedSourceSegmentIDs`), so deleting that speech clears it too.
+  - `Generable` is implemented by hand: the `@Generable` macro plugin ships only with Xcode.
 
 ## 6. Web Bridge (Console Errors, Failed Requests, React Components)
 - **Lifecycle:** `TelemetryBridge` opens an `NWListener` on `127.0.0.1:47892` (`webBridgeEnabled`, `webBridgePort`) when a session starts and closes it, with all it received, when the session ends. There is no socket when idle.

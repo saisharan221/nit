@@ -134,6 +134,7 @@ pinpoint --show <id>   # specific session as Markdown
 
 - **Featherweight native Swift:** ~12 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3.5 MB/min for hardware H.265 video (toggleable in Settings).
 - **100% offline speech:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs locally on the Apple Neural Engine (~218 MB one-time model download). Audio never leaves your Mac.
+- **On-device polish:** On macOS 26 with Apple Intelligence, dictated highlights become clear tickets with Apple's local model. No API key, no download, nothing leaves your Mac.
 - **No cloud backend:** Everything lives in `~/.pinpoint/sessions/` until you choose to copy, pull via MCP, or ship to Linear.
 - **Automatic scrubbing:** Recognized tokens, keys, and OAuth redirect parameters are redacted from URLs and transcripts before saving. Raw keystrokes are never logged, and video/keyframes pause automatically during macOS Secure Input (password fields).
 - **You control what leaves your Mac:** Uncheck highlights or delete any line of your transcript in Review before exporting — removed speech is cleared from linked highlights too.
@@ -159,7 +160,7 @@ NOTARY_PROFILE=pinpoint VERSION=2.0.0 \
 **Building locally?** Create a self-signed *Code Signing* certificate named `Pinpoint Local Dev` in Keychain Access and trust it for code signing.
 `build-app.sh` picks it up automatically, so macOS keeps your Screen Recording, Accessibility and Mic permissions across rebuilds.
 
-Run the test suite (`321` tests):
+Run the test suite (`339` tests):
 
 ```sh
 D=/Library/Developer/CommandLineTools/Library/Developer

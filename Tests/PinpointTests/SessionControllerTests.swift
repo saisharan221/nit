@@ -55,6 +55,8 @@ func withController(
     // Never this Mac's microphone or screen. Set `startNarration` before turning narration on.
     settings.autoNarrateOnStart = false
     settings.recordSessionVideo = recordsVideo
+    // Never this Mac's language model. Set a fake `polisher` before turning it on.
+    settings.structureTicketsOnDevice = false
     // No background screenshots, and no shortcut anyone uses.
     settings.keyframeMinIntervalSeconds = .greatestFiniteMagnitude
     for (action, keyCode) in zip(HotKeyAction.allCases, [kVK_F13, kVK_F14, kVK_F15, kVK_F16]) {

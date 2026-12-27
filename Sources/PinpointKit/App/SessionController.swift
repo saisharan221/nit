@@ -21,6 +21,7 @@ struct SessionEnvironment {
     var renderBrief: @Sendable (QASession, URL) async -> String = {
         MarkdownExporter.renderSession($0, sessionDirectory: $1)
     }
+    var polisher: any TicketPolishing = OnDeviceTicketStructurer()
 }
 
 /// Runs a QA session end to end. Everything the user can do from a hotkey, the HUD, the menubar or a window goes
@@ -179,6 +180,7 @@ public final class SessionController: ObservableObject {
     @discardableResult
     public func prepareToQuit() async -> Bool {
         isQuitting = true
+        review.model?.cancelPolishing()
         cutOffCapture()
         invalidatePinFlows()
         overlay.cancel()
@@ -298,7 +300,8 @@ public final class SessionController: ObservableObject {
             await finishSession()
             // Outside the finalization, which Quit waits for: this may ask about unsaved edits of another session.
             guard finalizedSessionID == id, !isQuitting else { return }
-            do { try await showReview(of: id) } catch { report(error) }
+            do { try await showReview(of: id) } catch { return report(error) }
+            polishReview(of: id)
         }
     }
 
@@ -705,8 +708,16 @@ public final class SessionController: ObservableObject {
             totalBytes: recentSessions.first { $0.id == id }?.totalBytes ?? session.totalBytes,
             groupIssues: settingsStore.load().groupLinearIssues,
             pinShortcut: shortcuts.pinIssue.displayString,
-            actions: reviewActions(for: id)
+            actions: reviewActions(for: id),
+            polisher: environment.polisher
         )
+    }
+
+    /// Tidies a session that just ended while its review is already open.
+    func polishReview(of id: String) {
+        guard !isQuitting, settingsStore.load().structureTicketsOnDevice, let model = review.model, model.session.id == id
+        else { return }
+        model.polishSpokenHighlights()
     }
 
     func reviewActions(for id: String) -> SessionReviewActions {
@@ -867,6 +878,7 @@ public final class SessionController: ObservableObject {
             settings: settingsStore.load(),
             permissions: permissions,
             voiceModel: whisperModel,
+            polisher: environment.polisher,
             actions: SettingsActions(
                 onSaveSettings: { [weak self] in try self?.applySettings($0) },
                 onRecordingShortcut: { [weak self] isRecording in

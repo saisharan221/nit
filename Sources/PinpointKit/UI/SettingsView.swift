@@ -50,6 +50,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         settings: PinpointSettings,
         permissions: PermissionsManager,
         voiceModel: WhisperModelManager,
+        polisher: any TicketPolishing = OnDeviceTicketStructurer(),
         actions: SettingsActions
     ) {
         permissions.refresh()
@@ -62,6 +63,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
                 settings: settings,
                 permissions: permissions,
                 voiceModel: voiceModel,
+                polisher: polisher,
                 actions: actions
             ))
             host.sizingOptions = []
@@ -103,18 +105,22 @@ public struct SettingsView: View {
     @StateObject private var connections: AgentConnections
     @ObservedObject private var permissions: PermissionsManager
     @ObservedObject private var voiceModel: WhisperModelManager
+    @State private var polishAvailability: OnDeviceAvailability
+    private let polisher: any TicketPolishing
     private let actions: SettingsActions
 
     public init(
         settings: PinpointSettings,
         permissions: PermissionsManager,
         voiceModel: WhisperModelManager,
+        polisher: any TicketPolishing = OnDeviceTicketStructurer(),
         actions: SettingsActions
     ) {
         self.init(
             settings: settings,
             permissions: permissions,
             voiceModel: voiceModel,
+            polisher: polisher,
             actions: actions,
             connector: .forCurrentUser(),
             section: .aiApps
@@ -125,6 +131,7 @@ public struct SettingsView: View {
         settings: PinpointSettings,
         permissions: PermissionsManager,
         voiceModel: WhisperModelManager,
+        polisher: any TicketPolishing,
         actions: SettingsActions,
         connector: AgentConnector,
         section: SettingsSection
@@ -134,6 +141,8 @@ public struct SettingsView: View {
         _connections = StateObject(wrappedValue: AgentConnections(connector: connector))
         self.permissions = permissions
         self.voiceModel = voiceModel
+        self.polisher = polisher
+        _polishAvailability = State(initialValue: polisher.availability)
         self.actions = actions
     }
 
@@ -183,6 +192,8 @@ public struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
             connections.refresh()
+            // Apple Intelligence may have just been turned on in System Settings.
+            polishAvailability = polisher.availability
         }
     }
 
@@ -232,7 +243,7 @@ public struct SettingsView: View {
         case .aiApps: AIAppsSettings(connections: connections)
         case .shortcuts: ShortcutSettings(bindings: $settings.hotKeys, onRecording: actions.onRecordingShortcut)
         case .voiceAndCapture:
-            VoiceSettings(settings: $settings, model: voiceModel)
+            VoiceSettings(settings: $settings, model: voiceModel, polishAvailability: polishAvailability)
             WebBridgeSettings(settings: $settings)
             PermissionSettings(permissions: permissions)
             StorageSettings(settings: $settings, actions: actions)
@@ -317,7 +328,7 @@ private struct SettingsRow<Control: View>: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(title)
+            Text(title).layoutPriority(1)
             Spacer(minLength: 0)
             control
         }
@@ -678,6 +689,7 @@ private struct ShortcutSettings: View {
 private struct VoiceSettings: View {
     @Binding var settings: PinpointSettings
     @ObservedObject var model: WhisperModelManager
+    let polishAvailability: OnDeviceAvailability
 
     var body: some View {
         SettingsGroup(title: "Voice & Capture") {
@@ -688,6 +700,8 @@ private struct VoiceSettings: View {
             }
             toggle("Record lightweight H.265 video", $settings.recordSessionVideo)
                 .help("The active display, without sound, about 4 MB a minute. It pauses while you type a password.")
+            polishRow
+            RowDivider()
             SettingsRow(title: "Whisper model") {
                 Picker("Whisper model", selection: $settings.whisperModel) {
                     ForEach(WhisperModelVariant.allCases, id: \.self) { variant in
@@ -700,6 +714,27 @@ private struct VoiceSettings: View {
             }
             RowDivider()
             modelRow
+        }
+    }
+
+    private var polishRow: some View {
+        SettingsRow(title: "Polish highlights on-device") {
+            Note(polishAvailability.isAvailable
+                ? "Apple Intelligence ready"
+                : "Requires macOS 26 with Apple Intelligence enabled")
+            Toggle("Polish highlights on-device", isOn: $settings.structureTicketsOnDevice)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+                .disabled(!polishAvailability.isAvailable)
+        }
+        .help(polishHelp)
+    }
+
+    private var polishHelp: String {
+        switch polishAvailability {
+        case .available: "When a session ends, turns what you said into a clear title and note. Nothing leaves this Mac."
+        case .unavailable(let reason): reason
         }
     }
 
