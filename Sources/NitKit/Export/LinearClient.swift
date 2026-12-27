@@ -161,6 +161,14 @@ public struct LinearClient: LinearShipping {
                 failures.append((issue.identifier, try Self.reason(of: error)))
             }
         }
+        try Self.report(failures, outdated: outdated, updated: updated)
+        return updated
+    }
+
+    /// Throws if any issue failed or kept an outdated comment, naming those and the ones that are up to date.
+    static func report(
+        _ failures: [(identifier: String, reason: String)], outdated: [(identifier: String, reason: String)], updated: [LinearIssueResult]
+    ) throws {
         if let first = failures.first {
             let comments = outdated.first.map {
                 " Couldn’t update the context comment of \(outdated.map(\.identifier).joined(separator: ", ")): \($0.reason)"
@@ -174,7 +182,6 @@ public struct LinearClient: LinearShipping {
                 outdated.map(\.identifier), updated: updated.map(\.identifier), reason: first.reason
             )
         }
-        return updated
     }
 
     /// Why something failed, to show after what failed. Throws when it was only cancelled.
@@ -257,7 +264,7 @@ public struct LinearClient: LinearShipping {
             if let context { try await createComment(context + "\n\n" + Self.contextMarker(key), on: issue, authorization: authorization) }
             return
         }
-        let body = (context ?? "_The description says it all._") + "\n\n" + Self.contextMarker(key)
+        let body = (context ?? Self.emptyContext) + "\n\n" + Self.contextMarker(key)
         var failure: (any Error)?
         for comment in comments {
             try Task.checkCancellation()
@@ -276,12 +283,16 @@ public struct LinearClient: LinearShipping {
     /// What of `session` belongs in the issue of `pins`, by the rules of shipping: its story only with every highlight
     /// and only if it was filed with it, and text that may repeat what was said about other highlights only once those
     /// are in Linear too.
-    static func scoped(_ session: QASession, to pins: [PinItem], grouped: Bool, includesWalkthrough: Bool) -> QASession {
+    /// - Parameter repo: Where the issue is in GitHub. Highlights in another repository, which others can read, don't count
+    ///   as shipped.
+    static func scoped(
+        _ session: QASession, to pins: [PinItem], grouped: Bool, includesWalkthrough: Bool, repo: String? = nil
+    ) -> QASession {
         let coversEverything = grouped && pins.count == session.pins.count
         if coversEverything, includesWalkthrough, session.exportsWalkthrough { return session }
         // An issue filed without the story that now covers everything left out a highlight that is deleted since.
         let isEverythingShipped = !coversEverything && session.exportsWalkthrough
-            && session.pins.allSatisfy { $0.linearIssueIdentifier != nil }
+            && session.pins.allSatisfy { $0.linearIssueIdentifier != nil && (repo == nil || $0.linearIssueID == repo) }
         var scoped = session.withoutWalkthrough()
         scoped.pins = isEverythingShipped ? pins : pins.map { $0.inOwnText() }
         return scoped
@@ -633,14 +644,14 @@ public struct LinearClient: LinearShipping {
     // MARK: Content
 
     /// What an issue says, before its markers.
-    private struct Content {
+    struct Content {
         let title, description: String
         /// For the first comment. Nil when the description says it all.
         let context: String?
     }
 
     /// - Parameter grouped: The issue is about the session, or this part of it, rather than about a single highlight.
-    private static func content(
+    static func content(
         of session: QASession, pins: [PinItem], grouped: Bool, video: Recording, assetURLs: [String: String]
     ) -> Content {
         let title = if pins.isEmpty { walkthroughTitle(of: session) } else if grouped {
@@ -659,8 +670,8 @@ public struct LinearClient: LinearShipping {
     }
 
     /// Of issues that hold several highlights.
-    private static let sessionKeyPrefix = "nit-session-"
-    private static let pinKeyPrefix = "nit-pin-"
+    static let sessionKeyPrefix = "nit-session-"
+    static let pinKeyPrefix = "nit-pin-"
 
     /// Nit was called Pinpoint, and issues filed back then keep their keys.
     private static let formerKeyPrefix = "pinpoint-"
@@ -670,15 +681,18 @@ public struct LinearClient: LinearShipping {
         key.hasPrefix(formerKeyPrefix) ? "nit-" + key.dropFirst(formerKeyPrefix.count) : key
     }
 
-    private static func isSessionKey(_ key: String) -> Bool { currentForm(of: key).hasPrefix(sessionKeyPrefix) }
+    static func isSessionKey(_ key: String) -> Bool { currentForm(of: key).hasPrefix(sessionKeyPrefix) }
 
-    private static func walkthroughKey(of session: QASession) -> String { "nit-walkthrough-\(session.id)" }
+    static func walkthroughKey(of session: QASession) -> String { "nit-walkthrough-\(session.id)" }
 
     /// A visible footer, since Linear shows HTML comments, which older versions used, as text. Linear also takes the
     /// italics off the key, so what it returns must never be compared with this exactly.
     static func marker(_ key: String) -> String { "_Tracked by Nit · `\(key)`_" }
 
     static func contextMarker(_ key: String) -> String { "_Nit context · `\(key)`_" }
+
+    /// Replaces a context comment there is nothing left to say in.
+    static let emptyContext = "_The description says it all._"
 
     private static func uploadedURLs(_ session: QASession, _ pins: [PinItem]) -> [String: String] {
         var urls = pins.reduce(into: [String: String]()) { $0.merge($1.uploadedAssetURLs) { kept, _ in kept } }
@@ -688,7 +702,7 @@ public struct LinearClient: LinearShipping {
 
     static func marked(_ description: String, key: String) -> String { description + "\n\n" + marker(key) }
 
-    private static func keyPart(_ id: PinItem.ID) -> String { id.uuidString.lowercased() }
+    static func keyPart(_ id: PinItem.ID) -> String { id.uuidString.lowercased() }
 
     static func groupedTitle(for pins: [PinItem]) -> String {
         let first = SecretRedactor.redactLabelled(pins[0].displayTitle)

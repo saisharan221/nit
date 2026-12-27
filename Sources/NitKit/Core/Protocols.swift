@@ -105,6 +105,8 @@ public enum LinearShipEvent: Equatable, Sendable {
     case created(pinIDs: [PinItem.ID], issue: LinearIssueResult)
     /// What an older version didn't save about an issue it filed, read back from Linear.
     case identified(pinIDs: [PinItem.ID], issueID: String, includesWalkthrough: Bool)
+    /// Only from GitHub: the context comment of the issue of `pinIDs`, or of the walkthrough when empty.
+    case commented(pinIDs: [PinItem.ID], commentID: Int)
 }
 
 public protocol LinearShipping: Sendable {
@@ -166,6 +168,13 @@ public enum NitError: LocalizedError, Equatable, Sendable {
     case linearUpdateFailed([String], updated: [String], reason: String)
     /// Every issue in `updated` was, except that these still have an outdated context comment.
     case linearCommentsOutdated([String], updated: [String], reason: String)
+    case githubNotConnected
+    case githubTokenDenied
+    case githubRepoInvalid
+    /// The status is 0 when GitHub never answered.
+    case githubRequestFailed(String, status: Int = 0)
+    /// Carries the issues that were filed, and what went wrong with the rest or with their comments.
+    case githubShipIncomplete([String], reason: String)
     /// Carries the whole explanation.
     case nothingToExport(String)
     /// Carries the shortcuts macOS refused, for display.
@@ -199,6 +208,12 @@ public enum NitError: LocalizedError, Equatable, Sendable {
             "Updated \(updated.joined(separator: ", ")), but couldn’t update "
                 + (updated.count == 1 ? "its context comment" : "the context comment of \(outdated.joined(separator: ", "))")
                 + ": \(reason)"
+        case .githubNotConnected: "Connect GitHub in Settings first: add a token, or run “gh auth login” in Terminal."
+        case .githubTokenDenied: "Nit couldn’t read your saved GitHub token. Save it again in Settings."
+        // Doesn't repeat what was entered, which can be a token pasted into the wrong field.
+        case .githubRepoInvalid: "Enter your GitHub repository as owner/repo in Settings."
+        case .githubRequestFailed(let reason, _): "GitHub request failed: \(reason)"
+        case .githubShipIncomplete(let filed, let reason): "Created \(filed.joined(separator: ", ")). \(reason)"
         case .nothingToExport(let reason): reason
         case .shortcutsTaken(let shortcuts):
             "Another app is using \(shortcuts.joined(separator: " and ")). Choose a different shortcut in Settings."

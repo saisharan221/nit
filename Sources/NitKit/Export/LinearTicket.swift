@@ -1,6 +1,6 @@
 import Foundation
 
-/// What a Linear issue says, in two layers: a description a person can take in at a glance, and a first comment with
+/// What an issue in Linear or GitHub says, in two layers: a description a person can take in at a glance, and a first comment with
 /// everything an engineer or agent needs to dig in. All of it is redacted.
 enum LinearTicket {
     // MARK: Description
@@ -118,7 +118,7 @@ enum LinearTicket {
 
     // MARK: Text
 
-    /// Nil unless it was uploaded: local paths are dead links in Linear and expose the reporter's username.
+    /// Nil unless it was uploaded: local paths are dead links there and expose the reporter's username.
     private static func image(_ label: String, _ path: String, _ assetURLs: [String: String]) -> String? {
         assetURLs[path].map { "![\(label)](\(MarkdownExporter.linkTarget($0)))" }
     }

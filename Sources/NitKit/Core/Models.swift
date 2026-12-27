@@ -270,6 +270,15 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public var linearSubmissionKey: String?
     /// Linear-hosted copies of this pin's screenshots, keyed by relative path, so a retried ship never uploads twice.
     public var uploadedAssetURLs: [String: String]
+    /// The same for GitHub, where the repository and the number together name an issue. See `linked(to:)`.
+    public var githubIssueNumber: Int?
+    public var githubIssueURL: String?
+    public var githubIssueRepo: String?
+    public var githubIncludesWalkthrough: Bool?
+    var githubSubmissionKey: String?
+    /// The context comment Nit wrote, the only one an update may change.
+    var githubCommentID: Int?
+    var githubAssetURLs: [String: String]?
     public var isSelectedForExport: Bool
 
     /// - Parameter selectionRect: Shorthand for a single box; ignored when `selectionRects` isn't empty.
@@ -387,6 +396,13 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
             uploadedAssetURLs: try values.decodeIfPresent([String: String].self, forKey: .uploadedAssetURLs) ?? [:],
             isSelectedForExport: try values.decode(Bool.self, forKey: .isSelectedForExport)
         )
+        githubIssueNumber = try values.decodeIfPresent(Int.self, forKey: .githubIssueNumber)
+        githubIssueURL = try values.decodeIfPresent(String.self, forKey: .githubIssueURL)
+        githubIssueRepo = try values.decodeIfPresent(String.self, forKey: .githubIssueRepo)
+        githubIncludesWalkthrough = try values.decodeIfPresent(Bool.self, forKey: .githubIncludesWalkthrough)
+        githubSubmissionKey = try values.decodeIfPresent(String.self, forKey: .githubSubmissionKey)
+        githubCommentID = try values.decodeIfPresent(Int.self, forKey: .githubCommentID)
+        githubAssetURLs = try values.decodeIfPresent([String: String].self, forKey: .githubAssetURLs)
         ownText = try values.decodeIfPresent(OwnText.self, forKey: .ownText)
             ?? ownText(before: decoder.container(keyedBy: OldKeys.self).decodeIfPresent([UUID].self, forKey: .contextSegmentIDs) ?? [])
     }
@@ -612,6 +628,13 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
     public var walkthroughIssueIdentifier: String?
     public var walkthroughIssueURL: String?
     public var walkthroughLinearIssueID: String?
+    /// The same for the walkthrough's own issue in GitHub.
+    public var githubIssueNumber: Int?
+    public var githubIssueURL: String?
+    public var githubIssueRepo: String?
+    public var githubIncludesWalkthrough: Bool?
+    var githubSubmissionKey: String?
+    var githubCommentID: Int?
 
     public init(
         id: String,
@@ -668,6 +691,12 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
         walkthroughIssueIdentifier = try values.decodeIfPresent(String.self, forKey: .walkthroughIssueIdentifier)
         walkthroughIssueURL = try values.decodeIfPresent(String.self, forKey: .walkthroughIssueURL)
         walkthroughLinearIssueID = try values.decodeIfPresent(String.self, forKey: .walkthroughLinearIssueID)
+        githubIssueNumber = try values.decodeIfPresent(Int.self, forKey: .githubIssueNumber)
+        githubIssueURL = try values.decodeIfPresent(String.self, forKey: .githubIssueURL)
+        githubIssueRepo = try values.decodeIfPresent(String.self, forKey: .githubIssueRepo)
+        githubIncludesWalkthrough = try values.decodeIfPresent(Bool.self, forKey: .githubIncludesWalkthrough)
+        githubSubmissionKey = try values.decodeIfPresent(String.self, forKey: .githubSubmissionKey)
+        githubCommentID = try values.decodeIfPresent(Int.self, forKey: .githubCommentID)
     }
 
     /// Whether anything was said or recorded, so the session is worth keeping even without a highlight.
@@ -716,7 +745,7 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
 
     func linearIssueIdentifiers(covering pinIDs: [PinItem.ID]? = nil) -> [String] {
         var seen: Set<String> = []
-        return filedIssues(covering: pinIDs).map(\.identifier).filter { seen.insert($0).inserted }
+        return Self.names(of: filedIssues(covering: pinIDs).map { ($0.identifier, $0.id) }).filter { seen.insert($0).inserted }
     }
 
     /// Whether there is anything `withoutWalkthrough` would leave out.
@@ -917,6 +946,7 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
                 pins[index].linearIssueID = issueID
                 pins[index].linearIncludesWalkthrough = pins[index].linearIncludesWalkthrough ?? includesWalkthrough
             }
+        case .commented: break
         }
     }
 }
@@ -980,6 +1010,9 @@ public struct NitSettings: Codable, Equatable, Sendable {
     /// Status and label names for new issues. Empty, or a name Linear doesn't have, leaves them out.
     public var linearDefaultStateName = ""
     public var linearDefaultLabelName = ""
+    /// `owner/repo` for new GitHub issues. Empty hides GitHub in Review.
+    public var githubRepo = ""
+    public var githubLabel = ""
     public var maxUnpinnedKeyframes = 30
     public var keyframeMinIntervalSeconds = 2.5
     public var maxKeyframeWidth = 1280
@@ -1026,6 +1059,8 @@ public struct NitSettings: Codable, Equatable, Sendable {
             ?? defaults.linearDefaultStateName
         linearDefaultLabelName = try values.decodeIfPresent(String.self, forKey: .linearDefaultLabelName)
             ?? defaults.linearDefaultLabelName
+        githubRepo = try values.decodeIfPresent(String.self, forKey: .githubRepo) ?? defaults.githubRepo
+        githubLabel = try values.decodeIfPresent(String.self, forKey: .githubLabel) ?? defaults.githubLabel
         maxUnpinnedKeyframes = try values.decodeIfPresent(Int.self, forKey: .maxUnpinnedKeyframes)
             ?? defaults.maxUnpinnedKeyframes
         keyframeMinIntervalSeconds = try values.decodeIfPresent(Double.self, forKey: .keyframeMinIntervalSeconds)

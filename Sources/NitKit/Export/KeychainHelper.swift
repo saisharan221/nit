@@ -1,13 +1,14 @@
+import Darwin
 import Foundation
 import LocalAuthentication
 import Security
 
 public enum KeySource: String, Sendable {
     /// `denied`: a key is saved, but it can't be read.
-    case saved, environment, denied, none
+    case saved, environment, githubCLI, denied, none
 }
 
-/// Where the Linear key came from, or why there is none.
+/// Where the key for Linear or GitHub came from, or why there is none.
 public enum LinearKeyResolution: Equatable, Sendable {
     case found(key: String, source: KeySource)
     /// A key is saved but can't be read. Never silently replaced by another credential.
@@ -40,7 +41,7 @@ public struct APIKeyStatus: Equatable, Sendable {
 
     /// Keeps the last four characters, and nothing at all of a key too short to spare them.
     static func mask(_ key: String) -> String {
-        let prefix = ["lin_api_", "gsk_", "sk-ant-", "sk-"].first(where: key.hasPrefix) ?? ""
+        let prefix = ["lin_api_", "github_pat_", "ghp_", "gho_", "gsk_", "sk-ant-", "sk-"].first(where: key.hasPrefix) ?? ""
         return prefix + "••••••••" + (key.count >= 20 ? String(key.suffix(4)) : "")
     }
 }
@@ -96,7 +97,7 @@ struct KeychainHelper: Sendable {
                 case .none: return .missing
                 case .saved: contents[account] = key
                 // The Keychain has a problem, so nothing in it is touched.
-                case .denied, .environment: return .found(key)
+                case .denied, .environment, .githubCLI: return .found(key)
                 }
             }
             isReplaced = true
@@ -139,9 +140,68 @@ struct KeychainHelper: Sendable {
         return Self.trimmed(environment[Self.linearAccount]).map { .found(key: $0, source: .environment) } ?? .missing
     }
 
+    // MARK: GitHub
+
+    static let githubAccount = "github_token"
+
+    /// GitHub's token was never in the Keychain, so nothing looks for it there.
+    var forGitHub: KeychainHelper {
+        KeychainHelper(credentials: credentials, legacy: LegacyKeychain(status: { _ in .none }, read: { _ in .missing }, delete: { _ in }))
+    }
+
+    /// The first of GitHub's own environment variables that is set.
+    static func githubVariable(in environment: [String: String] = ProcessInfo.processInfo.environment) -> (name: String, token: String)? {
+        ["GITHUB_TOKEN", "GH_TOKEN"].lazy.compactMap { name in trimmed(environment[name]).map { (name, $0) } }.first
+    }
+
+    /// The saved token, then the environment, then the login of GitHub's own command line tool. A saved one that can't
+    /// be read stops there, as for Linear. Can take a few seconds; call off the main actor.
+    func resolveGitHubToken(
+        environment: [String: String] = ProcessInfo.processInfo.environment, cli: () -> String? = GitHubCLI.token
+    ) -> LinearKeyResolution {
+        switch forGitHub.readKey(account: Self.githubAccount) {
+        case .found(let token): return .found(key: token, source: .saved)
+        case .denied: return .denied
+        case .missing: break
+        }
+        if let variable = Self.githubVariable(in: environment) { return .found(key: variable.token, source: .environment) }
+        return Self.trimmed(cli()).map { .found(key: $0, source: .githubCLI) } ?? .missing
+    }
+
     static func trimmed(_ key: String?) -> String? {
         guard let key = key?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
         return key
+    }
+}
+
+/// Whoever uses `gh` is logged in to GitHub already.
+enum GitHubCLI {
+    private static let paths = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
+
+    @Sendable static func token() -> String? {
+        paths.first(where: FileManager.default.isExecutableFile).flatMap {
+            output(of: $0, ["auth", "token", "--hostname", "github.com"])
+        }
+    }
+
+    /// What it prints if it succeeds in time. Never goes through a shell.
+    static func output(of path: String, _ arguments: [String], within seconds: Double = 3) -> String? {
+        let process = Process()
+        process.executableURL = URL(filePath: path)
+        process.arguments = arguments
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        guard (try? process.run()) != nil else { return nil }
+        guard exited.wait(timeout: .now() + seconds) == .success else {
+            kill(process.processIdentifier, SIGKILL)
+            return nil
+        }
+        guard process.terminationStatus == 0 else { return nil }
+        return String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
     }
 }
 
