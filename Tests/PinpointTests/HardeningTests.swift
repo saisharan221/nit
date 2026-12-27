@@ -77,6 +77,7 @@ private final class ReviewHost {
             },
             onDeletePin: { _ in },
             onCopyBrief: {},
+            onCopyPin: { _ in },
             onShipToLinear: { _, _ in QASession(id: "s") },
             onOpenFolder: {},
             onReexportBundle: { [self] in

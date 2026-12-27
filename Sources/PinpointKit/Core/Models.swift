@@ -114,7 +114,7 @@ public struct KeyframeRef: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-/// v1.1 telemetry slot; always empty in v1.
+/// A request the page made that failed, reported by the web bridge.
 public struct FailedRequestSummary: Codable, Equatable, Sendable {
     public let method: String
     public let url: String
@@ -161,6 +161,8 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public var reproSteps: [ActionEvent]
     public var consoleErrors: [String]
     public var failedRequests: [FailedRequestSummary]
+    /// What was last clicked on the page, e.g. `SaveBar (button.primary)`. Nil without the web bridge.
+    public var componentHint: String?
     public var linearIssueIdentifier: String?
     public var linearIssueURL: String?
     /// Embedded in the issue description and saved before `issueCreate`, so a retry can find an issue whose
@@ -192,6 +194,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         reproSteps: [ActionEvent] = [],
         consoleErrors: [String] = [],
         failedRequests: [FailedRequestSummary] = [],
+        componentHint: String? = nil,
         linearIssueIdentifier: String? = nil,
         linearIssueURL: String? = nil,
         linearSubmissionKey: String? = nil,
@@ -218,6 +221,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         self.reproSteps = reproSteps
         self.consoleErrors = consoleErrors
         self.failedRequests = failedRequests
+        self.componentHint = componentHint
         self.linearIssueIdentifier = linearIssueIdentifier
         self.linearIssueURL = linearIssueURL
         self.linearSubmissionKey = linearSubmissionKey
@@ -249,6 +253,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
             reproSteps: try values.decode([ActionEvent].self, forKey: .reproSteps),
             consoleErrors: try values.decode([String].self, forKey: .consoleErrors),
             failedRequests: try values.decode([FailedRequestSummary].self, forKey: .failedRequests),
+            componentHint: try values.decodeIfPresent(String.self, forKey: .componentHint),
             linearIssueIdentifier: try values.decodeIfPresent(String.self, forKey: .linearIssueIdentifier),
             linearIssueURL: try values.decodeIfPresent(String.self, forKey: .linearIssueURL),
             linearSubmissionKey: try values.decodeIfPresent(String.self, forKey: .linearSubmissionKey),
@@ -384,6 +389,9 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
     /// The user removed the local model, so dictation must not download it again on its own.
     public var whisperModelRemoved = false
     public var hotKeys = HotKeyBindings()
+    /// Listen on this Mac only, and only during a session, for errors sent by `web/pinpoint-bridge.js`.
+    public var webBridgeEnabled = true
+    public var webBridgePort: UInt16 = 47892
 
     public init() {}
 
@@ -404,6 +412,8 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         whisperModelRemoved = try values.decodeIfPresent(Bool.self, forKey: .whisperModelRemoved)
             ?? defaults.whisperModelRemoved
         hotKeys = try values.decodeIfPresent(HotKeyBindings.self, forKey: .hotKeys) ?? defaults.hotKeys
+        webBridgeEnabled = try values.decodeIfPresent(Bool.self, forKey: .webBridgeEnabled) ?? defaults.webBridgeEnabled
+        webBridgePort = try values.decodeIfPresent(UInt16.self, forKey: .webBridgePort) ?? defaults.webBridgePort
     }
 }
 

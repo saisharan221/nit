@@ -626,6 +626,17 @@ enum EditingShortcuts {
     }
 }
 
+extension NSWindow {
+    /// In front of every other app, even when macOS doesn't let Pinpoint become active: a menubar-only app opening a
+    /// window from a hotkey or the pill is often refused, which left the window behind the browser.
+    func bringToFront() {
+        if isMiniaturized { deminiaturize(nil) }
+        NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        orderFrontRegardless()
+        makeKeyAndOrderFront(nil)
+    }
+}
+
 final class EditableWindow: NSWindow {
     /// A window whose canvas runs up behind the traffic lights.
     static func onCanvas(title: String, size: NSSize, minSize: NSSize, styleMask: NSWindow.StyleMask = []) -> EditableWindow {

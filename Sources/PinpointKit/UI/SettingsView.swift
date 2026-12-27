@@ -69,8 +69,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             window.center()
             self.window = window
         }
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        window?.bringToFront()
     }
 
     public func close() { window?.close() }
@@ -234,6 +233,7 @@ public struct SettingsView: View {
         case .shortcuts: ShortcutSettings(bindings: $settings.hotKeys, onRecording: actions.onRecordingShortcut)
         case .voiceAndCapture:
             VoiceSettings(settings: $settings, model: voiceModel)
+            WebBridgeSettings(settings: $settings)
             PermissionSettings(permissions: permissions)
             StorageSettings(settings: $settings, actions: actions)
         case .linear: LinearSettings(settings: $settings, keyStatus: $keyStatus, actions: actions)
@@ -718,6 +718,58 @@ private struct VoiceSettings: View {
         SettingsButton(title, .ghost) { Task { await model.remove() } }
     }
 }
+
+// MARK: - Web bridge
+
+private struct WebBridgeSettings: View {
+    @Binding var settings: PinpointSettings
+    @State private var didCopy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(title: "Web pages") {
+                SettingsRow(title: "Web Bridge (localhost:\(String(settings.webBridgePort)))") {
+                    SettingsButton(didCopy ? "Copied" : "Copy Snippet", .ghost, action: copySnippet)
+                        .help("Copy the script to add to your web app")
+                    Toggle("Web Bridge", isOn: $settings.webBridgeEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .help("Add console errors, failed requests and React component names to pins. Listens on this Mac, only during a session.")
+                }
+            }
+            if let error { InlineError(message: error) }
+        }
+    }
+
+    private func copySnippet() {
+        guard let snippet = WebBridgeSnippet.load(port: settings.webBridgePort) else {
+            return error = "The snippet is missing from this build. Copy web/pinpoint-bridge.js from the repository instead."
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(snippet, forType: .string)
+        error = nil
+        didCopy = true
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            didCopy = false
+        }
+    }
+}
+
+/// `web/pinpoint-bridge.js`, which `build-app.sh` puts in the app's resources.
+enum WebBridgeSnippet {
+    static func load(
+        from url: URL? = Bundle.main.url(forResource: "pinpoint-bridge", withExtension: "js"),
+        port: UInt16
+    ) -> String? {
+        let source = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        return source?.replacingOccurrences(of: "127.0.0.1:\(PinpointSettings().webBridgePort)", with: "127.0.0.1:\(port)")
+    }
+}
+
+// MARK: - Permissions
 
 private struct PermissionSettings: View {
     @ObservedObject var permissions: PermissionsManager

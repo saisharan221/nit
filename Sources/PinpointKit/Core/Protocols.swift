@@ -128,6 +128,7 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     case captureFailed(String)
     case voiceUnavailable(String)
     case storageFailed(String)
+    case webBridgeFailed(port: UInt16, reason: String)
     case sessionNotFound(String)
     case linearAPIKeyMissing
     case linearAPIKeyDenied
@@ -145,6 +146,7 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
         case .captureFailed(let reason): "Couldn't capture the screen: \(reason)"
         case .voiceUnavailable(let reason): "Dictation is unavailable: \(reason)"
         case .storageFailed(let reason): "Couldn't save or read session files: \(reason)"
+        case .webBridgeFailed(let port, let reason): "Web Bridge couldn't listen on port \(port): \(reason)"
         case .sessionNotFound(let id): "No session found for “\(id)”."
         case .linearAPIKeyMissing: "Add a Linear API key in Settings first."
         case .linearAPIKeyDenied:

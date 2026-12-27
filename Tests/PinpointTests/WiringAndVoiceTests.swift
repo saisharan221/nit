@@ -6,8 +6,8 @@ import Testing
 
 // MARK: - Helpers
 
-private func structure(_ transcript: String, expected: String = "") -> VoiceFeedback {
-    VoiceFeedbackStructurer.structure(transcript, expectedBehavior: expected)
+private func structure(_ transcript: String) -> VoiceFeedback {
+    VoiceFeedbackStructurer.structure(transcript)
 }
 
 private func makeImage(width: Int, height: Int) throws -> CGImage {
@@ -67,35 +67,33 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
 // MARK: - Voice structuring
 
 @Suite struct VoiceFeedbackStructurerTests {
-    @Test func turnsRamblingIntoFields() {
+    @Test func turnsRamblingIntoATitleAndANote() {
         let raw = "Um, so basically the save button, like, does nothing when I click it, but it should uh show a toast."
         let feedback = structure(raw)
-        #expect(feedback.note == "The save button does nothing when I click it")
-        #expect(feedback.expectedBehavior == "It should show a toast.")
-        #expect(feedback.title == "The save button does nothing when I click it")
+        #expect(feedback.note == "The save button does nothing when I click it, but it should show a toast.")
+        #expect(feedback.title == "The save button does nothing when I click it, but it should show…")
         #expect(feedback.rawVoiceTranscript == raw)
     }
 
     @Test(arguments: [
-        ("The chart is empty. It's supposed to load last week.", "The chart is empty.", "It's supposed to load last week."),
-        ("The header scrolls away and it needs to stay pinned.", "The header scrolls away", "It needs to stay pinned."),
-        ("This was expected to open a modal, instead it goes to a new page.", "It goes to a new page.", "This was expected to open a modal"),
-        ("The badge ought to be green. It is red. Same on mobile.", "It is red. Same on mobile.", "The badge ought to be green."),
-        ("When I click save, it should show a toast.", "", "When I click save, it should show a toast."),
-        ("The button should be blue instead of red.", "", "The button should be blue instead of red."),
-        ("It shows an alert instead of a toast but it should just save quietly.", "It shows an alert instead of a toast", "It should just save quietly."),
-        ("The table overflows on small screens.", "The table overflows on small screens.", ""),
+        ("All right. The loading here is always quite buggy. It jumps.", "The loading here is always quite buggy"),
+        ("Alright. Okay. So. The menu flickers", "The menu flickers"),
+        ("Okay. The chart is empty.", "The chart is empty"),
+        ("OK, um. Hey. I think the badge is wrong.", "The badge is wrong"),
+        ("Well... the footer overlaps", "The footer overlaps"),
+        ("All right, just testing this page", "Just testing this page"),
+        ("Uh. The errors pile up.", "The errors pile up"),
+        ("Well spaced rows would help.", "Well spaced rows would help"),
+        ("Hey-there banner is cut off", "Hey-there banner is cut off"),
+        ("All right.", "All right"),
     ])
-    func splitsExpectedBehavior(raw: String, note: String, expected: String) {
-        let feedback = structure(raw)
-        #expect(feedback.note == note)
-        #expect(feedback.expectedBehavior == expected)
+    func skipsThroatClearingInTitles(raw: String, title: String) {
+        #expect(structure(raw).title == title)
     }
 
-    @Test func respectsExpectedBehaviorTypedByHand() {
-        let feedback = structure("Uh the total is wrong and it should be 42", expected: " Matches the invoice ")
-        #expect(feedback.expectedBehavior == "Matches the invoice")
-        #expect(feedback.note == "The total is wrong and it should be 42")
+    @Test func keepsTheWholeNoteInOnePiece() {
+        let feedback = structure("Okay. All right. The chart is empty. It should load last week.")
+        #expect(feedback.note == "All right. The chart is empty. It should load last week.")
     }
 
     @Test(arguments: [
@@ -254,8 +252,8 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         let raw = "um the chart is empty. It should load last week"
         let pin = makePin(from: PinDraft(note: raw, selectionRects: boxes, rawVoiceTranscript: raw))
         #expect(pin.title == "The chart is empty")
-        #expect(pin.note == "The chart is empty.")
-        #expect(pin.expectedBehavior == "It should load last week")
+        #expect(pin.note == "The chart is empty. It should load last week")
+        #expect(pin.expectedBehavior.isEmpty)
         #expect(pin.rawVoiceTranscript == raw)
         #expect(pin.selectionRects == boxes && pin.selectionRect == boxes[0])
     }
@@ -292,6 +290,22 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         #expect(markdown.contains("\n\n> **Raw voice:** um the chart is empty [REDACTED]\n\n"))
         pin.rawVoiceTranscript = "The chart is empty."
         #expect(!MarkdownExporter.renderPin(pin, sessionDirectory: directory).contains("Raw voice"))
+    }
+
+    @Test(arguments: [
+        ("I mean, as you can see here, Sira is like just-- Saying things.", "As you can see here, Sira is like just-- Saying things.", false),
+        ("And so the scope stuff doesn’t make sense", "The scope stuff doesn't make sense.", false),
+        ("She just... explaining, um, that it is zero", "She just.. Explaining that it is zero", false),
+        ("um uh like the total is wrong", "The total is wrong", false),
+        ("The total is wrong on the invoice", "The total is wrong", true),
+        ("The total is right", "The total is wrong", true),
+        ("The total is wrong", "", true),
+        ("um", "", false),
+    ])
+    func hidesRawVoiceThatOnlyRepeatsTheNote(raw: String, note: String, isShown: Bool) {
+        let pin = PinItem(note: note, appName: "Chrome", rawVoiceTranscript: raw)
+        let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: URL(fileURLWithPath: "/tmp/s"))
+        #expect(markdown.contains("> **Raw voice:**") == isShown)
     }
 }
 

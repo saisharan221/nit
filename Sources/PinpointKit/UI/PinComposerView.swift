@@ -4,7 +4,6 @@ import SwiftUI
 /// What the user entered for one pin.
 public struct PinDraft: Equatable, Sendable {
     public var note: String
-    public var expectedBehavior: String
     public var type: PinType
     /// Empty for a full-screen pin.
     public var selectionRects: [NormalizedRect]
@@ -18,14 +17,12 @@ public struct PinDraft: Equatable, Sendable {
 
     public init(
         note: String = "",
-        expectedBehavior: String = "",
         type: PinType = .bug,
         selectionRects: [NormalizedRect] = [],
         rawVoiceTranscript: String? = nil,
         isDictated: Bool = false
     ) {
         self.note = note
-        self.expectedBehavior = expectedBehavior
         self.type = type
         self.selectionRects = selectionRects
         self.rawVoiceTranscript = rawVoiceTranscript
@@ -44,8 +41,6 @@ public struct PinDraft: Equatable, Sendable {
 public struct PinComposerView<Voice: VoiceTranscribing>: View {
     static var width: CGFloat { 356 }
 
-    private enum Field { case note, expected }
-
     @ObservedObject private var voice: Voice
     private let boxCount: Int
     private let onUndoBox: () -> Void
@@ -61,7 +56,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     @State private var isStartingVoice = false
     @State private var isSubmitting = false
     @State private var voiceError: String?
-    @FocusState private var focus: Field?
+    @FocusState private var isNoteFocused: Bool
 
     /// - Parameters:
     ///   - initialVoiceText: Narration from before the composer opened; starts the note.
@@ -103,7 +98,6 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         VStack(alignment: .leading, spacing: 10) {
             typeChips
             noteField
-            expectedField
             boxRow
             Rectangle()
                 .fill(PinpointTheme.darkDivider)
@@ -125,7 +119,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         .shadow(color: .black.opacity(0.38), radius: 20, y: 10)
         .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
         .environment(\.colorScheme, .dark)
-        .onAppear { focus = .note }
+        .onAppear { isNoteFocused = true }
         .onChange(of: voice.transcript) { _, transcript in
             if let note = speech.heard(transcript) { draft.note = note }
         }
@@ -167,7 +161,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
         }
     }
 
-    // MARK: Fields
+    // MARK: Note
 
     private var noteField: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -176,7 +170,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
                 .font(.system(size: 13.5))
                 .foregroundStyle(.white.opacity(0.94))
                 .lineLimit(3...8)
-                .focused($focus, equals: .note)
+                .focused($isNoteFocused)
                 .onSubmit(submit)
                 .onKeyPress(.return, phases: .down, action: insertNewlineIfShifted)
 
@@ -192,21 +186,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
             }
         }
         .padding(10)
-        .fieldChrome(isFocused: focus == .note)
-    }
-
-    private var expectedField: some View {
-        TextField("Expected behavior (optional)", text: $draft.expectedBehavior, axis: .vertical)
-            .textFieldStyle(.plain)
-            .font(.system(size: 12.5))
-            .foregroundStyle(.white.opacity(0.88))
-            .lineLimit(1...4)
-            .focused($focus, equals: .expected)
-            .onSubmit(submit)
-            .onKeyPress(.return, phases: .down, action: insertNewlineIfShifted)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .fieldChrome(isFocused: focus == .expected)
+        .fieldChrome(isFocused: isNoteFocused)
     }
 
     private func insertNewlineIfShifted(_ press: KeyPress) -> KeyPress.Result {
@@ -288,7 +268,7 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
                 speech.dictationFailed()
                 voiceError = error.localizedDescription
             }
-            focus = .note
+            isNoteFocused = true
         }
     }
 
@@ -363,7 +343,6 @@ public struct PinComposerView<Voice: VoiceTranscribing>: View {
     private func finishSubmit() {
         var trimmed = draft
         trimmed.note = draft.note.trimmingCharacters(in: .whitespacesAndNewlines)
-        trimmed.expectedBehavior = draft.expectedBehavior.trimmingCharacters(in: .whitespacesAndNewlines)
         (trimmed.isDictated, trimmed.rawVoiceTranscript) = speech.voiceFields(for: trimmed.note)
         onSubmit(trimmed)
     }

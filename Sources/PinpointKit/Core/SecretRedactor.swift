@@ -183,6 +183,7 @@ extension PinItem {
         pin.url = url.map(SecretRedactor.sanitizeURL)
         pin.reproSteps = reproSteps.map { $0.redacted() }
         pin.consoleErrors = consoleErrors.map(SecretRedactor.redact)
+        pin.componentHint = componentHint.map(SecretRedactor.redact)
         pin.failedRequests = failedRequests.map { request in
             FailedRequestSummary(
                 method: request.method,

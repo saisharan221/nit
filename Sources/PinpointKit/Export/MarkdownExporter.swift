@@ -19,16 +19,66 @@ public enum MarkdownExporter {
             "- **Session JSON:** `\(sessionDirectory.appendingPathComponent("session.json").path)`",
         ].joined(separator: "\n")
 
-        let sections = pins.map { renderPin($0, sessionDirectory: sessionDirectory) }
+        // Each pin stores its own full trail, so after the first only what happened since the pin above is worth repeating.
+        var shown = ShownSteps()
+        var sections: [String] = []
+        for (offset, pin) in pins.enumerated() {
+            let trail = offset == 0 ? fullTrail(of: pin) : Trail(
+                label: "Steps since Pin #\(pins[offset - 1].index)",
+                steps: pin.reproSteps.filter { $0.kind != .pin && !shown.contains($0) }
+            )
+            shown.insert(pin.reproSteps)
+            sections.append(renderPin(pin, trail: trail, sessionDirectory: sessionDirectory, assetURLOverrides: [:]))
+        }
         return ([header] + sections).joined(separator: "\n\n---\n\n") + "\n"
     }
 
+    /// One pin on its own, with its full repro trail.
     /// - Parameter assetURLOverrides: Hosted URLs keyed by the pin's relative asset path, e.g.
     ///   `["pins/pin-001-annotated.png": "https://uploads.linear.app/…"]`. Other assets keep their absolute local path.
     public static func renderPin(
         _ pin: PinItem,
         sessionDirectory: URL,
         assetURLOverrides: [String: String] = [:]
+    ) -> String {
+        renderPin(pin, trail: fullTrail(of: pin), sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides)
+    }
+
+    private struct Trail {
+        let label: String
+        let steps: [ActionEvent]
+    }
+
+    private static func fullTrail(of pin: PinItem) -> Trail { Trail(label: "Repro Trail", steps: pin.reproSteps) }
+
+    /// Steps already printed for earlier pins, matched by ID or by time and text.
+    private struct ShownSteps {
+        private struct Moment: Hashable {
+            let milliseconds: Int64
+            let summary: String
+
+            init(_ step: ActionEvent) {
+                milliseconds = Int64((step.timestamp.timeIntervalSince1970 * 1000).rounded())
+                summary = step.summary
+            }
+        }
+
+        private var ids: Set<ActionEvent.ID> = []
+        private var moments: Set<Moment> = []
+
+        mutating func insert(_ steps: [ActionEvent]) {
+            ids.formUnion(steps.map(\.id))
+            moments.formUnion(steps.map(Moment.init))
+        }
+
+        func contains(_ step: ActionEvent) -> Bool { ids.contains(step.id) || moments.contains(Moment(step)) }
+    }
+
+    private static func renderPin(
+        _ pin: PinItem,
+        trail: Trail,
+        sessionDirectory: URL,
+        assetURLOverrides: [String: String]
     ) -> String {
         func image(_ label: String, _ path: String?) -> String? {
             // A tampered `session.json` or a planted symlink mustn't point agents at files outside the session.
@@ -41,22 +91,23 @@ public enum MarkdownExporter {
             "- App: \(singleLine(pin.appName))",
             pin.windowTitle.flatMap { nonEmpty(singleLine($0)) }.map { "- Window: \($0)" },
             pin.url.flatMap { nonEmpty(sanitized(url: $0)) }.map { "- URL: \($0)" },
+            pin.componentHint.flatMap { nonEmpty(singleLine($0)) }.map { "- Component: \($0)" },
         ].compactMap(\.self)
         let screenshots = [
             image("Annotated", pin.annotatedImagePath),
             image("Cropped", pin.croppedImagePath),
             image("Before", pin.beforeKeyframePath),
         ].compactMap(\.self)
-        let steps = pin.reproSteps.enumerated().map { "\($0.offset + 1). \(describe($0.element))" }
+        let steps = trail.steps.enumerated().map { "\($0.offset + 1). \(describe($0.element))" }
 
         return [
             "## Pin #\(pin.index) [\(pin.type.label)] — \(singleLine(pin.displayTitle))",
             block("Note / Observed", pin.note),
             block("Expected", pin.expectedBehavior),
-            rawVoice(of: pin),
+            exportedRawVoice(of: pin).map { "> **Raw voice:** \($0)" },
             list("Context", context),
             list("Screenshots", screenshots),
-            list("Repro Trail", steps),
+            list(trail.label, steps),
             codeBlock("Console Errors", pin.consoleErrors),
             list("Failed Requests", pin.failedRequests.map(describe)),
         ].compactMap(\.self).joined(separator: "\n\n")
@@ -68,21 +119,25 @@ public enum MarkdownExporter {
         nonEmpty(SecretRedactor.redact(text)).map { "**\(label):** \($0)" }
     }
 
-    /// The verbatim dictation, unless the note already says the same.
-    private static func rawVoice(of pin: PinItem) -> String? {
-        guard let raw = pin.rawVoiceTranscript.flatMap({ nonEmpty(singleLine($0)) }), raw != singleLine(pin.note) else {
-            return nil
-        }
-        return "> **Raw voice:** \(raw)"
+    /// The verbatim dictation, unless the note already says the same apart from fillers and punctuation.
+    static func exportedRawVoice(of pin: PinItem) -> String? {
+        guard let raw = pin.rawVoiceTranscript.flatMap({ nonEmpty(singleLine($0)) }),
+              !VoiceFeedbackStructurer.saysTheSame(raw, as: singleLine(pin.note))
+        else { return nil }
+        return raw
     }
 
     private static func list(_ label: String, _ lines: [String]) -> String? {
         lines.isEmpty ? nil : "**\(label):**\n\n" + lines.joined(separator: "\n")
     }
 
-    /// Four backticks, so a log line containing a normal ``` fence can't close the block early.
+    /// The fence is longer than any run of backticks inside, so nothing a page logs can close the block early.
     private static func codeBlock(_ label: String, _ lines: [String]) -> String? {
-        lines.isEmpty ? nil : "**\(label):**\n\n````text\n\(SecretRedactor.redact(lines.joined(separator: "\n")))\n````"
+        guard !lines.isEmpty else { return nil }
+        let text = SecretRedactor.redact(lines.joined(separator: "\n"))
+        let longestRun = text.split { $0 != "`" }.map(\.count).max() ?? 0
+        let fence = String(repeating: "`", count: max(4, longestRun + 1))
+        return "**\(label):**\n\n\(fence)text\n\(text)\n\(fence)"
     }
 
     private static func describe(_ event: ActionEvent) -> String {

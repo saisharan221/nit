@@ -42,11 +42,11 @@ A 34 pt pill appears at the bottom of your screen. It never takes focus, so the 
 
 The screen freezes in about 60 ms and Pinpoint starts listening. Drag box `#1`, then `#2`, and keep talking: drawing never interrupts dictation. Speech is transcribed on your Mac by [WhisperKit](https://github.com/argmaxinc/WhisperKit) on the Apple Neural Engine.
 
-Say "it should close after saving" and that sentence becomes the expected behavior.
+Your words become the note, with the "um"s removed and a short title on top.
 
 ### 3. End and review · `⌘⇧E`
 
-Every pin arrives with full-resolution annotated and cropped PNGs, the page URL with secrets removed, the steps that led there, and separate notes for what happened and what you expected.
+Every pin arrives with full-resolution annotated and cropped PNGs, the page URL with secrets removed, and the steps that led there. Click **+ Add expected** if you also want to spell out what should have happened.
 
 <p align="center">
   <img src="docs/images/review-trail.png" width="820" alt="The same pin scrolled down: page, app and window, then four timestamped steps leading up to the bug">
@@ -57,7 +57,7 @@ Every pin arrives with full-resolution annotated and cropped PNGs, the page URL 
 | Send it to | How |
 | --- | --- |
 | **Your AI app** | Ask it to "fix the bugs in my latest Pinpoint session". Works with Claude Desktop, Claude Code, Cursor, Codex, Windsurf, VS Code and Gemini CLI, plus any other MCP client such as T3 Code. |
-| **Any chat** | **Copy Brief** puts a clean Markdown brief on your clipboard. |
+| **Any chat** | **Copy 5 Pins** puts every checked pin on your clipboard as one clean Markdown brief. **Copy Pin** takes just the one you are looking at. |
 | **Linear** | **Ship to Linear** creates one issue per pin, or one for the whole session, with the screenshots uploaded. |
 
 ## Built for engineers and everyone else
@@ -73,6 +73,16 @@ Connecting adds one entry to that app's settings and leaves the rest of the file
 
 **Everything else lives in the menubar.** Start a session, take a single **Quick Pin**, or reopen anything recent.
 
+## Optional Web Bridge (Console, API & React Components)
+
+Testing your own web app? Add [`web/pinpoint-bridge.js`](web/pinpoint-bridge.js) to it and each pin also gets recent console errors, failed `fetch` calls and the React component you last clicked.
+
+1. Click **Copy Snippet** in **Settings → Voice & Capture** and load it before your app, as a `<script>` or an import from client code.
+2. On `localhost` it just works. On any other address it stays off until you open the site once with `?pinpoint=1`, so your visitors never get a permission prompt. `?pinpoint=0` turns it off again.
+3. Chrome 142 and later asks once whether the site may reach this device. Click **Allow**.
+
+Pinpoint listens on `127.0.0.1:47892` only while a session is running. Secrets are removed on arrival, and a pin only gets reports from the site it was made on. The script never reads request headers, cookies, request bodies or what you type. While no session is running, the browser console may show a refused connection now and then, at most about two a minute.
+
 ## Privacy and performance by design
 
 | What | How it works |
@@ -83,6 +93,7 @@ Connecting adds one entry to that app's settings and leaves the rest of the file
 | **Dictation** | On-device only. Whisper downloads once (about 218 MB); Apple's on-device recognizer covers until it's ready |
 | **Secrets** | Recognized tokens, keys and OAuth redirect parameters are removed from URLs and text before anything is saved |
 | **Password fields** | Background screenshots pause while macOS Secure Input is on or after you click a sensitive field. Keystrokes are never recorded |
+| **Network** | No open port when idle. The optional Web Bridge accepts connections from this Mac only, and only during a session |
 | **Backend** | None. Sessions stay in `~/.pinpoint/sessions/` until you copy, connect or ship them |
 
 Redaction covers text and URLs, not pixels. Whatever is visible when you pin is in the screenshot, so check it in review before you share.

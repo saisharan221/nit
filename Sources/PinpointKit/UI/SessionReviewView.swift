@@ -7,13 +7,15 @@ public struct SessionReviewActions {
     public var onUpdatePin: @MainActor (PinItem) async throws -> Void
     public var onDeletePin: @MainActor (PinItem.ID) async throws -> Void
     public var onCopyBrief: @MainActor () async throws -> Void
+    public var onCopyPin: @MainActor (PinItem.ID) async throws -> Void
     public var onShipToLinear: @MainActor (_ pinIDs: [PinItem.ID], _ grouped: Bool) async throws -> QASession
     public var onOpenFolder: @MainActor () -> Void
     public var onReexportBundle: @MainActor () async throws -> Void
 
     /// - Parameters:
     ///   - onUpdatePin: Called about 0.4s after the last keystroke, and before copy, ship and close.
-    ///   - onCopyBrief: Pending edits are already saved when this runs.
+    ///   - onCopyBrief: Copies every selected pin. Pending edits are already saved when this runs.
+    ///   - onCopyPin: Copies just this pin, selected or not. Pending edits are already saved too.
     ///   - onShipToLinear: Ship exactly `pinIDs`: selected pins that have no issue yet, so shipping twice never
     ///     files duplicates. Return the session with `linearIssueIdentifier` and `linearIssueURL` filled in.
     ///   - onReexportBundle: Called after edits or a deletion are saved, to keep `bundle.md` current for MCP.
@@ -21,6 +23,7 @@ public struct SessionReviewActions {
         onUpdatePin: @escaping @MainActor (PinItem) async throws -> Void,
         onDeletePin: @escaping @MainActor (PinItem.ID) async throws -> Void,
         onCopyBrief: @escaping @MainActor () async throws -> Void,
+        onCopyPin: @escaping @MainActor (PinItem.ID) async throws -> Void,
         onShipToLinear: @escaping @MainActor (_ pinIDs: [PinItem.ID], _ grouped: Bool) async throws -> QASession,
         onOpenFolder: @escaping @MainActor () -> Void,
         onReexportBundle: @escaping @MainActor () async throws -> Void
@@ -28,6 +31,7 @@ public struct SessionReviewActions {
         self.onUpdatePin = onUpdatePin
         self.onDeletePin = onDeletePin
         self.onCopyBrief = onCopyBrief
+        self.onCopyPin = onCopyPin
         self.onShipToLinear = onShipToLinear
         self.onOpenFolder = onOpenFolder
         self.onReexportBundle = onReexportBundle
@@ -79,6 +83,17 @@ public final class SessionReviewModel: ObservableObject {
         else { return }
         selectedPinID = session.pins[index + offset].id
     }
+
+    var selectedCount: Int { session.pins.count(where: \.isSelectedForExport) }
+
+    /// Says exactly how many pins the main button copies.
+    var copyLabel: String {
+        let total = session.pins.count
+        guard selectedCount == total else { return "Copy \(selectedCount) of \(total) Pins" }
+        return total == 1 ? "Copy Pin" : "Copy \(total) Pins"
+    }
+
+    static func copiedLabel(_ count: Int) -> String { count == 1 ? "Copied Pin" : "Copied \(count) Pins" }
 
     var unshippedSelection: [PinItem.ID] {
         session.pins.filter { $0.isSelectedForExport && $0.linearIssueIdentifier == nil }.map(\.id)
@@ -199,12 +214,17 @@ public final class SessionReviewModel: ObservableObject {
     }
 
     /// Returns whether the copy succeeded.
-    func copyBrief() async -> Bool {
+    func copyBrief() async -> Bool { await copy(actions.onCopyBrief) }
+
+    /// Copies one pin and nothing else, whether or not it is selected. Returns whether the copy succeeded.
+    func copyPin(_ id: PinItem.ID) async -> Bool { await copy { try await self.actions.onCopyPin(id) } }
+
+    private func copy(_ write: @MainActor () async throws -> Void) async -> Bool {
         errorMessage = nil
         await saveEdits()
         guard errorMessage == nil else { return false }
         do {
-            try await actions.onCopyBrief()
+            try await write()
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -263,8 +283,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
     /// Brings the window forward if it already shows `sessionID`, keeping its unsaved edits. Returns whether it did.
     public func reveal(sessionID: String) -> Bool {
         guard let window, model?.session.id == sessionID else { return false }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        window.bringToFront()
         return true
     }
 
@@ -297,8 +316,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
         let host = NSHostingView(rootView: SessionReviewView(model: model, pinShortcut: pinShortcut).id(session.id))
         host.sizingOptions = []
         window.contentView = host
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        window.bringToFront()
     }
 
     public func close() { window?.close() }
@@ -359,7 +377,13 @@ public struct SessionReviewView: View {
 
             VStack(spacing: 0) {
                 if let pin = model.selectedPin {
-                    PinHeader(pin: pin, onOpenFolder: model.openFolder, onDelete: { pinPendingDeletion = pin })
+                    PinHeader(
+                        pin: pin,
+                        onCopy: { await model.copyPin(pin.id) },
+                        onOpenFolder: model.openFolder,
+                        onDelete: { pinPendingDeletion = pin }
+                    )
+                    .id(pin.id)
                     PinDetail(model: model, pin: pin).id(pin.id)
                 } else {
                     ContentUnavailableView(
@@ -462,7 +486,7 @@ private struct PinRow: View {
                 Toggle("Include “\(pin.displayTitle)”", isOn: $isIncluded)
                     .toggleStyle(.checkbox)
                     .labelsHidden()
-                    .help("Include in Copy Brief and Linear")
+                    .help("Include when copying and shipping")
 
                 Button(action: onSelect) {
                     HStack(spacing: 12) {
@@ -500,8 +524,10 @@ private struct PinRow: View {
 
 private struct PinHeader: View {
     let pin: PinItem
+    let onCopy: () async -> Bool
     let onOpenFolder: () -> Void
     let onDelete: () -> Void
+    @State private var didCopy = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -511,6 +537,16 @@ private struct PinHeader: View {
                 .lineLimit(1)
                 .help(pin.createdAt.formatted(date: .abbreviated, time: .standard))
             Spacer(minLength: 12)
+            Button(action: copy) {
+                // Both labels take up the space, so the button keeps its width.
+                ZStack {
+                    label("Copy Pin").opacity(didCopy ? 0 : 1)
+                    label("Copied").opacity(didCopy ? 1 : 0)
+                }
+            }
+            .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+            .accessibilityLabel(didCopy ? "Copied" : "Copy Pin")
+            .help("Copy only this pin")
             Button(action: onOpenFolder) { label("Open Folder") }
                 .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
             Button(action: onDelete) { label("Delete") }
@@ -520,6 +556,15 @@ private struct PinHeader: View {
         .padding(.leading, 24)
         .padding(.trailing, 14)
         .frame(height: 32)
+    }
+
+    private func copy() {
+        Task {
+            guard await onCopy() else { return }
+            didCopy = true
+            try? await Task.sleep(for: .seconds(2))
+            didCopy = false
+        }
     }
 
     private func label(_ title: String) -> some View {
@@ -533,6 +578,14 @@ private struct PinDetail: View {
 
     private enum Field { case note, expected }
     @FocusState private var focusedField: Field?
+    /// Set for as long as this pin is open, so clearing the field doesn't remove it mid-edit.
+    @State private var showsExpected: Bool
+
+    init(model: SessionReviewModel, pin: PinItem) {
+        self.model = model
+        self.pin = pin
+        _showsExpected = State(initialValue: !pin.expectedBehavior.isEmpty)
+    }
 
     var body: some View {
         ScrollView {
@@ -542,11 +595,16 @@ private struct PinDetail: View {
                     typePicker
                 }
                 PinImageViewer(images: images)
-                HStack(alignment: .top, spacing: 16) {
-                    field("What’s wrong", prompt: "What happened?", \.note, equals: .note)
-                    field("Expected", prompt: "What should happen?", \.expectedBehavior, equals: .expected)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 16) {
+                        field("What’s wrong", prompt: "What happened?", \.note, equals: .note)
+                        if showsExpected {
+                            field("Expected", prompt: "What should happen?", \.expectedBehavior, equals: .expected)
+                        }
+                    }
+                    if !showsExpected { addExpectedButton }
                 }
-                if let transcript = pin.rawVoiceTranscript, !transcript.isEmpty { rawVoice(transcript) }
+                if let transcript = MarkdownExporter.exportedRawVoice(of: pin) { rawVoice(transcript) }
                 CapturedContext(pin: pin)
             }
             .padding(.horizontal, 24)
@@ -589,7 +647,21 @@ private struct PinDetail: View {
         .padding(.leading, pin.type == PinType.allCases.first ? 0 : -10)
     }
 
-    /// Always visible when present, because it is exported word for word.
+    private var addExpectedButton: some View {
+        Button {
+            showsExpected = true
+            // The field exists only after this update.
+            Task { focusedField = .expected }
+        } label: {
+            Text("+ Add expected").padding(.horizontal, 10).frame(height: 24)
+        }
+        .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+        .accessibilityLabel("Add expected behavior")
+        // Lines the label up with the field above.
+        .padding(.leading, -10)
+    }
+
+    /// Visible whenever it is exported, because it goes out word for word.
     private func rawVoice(_ transcript: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -752,6 +824,28 @@ private struct CapturedContext: View {
                 if let title = pin.windowTitle, !title.isEmpty {
                     row("Window") { Text(title).lineLimit(2).textSelection(.enabled) }
                 }
+                if let hint = pin.componentHint {
+                    row("Component") { Text(hint).lineLimit(2).textSelection(.enabled) }
+                }
+            }
+            // Exported with the pin, so shown before it is shared.
+            if !pin.consoleErrors.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    FieldLabel("Console errors").padding(.bottom, 8)
+                    ForEach(Array(pin.consoleErrors.enumerated()), id: \.offset) { offset, message in
+                        row("\(offset + 1)") { Text(message).lineLimit(4).textSelection(.enabled) }
+                    }
+                }
+            }
+            if !pin.failedRequests.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    FieldLabel("Failed requests").padding(.bottom, 8)
+                    ForEach(Array(pin.failedRequests.enumerated()), id: \.offset) { _, request in
+                        row(request.statusCode.map(String.init) ?? "Failed") {
+                            Text("\(request.method) \(request.url)").lineLimit(2).textSelection(.enabled)
+                        }
+                    }
+                }
             }
             if !pin.reproSteps.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
@@ -858,7 +952,8 @@ private struct DiskImage: View {
 
 private struct ReviewActionBar: View {
     @ObservedObject var model: SessionReviewModel
-    @State private var didCopy = false
+    /// How many pins were just copied. Kept apart from the selection, which may change while this shows.
+    @State private var copiedCount: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -914,20 +1009,26 @@ private struct ReviewActionBar: View {
     private var copyButton: some View {
         Button {
             Task {
+                let count = model.selectedCount
                 guard await model.copyBrief() else { return }
-                didCopy = true
+                copiedCount = count
                 try? await Task.sleep(for: .seconds(2))
-                didCopy = false
+                copiedCount = nil
             }
         } label: {
             // Both labels take up the space, so the button keeps its width.
             ZStack {
                 HStack(spacing: 8) {
-                    Text("Copy Brief")
+                    Text(model.copyLabel).monospacedDigit()
                     ShortcutBadge("⌘⇧C", fontSize: 11, opacity: 0.6)
                 }
-                .opacity(didCopy ? 0 : 1)
-                Text("Copied").opacity(didCopy ? 1 : 0)
+                .opacity(copiedCount == nil ? 1 : 0)
+                if let copiedCount {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                        Text(SessionReviewModel.copiedLabel(copiedCount)).monospacedDigit()
+                    }
+                }
             }
             .padding(.horizontal, 16)
             .frame(height: 34)
@@ -935,8 +1036,8 @@ private struct ReviewActionBar: View {
         .buttonStyle(TactileButtonStyle(.strong, fontSize: 13))
         .fixedSize()
         .keyboardShortcut("c", modifiers: [.command, .shift])
-        .disabled(model.session.pins.isEmpty)
-        .accessibilityLabel(didCopy ? "Copied" : "Copy Brief")
-        .help("Copy the brief for your AI agent")
+        .disabled(model.selectedCount == 0)
+        .accessibilityLabel(copiedCount.map(SessionReviewModel.copiedLabel) ?? model.copyLabel)
+        .help("Copy every checked pin for your AI agent")
     }
 }

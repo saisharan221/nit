@@ -29,6 +29,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Pinpoint" "$APP/Contents/MacOS/Pinpoint"
 cp -R "$BIN_DIR"/*.bundle "$APP/Contents/Resources/"
+# For Settings → Copy Snippet.
+cp web/pinpoint-bridge.js "$APP/Contents/Resources/"
 # Local Whisper crashes without it.
 if [[ ! -d "$APP/Contents/Resources/swift-transformers_Hub.bundle" ]]; then
     echo "swift-transformers_Hub.bundle not found in $BIN_DIR" >&2
