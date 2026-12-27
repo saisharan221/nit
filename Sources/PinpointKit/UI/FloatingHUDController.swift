@@ -231,6 +231,7 @@ private struct HUDView: View {
 
                 Button(action: onEndSession) {
                     Text("End")
+                        .fixedSize()
                         .padding(.horizontal, 9)
                         .frame(height: 24)
                 }
@@ -247,7 +248,7 @@ private struct HUDView: View {
             Capsule().fill(PinpointTheme.darkSheen)
         }
         .overlay {
-            Capsule().strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
+            Capsule(style: .circular).strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
         }
     }
 
@@ -276,6 +277,7 @@ private struct HUDView: View {
                     .frame(width: 16, height: 12)
 
                     Text("Voice")
+                        .fixedSize()
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(
                             model.isVoiceActive
@@ -287,7 +289,7 @@ private struct HUDView: View {
                 .frame(height: 24)
                 .background(voiceBackground(isHovered: isHovered), in: .capsule)
                 .overlay {
-                    Capsule().strokeBorder(voiceBorder(isHovered: isHovered), lineWidth: 0.75)
+                    Capsule(style: .circular).strokeBorder(voiceBorder(isHovered: isHovered), lineWidth: 0.75)
                 }
                 .contentShape(.capsule)
             }

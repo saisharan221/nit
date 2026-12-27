@@ -20,7 +20,7 @@ Needs **macOS 14+ on Apple silicon** and Apple's free command line tools (`xcode
 
 <sub>Prefer a download? Signed <code>.dmg</code> builds will be posted on <a href="https://github.com/saisharan221/pinpoint/releases">Releases</a>. There isn't one yet.</sub>
 
-<img src="docs/images/hero-review.png" alt="Pinpoint's review window: three pins, a screenshot with boxes #1 and #2, one note, the page and React component, and buttons to copy the pins or ship them to Linear">
+<img src="docs/images/hero-review.png" alt="Pinpoint's review window: the walkthrough and three highlights, a screenshot with box #1, a sketched circle and an arrow, the React component and failed request behind it, and buttons to copy the walkthrough or ship it to Linear">
 
 </div>
 
@@ -33,7 +33,7 @@ Needs **macOS 14+ on Apple silicon** and Apple's free command line tools (`xcode
 While the screen is frozen, `1` sketches, `2` draws boxes, `3` draws arrows, `⌘Z` undoes and `Esc` cancels. You don't have to pin anything: talking through a session is enough.
 
 <p align="center">
-  <img src="docs/images/live-capture.png" alt="A frozen screen with highlight boxes #1 and #2 and a note filling in from dictation. Below it, the floating pill with Voice, Pin and End">
+  <img src="docs/images/live-capture.png" alt="A frozen screen with box #1, a sketched circle and an arrow. Below them, the drawing dock with Sketch, Box, Arrow, Undo and Done, and the floating pill with Voice, Pin and End">
 </p>
 
 macOS asks for Screen Recording, which Pinpoint needs, and Accessibility, which adds the buttons you clicked to the repro steps. Every shortcut can be changed in Settings.
@@ -53,7 +53,7 @@ macOS asks for Screen Recording, which Pinpoint needs, and Accessibility, which 
 Click **Connect** in **Settings → AI Apps**, then ask: *"Fix the bugs in my latest Pinpoint session."* For T3 Code and other MCP apps, use **Copy Config** in the same place.
 
 <p align="center">
-  <img src="docs/images/settings-ai-apps.png" width="720" alt="Settings, AI Apps: Claude Desktop and Antigravity are connected; Claude Code, Codex, Cursor and VS Code each have a Connect button">
+  <img src="docs/images/settings-ai-apps.png" width="720" alt="Settings, AI Apps: Claude Desktop, Claude Code and Antigravity are connected; Codex, Cursor and VS Code each have a Connect button">
 </p>
 
 ## Ship structured tickets to Linear

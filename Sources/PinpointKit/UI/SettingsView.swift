@@ -468,7 +468,7 @@ private struct AIAppsSettings: View {
 
     private func row(_ app: AgentApp) -> some View {
         HStack(spacing: 12) {
-            AppIcon(bundleURL: connections.connector.bundleURL(for: app))
+            AppIcon(app: app, bundleURL: connections.connector.bundleURL(for: app))
             Text(app.name).fontWeight(.medium)
             Spacer(minLength: 0)
             switch connections.statuses[app] {
@@ -518,8 +518,12 @@ private struct AIAppsSettings: View {
     }
 }
 
-/// The app's own icon, or a terminal for command line tools.
+/// The installed app's own icon, or its logo for command line tools and apps that aren't here.
 private struct AppIcon: View {
+    /// macOS leaves a margin around the artwork, 824 of 1024 points wide. Scaled away so icons match the logo tiles.
+    private static let artworkScale: CGFloat = 1024 / 824
+
+    let app: AgentApp
     let bundleURL: URL?
 
     var body: some View {
@@ -528,10 +532,9 @@ private struct AppIcon: View {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: bundleURL.path(percentEncoded: false)))
                     .resizable()
                     .interpolation(.high)
+                    .frame(width: 24 * Self.artworkScale, height: 24 * Self.artworkScale)
             } else {
-                Image(systemName: "apple.terminal")
-                    .font(.system(size: 15))
-                    .foregroundStyle(PinpointTheme.inkSecondary)
+                BrandTile(app: app)
             }
         }
         .frame(width: 24, height: 24)

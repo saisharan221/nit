@@ -63,7 +63,7 @@ enum PinpointTheme {
         Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light })
     }
 
-    private static func hex(_ value: Int) -> NSColor {
+    static func hex(_ value: Int) -> NSColor {
         NSColor(
             srgbRed: CGFloat(value >> 16 & 0xFF) / 255,
             green: CGFloat(value >> 8 & 0xFF) / 255,
