@@ -32,21 +32,11 @@ public enum VoiceFeedbackStructurer {
         meaningfulWords(transcript) == meaningfulWords(note)
     }
 
+    /// Openers are dropped exactly as they are for titles, so a label like "OK/Cancel" counts as words here too.
     private static func meaningfulWords(_ text: String) -> [String] {
-        var words = words(removingFillers(from: text).replacingOccurrences(of: "’", with: "'"))[...]
-        while let first = words.first {
-            if leadInWords.contains(first) {
-                words.removeFirst()
-            } else if first == "i", words.dropFirst().first == "mean" {
-                words.removeFirst(2)
-            } else {
-                break
-            }
-        }
-        return Array(words)
+        let spoken = replacing(leadIn, in: removingFillers(from: text.replacingOccurrences(of: "’", with: "'")), with: "")
+        return words(replacing(#"(?i)^(?:(?:like|i mean)\s+)+"#, in: spoken, with: ""))
     }
-
-    private static let leadInWords: Set = ["and", "but", "so", "um", "uh", "like", "okay", "ok"]
 
     private static func words(_ text: String) -> [String] {
         text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" }.map(String.init)
@@ -56,7 +46,7 @@ public enum VoiceFeedbackStructurer {
 
     /// "like" and "you know" only count as filler next to a comma, so "looks like a bug" and "like this" survive.
     private static let fillers: [(pattern: String, replacement: String)] = [
-        (#"(?i)(?<![\w'’-])(?:u+m+|u+h+m*|e+r+m+|h+m{2,})(?![\w'’-])(?:,|\.{3}|…)?"#, ""),
+        (#"(?i)(?<![\w'’/-])(?:u+m+|u+h+m*|e+r+m+|h+m{2,})(?![\w'’/-])(?:,|\.{3}|…)?"#, ""),
         (#"(?i),\s*(?:like|you know|i mean),"#, " "),
         (#"(?i)(?<![\w'’-])(?<!\b(?:look|looks|looked|feel|feels|felt|seem|seems|sound|sounds|is|was|be)\s)(?:like|you know|i mean),"#, ""),
         (#"(?i),\s*(?:like|you know|i mean)(?=[.!?]|$)"#, ""),
@@ -75,27 +65,35 @@ public enum VoiceFeedbackStructurer {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Drops the conjunction a clause started with and capitalizes it.
+    // MARK: Openers
+
+    /// Punctuation that ends a spoken aside. "OK/Cancel", "Hey-there" and "Well spaced" have none, so they are content.
+    private static let boundary = #"\s*[,.!?…—]+(?=\s|$)"#
+    /// Words that also start ordinary labels and sentences, so they only count as openers before a `boundary`.
+    private static let leadIn = opening(with: "all right|alright|okay|ok|so|u+m+|u+h+|hey|well")
+    /// Notes keep more of what was said than titles.
+    private static let noteLeadIn = opening(with: "okay|ok|so")
+
+    /// Matches any run of leading conjunctions and of `openers` before a `boundary`.
+    private static func opening(with openers: String) -> String {
+        let conjunction = #"(?:(?:but|and)(?:\s+so)?|however|whereas|although|instead(?!\s+of\b))"#
+        return "(?i)^(?:\\s*(?:\(conjunction)(?:\(boundary)|(?=\\s|$))|(?:\(openers))(?:\\s+(?:\(openers)))*\(boundary)))+\\s*"
+    }
+
+    /// Drops what a clause opened with and capitalizes it.
     private static func sentence(_ clause: String) -> String {
-        let body = replacing(#"(?i)^(?:(?:but|and|so|however|whereas|although|instead(?!\s+of\b)|okay|ok)\b[,.!?…]*\s*)+"#, in: clause, with: "")
+        let body = replacing(noteLeadIn, in: clause, with: "")
             .trimmingCharacters(in: CharacterSet(charactersIn: " ,;\n"))
         return body.prefix(1).uppercased() + body.dropFirst()
     }
 
     // MARK: Title
 
-    /// "All right.", "Okay, so." or "Well," before the actual point. Needs punctuation after it, so "Well spaced
-    /// rows" survives.
-    private static let throatClearing = {
-        let filler = "(?:all right|alright|okay|ok|so|u+m+|u+h+|hey|well)"
-        return "(?i)^(?:\\s*\(filler)(?:\\s+\(filler))*\\s*[,.!?…]+(?=\\s|$))+\\s*"
-    }()
-
     /// The first sentence that says something, without its lead-in, cut at a word if it's long. Redacted first, so the
     /// cut can't leave part of a secret behind where the redactor no longer recognizes it.
     static func title(from text: String) -> String {
         let redacted = SecretRedactor.redact(text)
-        let point = replacing(throatClearing, in: redacted, with: "")
+        let point = replacing(leadIn, in: redacted, with: "")
         let text = point.isEmpty ? redacted : point
         let end = text.range(of: #"[.!?](?=\s|$)"#, options: .regularExpression)?.lowerBound ?? text.endIndex
         let title = sentence(replacing(

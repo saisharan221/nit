@@ -19,16 +19,15 @@ public enum MarkdownExporter {
             "- **Session JSON:** `\(sessionDirectory.appendingPathComponent("session.json").path)`",
         ].joined(separator: "\n")
 
-        // Each pin stores its own full trail, so after the first only what happened since the pin above is worth repeating.
-        var shown = ShownSteps()
+        // Each pin stores its own full trail, so after the first only the steps not yet shown are worth repeating.
+        var shown: Set<ActionEvent.ID> = []
         var sections: [String] = []
         for (offset, pin) in pins.enumerated() {
-            let trail = offset == 0 ? fullTrail(of: pin) : Trail(
-                label: "Steps since Pin #\(pins[offset - 1].index)",
-                steps: pin.reproSteps.filter { $0.kind != .pin && !shown.contains($0) }
-            )
-            shown.insert(pin.reproSteps)
-            sections.append(renderPin(pin, trail: trail, sessionDirectory: sessionDirectory, assetURLOverrides: [:]))
+            let trails = offset == 0
+                ? [fullTrail(of: pin)]
+                : newTrails(of: pin, since: pins[offset - 1], shown: shown)
+            shown.formUnion(pin.reproSteps.map(\.id))
+            sections.append(renderPin(pin, trails: trails, sessionDirectory: sessionDirectory, assetURLOverrides: [:]))
         }
         return ([header] + sections).joined(separator: "\n\n---\n\n") + "\n"
     }
@@ -41,7 +40,7 @@ public enum MarkdownExporter {
         sessionDirectory: URL,
         assetURLOverrides: [String: String] = [:]
     ) -> String {
-        renderPin(pin, trail: fullTrail(of: pin), sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides)
+        renderPin(pin, trails: [fullTrail(of: pin)], sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides)
     }
 
     private struct Trail {
@@ -51,32 +50,19 @@ public enum MarkdownExporter {
 
     private static func fullTrail(of pin: PinItem) -> Trail { Trail(label: "Repro Trail", steps: pin.reproSteps) }
 
-    /// Steps already printed for earlier pins, matched by ID or by time and text.
-    private struct ShownSteps {
-        private struct Moment: Hashable {
-            let milliseconds: Int64
-            let summary: String
-
-            init(_ step: ActionEvent) {
-                milliseconds = Int64((step.timestamp.timeIntervalSince1970 * 1000).rounded())
-                summary = step.summary
-            }
-        }
-
-        private var ids: Set<ActionEvent.ID> = []
-        private var moments: Set<Moment> = []
-
-        mutating func insert(_ steps: [ActionEvent]) {
-            ids.formUnion(steps.map(\.id))
-            moments.formUnion(steps.map(Moment.init))
-        }
-
-        func contains(_ step: ActionEvent) -> Bool { ids.contains(step.id) || moments.contains(Moment(step)) }
+    /// The steps no earlier pin showed. One that happened before `previous` but was recorded too late for it is listed
+    /// apart, so "since" is always true.
+    private static func newTrails(of pin: PinItem, since previous: PinItem, shown: Set<ActionEvent.ID>) -> [Trail] {
+        let steps = pin.reproSteps.filter { $0.kind != .pin && !shown.contains($0.id) }
+        return [
+            Trail(label: "Earlier steps", steps: steps.filter { $0.timestamp <= previous.createdAt }),
+            Trail(label: "Steps since Pin #\(previous.index)", steps: steps.filter { $0.timestamp > previous.createdAt }),
+        ]
     }
 
     private static func renderPin(
         _ pin: PinItem,
-        trail: Trail,
+        trails: [Trail],
         sessionDirectory: URL,
         assetURLOverrides: [String: String]
     ) -> String {
@@ -98,19 +84,21 @@ public enum MarkdownExporter {
             image("Cropped", pin.croppedImagePath),
             image("Before", pin.beforeKeyframePath),
         ].compactMap(\.self)
-        let steps = trail.steps.enumerated().map { "\($0.offset + 1). \(describe($0.element))" }
 
-        return [
+        let parts = [
             "## Pin #\(pin.index) [\(pin.type.label)] — \(singleLine(pin.displayTitle))",
             block("Note / Observed", pin.note),
             block("Expected", pin.expectedBehavior),
             exportedRawVoice(of: pin).map { "> **Raw voice:** \($0)" },
             list("Context", context),
             list("Screenshots", screenshots),
-            list(trail.label, steps),
+        ] + trails.map { trail in
+            list(trail.label, trail.steps.enumerated().map { "\($0.offset + 1). \(describe($0.element))" })
+        } + [
             codeBlock("Console Errors", pin.consoleErrors),
             list("Failed Requests", pin.failedRequests.map(describe)),
-        ].compactMap(\.self).joined(separator: "\n\n")
+        ]
+        return parts.compactMap(\.self).joined(separator: "\n\n")
     }
 
     // MARK: Sections (nil when there is nothing to show)

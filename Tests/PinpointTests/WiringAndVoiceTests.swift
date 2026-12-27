@@ -91,6 +91,30 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         #expect(structure(raw).title == title)
     }
 
+    @Test(arguments: [
+        "OK/Cancel buttons overlap", "OK button is cut off", "Okay/Cancel order is wrong", "So/And toggle is stuck",
+        "And/Or toggle is stuck", "Well/Poor labels overlap", "Hey/Hello greeting flickers", "Uh/Um captions overlap",
+        "All right/left arrows are swapped", "Alright-aligned text is cut off",
+    ])
+    func labelsThatStartLikeSpeechStayWhole(raw: String) {
+        let feedback = structure(raw)
+        #expect(feedback.note == raw)
+        #expect(feedback.title == raw)
+        #expect(VoiceFeedbackStructurer.saysTheSame(raw, as: feedback.note))
+        // Losing the label loses meaning, so the raw words would be exported.
+        let cut = raw.split(separator: " ").dropFirst().joined(separator: " ")
+        #expect(!VoiceFeedbackStructurer.saysTheSame(raw, as: cut))
+    }
+
+    @Test(arguments: ["OK, the menu flickers", "Okay! The menu flickers", "OK — the menu flickers", "So, the menu flickers",
+                      "Um, the menu flickers", "Well, the menu flickers", "Okay so, the menu flickers", "But well, the menu flickers"])
+    func openersBeforePunctuationAreDroppedTheSameWayEverywhere(raw: String) {
+        let feedback = structure(raw)
+        #expect(feedback.title == "The menu flickers")
+        #expect(VoiceFeedbackStructurer.saysTheSame(raw, as: feedback.note))
+        #expect(VoiceFeedbackStructurer.saysTheSame(raw, as: feedback.title))
+    }
+
     @Test func keepsTheWholeNoteInOnePiece() {
         let feedback = structure("Okay. All right. The chart is empty. It should load last week.")
         #expect(feedback.note == "All right. The chart is empty. It should load last week.")

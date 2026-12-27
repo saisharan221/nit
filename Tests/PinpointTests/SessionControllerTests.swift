@@ -1,0 +1,139 @@
+import AppKit
+import Carbon.HIToolbox
+import Testing
+@testable import PinpointKit
+
+/// Holds a render until the test lets it finish.
+private actor RenderGate {
+    private var hasStarted = false
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func pass() async {
+        hasStarted = true
+        resumeAll()
+        while !isOpen { await wait() }
+    }
+
+    func waitUntilStarted() async {
+        while !hasStarted { await wait() }
+    }
+
+    func open() {
+        isOpen = true
+        resumeAll()
+    }
+
+    private func wait() async { await withCheckedContinuation { waiters.append($0) } }
+
+    private func resumeAll() {
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
+    }
+}
+
+/// A controller on a temporary folder, its own settings and its own clipboard.
+@MainActor
+private func withController(
+    _ environment: SessionEnvironment,
+    _ body: @MainActor (SessionController, SessionStore, NSPasteboard) async throws -> Void
+) async throws {
+    let name = "pinpoint.tests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: name))
+    let base = FileManager.default.temporaryDirectory.appending(path: name)
+    let pasteboard = NSPasteboard(name: NSPasteboard.Name(name))
+    defer {
+        defaults.removePersistentDomain(forName: name)
+        try? FileManager.default.removeItem(at: base)
+        pasteboard.releaseGlobally()
+    }
+    let settingsStore = SettingsStore(defaults: defaults)
+    var settings = PinpointSettings()
+    settings.webBridgeEnabled = false
+    // No background screenshots, and no shortcut anyone uses.
+    settings.keyframeMinIntervalSeconds = .greatestFiniteMagnitude
+    for (action, keyCode) in zip(HotKeyAction.allCases, [kVK_F13, kVK_F14, kVK_F15, kVK_F16]) {
+        let modifiers = UInt32(controlKey | optionKey | shiftKey | cmdKey)
+        settings.hotKeys[action] = HotKeyBinding(keyCode: UInt32(keyCode), modifiers: modifiers, key: action.label)
+    }
+    try settingsStore.save(settings)
+    let store = SessionStore(baseURL: base)
+    var environment = environment
+    environment.pasteboard = pasteboard
+    try await body(SessionController(store: store, settingsStore: settingsStore, environment: environment), store, pasteboard)
+}
+
+// MARK: - Clipboard
+
+@MainActor
+@Suite struct CopyOrderTests {
+    @Test func aSlowBulkCopyNeverReplacesANewerSinglePin() async throws {
+        let gate = RenderGate()
+        let environment = SessionEnvironment(renderBrief: { _, _ in
+            await gate.pass()
+            return "bulk"
+        })
+        try await withController(environment) { controller, store, pasteboard in
+            let id = try await store.createSession().id
+            for title in ["First", "Second"] {
+                try await store.addPin(PinItem(title: title, appName: "Chrome"), annotatedPNG: nil, croppedPNG: nil, sessionID: id)
+            }
+            let actions = controller.reviewActions(for: id)
+            let model = SessionReviewModel(
+                session: try await store.loadSession(id: id), directory: store.directory(for: id),
+                totalBytes: 0, groupIssues: false, actions: actions
+            )
+
+            // From the review window, and from the menubar.
+            let bulkCopies = [Task { await model.copyBrief() }, Task { await controller.copyBrief(id) }]
+            await gate.waitUntilStarted()
+            #expect(await model.copyPin(model.session.pins[1].id))
+            let copied = try #require(pasteboard.string(forType: .string))
+            #expect(copied.contains("Second") && !copied.contains("First"))
+
+            await gate.open()
+            for bulk in bulkCopies { #expect(await bulk.value == false) }
+            #expect(pasteboard.string(forType: .string) == copied)
+            #expect(model.errorMessage == nil && controller.errorMessage == nil)
+
+            // The next one works as usual.
+            #expect(await controller.copyBrief(id))
+            #expect(pasteboard.string(forType: .string) == "bulk")
+        }
+    }
+}
+
+// MARK: - Quick Pin
+
+@MainActor
+@Suite(.serialized) struct QuickPinTests {
+    @Test func aFailedCaptureLeavesNoSessionBehind() async throws {
+        let environment = SessionEnvironment(
+            hasScreenRecording: true,
+            captureDisplay: { _ in throw PinpointError.captureFailed("No display is available.") }
+        )
+        try await withController(environment) { controller, store, _ in
+            controller.pinIssue()
+            await controller.captureTask?.value
+            #expect(controller.liveSession == nil)
+            #expect(await store.listSessions().isEmpty)
+            #expect(controller.errorMessage?.contains("No display is available.") == true)
+        }
+    }
+
+    @Test func aFailedCaptureKeepsASessionTheUserStarted() async throws {
+        let environment = SessionEnvironment(
+            hasScreenRecording: true,
+            captureDisplay: { _ in throw PinpointError.captureFailed("No display is available.") }
+        )
+        try await withController(environment) { controller, store, _ in
+            controller.startSession()
+            while controller.liveSession == nil { await Task.yield() }
+            controller.pinIssue()
+            await controller.captureTask?.value
+            #expect(controller.liveSession != nil)
+            #expect(await store.listSessions().count == 1)
+            await controller.prepareToQuit()
+        }
+    }
+}

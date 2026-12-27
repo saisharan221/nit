@@ -6,30 +6,35 @@ import SwiftUI
 public struct SessionReviewActions {
     public var onUpdatePin: @MainActor (PinItem) async throws -> Void
     public var onDeletePin: @MainActor (PinItem.ID) async throws -> Void
-    public var onCopyBrief: @MainActor () async throws -> Void
-    public var onCopyPin: @MainActor (PinItem.ID) async throws -> Void
+    public var onBeginCopy: @MainActor () -> Int
+    public var onCopyBrief: @MainActor (_ copyGeneration: Int) async throws -> Bool
+    public var onCopyPin: @MainActor (PinItem.ID, _ copyGeneration: Int) async throws -> Bool
     public var onShipToLinear: @MainActor (_ pinIDs: [PinItem.ID], _ grouped: Bool) async throws -> QASession
     public var onOpenFolder: @MainActor () -> Void
     public var onReexportBundle: @MainActor () async throws -> Void
 
     /// - Parameters:
     ///   - onUpdatePin: Called about 0.4s after the last keystroke, and before copy, ship and close.
-    ///   - onCopyBrief: Copies every selected pin. Pending edits are already saved when this runs.
-    ///   - onCopyPin: Copies just this pin, selected or not. Pending edits are already saved too.
+    ///   - onBeginCopy: Called the moment a copy is requested. Returns its generation, which outdates earlier copies.
+    ///   - onCopyBrief: Copies every selected pin. Pending edits are already saved when this runs. Returns false,
+    ///     leaving the clipboard alone, if a newer copy was requested meanwhile.
+    ///   - onCopyPin: The same for just this pin, selected or not.
     ///   - onShipToLinear: Ship exactly `pinIDs`: selected pins that have no issue yet, so shipping twice never
     ///     files duplicates. Return the session with `linearIssueIdentifier` and `linearIssueURL` filled in.
     ///   - onReexportBundle: Called after edits or a deletion are saved, to keep `bundle.md` current for MCP.
     public init(
         onUpdatePin: @escaping @MainActor (PinItem) async throws -> Void,
         onDeletePin: @escaping @MainActor (PinItem.ID) async throws -> Void,
-        onCopyBrief: @escaping @MainActor () async throws -> Void,
-        onCopyPin: @escaping @MainActor (PinItem.ID) async throws -> Void,
+        onBeginCopy: @escaping @MainActor () -> Int,
+        onCopyBrief: @escaping @MainActor (_ copyGeneration: Int) async throws -> Bool,
+        onCopyPin: @escaping @MainActor (PinItem.ID, _ copyGeneration: Int) async throws -> Bool,
         onShipToLinear: @escaping @MainActor (_ pinIDs: [PinItem.ID], _ grouped: Bool) async throws -> QASession,
         onOpenFolder: @escaping @MainActor () -> Void,
         onReexportBundle: @escaping @MainActor () async throws -> Void
     ) {
         self.onUpdatePin = onUpdatePin
         self.onDeletePin = onDeletePin
+        self.onBeginCopy = onBeginCopy
         self.onCopyBrief = onCopyBrief
         self.onCopyPin = onCopyPin
         self.onShipToLinear = onShipToLinear
@@ -141,6 +146,18 @@ public final class SessionReviewModel: ObservableObject {
         edit(id) { $0.rawVoiceTranscript = nil }
     }
 
+    func removeConsoleError(at index: Int, from id: PinItem.ID) {
+        edit(id) { if $0.consoleErrors.indices.contains(index) { $0.consoleErrors.remove(at: index) } }
+    }
+
+    func removeFailedRequest(at index: Int, from id: PinItem.ID) {
+        edit(id) { if $0.failedRequests.indices.contains(index) { $0.failedRequests.remove(at: index) } }
+    }
+
+    func removeComponentHint(from id: PinItem.ID) {
+        edit(id) { $0.componentHint = nil }
+    }
+
     private func scheduleSave() {
         debounce?.cancel()
         guard !unsavedPinIDs.isEmpty else { return }
@@ -213,19 +230,23 @@ public final class SessionReviewModel: ObservableObject {
         }
     }
 
-    /// Returns whether the copy succeeded.
+    /// Returns whether the brief reached the clipboard; false too when a newer copy replaced this one.
     func copyBrief() async -> Bool { await copy(actions.onCopyBrief) }
 
-    /// Copies one pin and nothing else, whether or not it is selected. Returns whether the copy succeeded.
-    func copyPin(_ id: PinItem.ID) async -> Bool { await copy { try await self.actions.onCopyPin(id) } }
+    /// Copies one pin and nothing else, whether or not it is selected. Returns the same as `copyBrief()`.
+    func copyPin(_ id: PinItem.ID) async -> Bool { await copy { try await self.actions.onCopyPin(id, $0) } }
 
-    private func copy(_ write: @MainActor () async throws -> Void) async -> Bool {
+    /// Keeps a copy still being prepared from replacing something copied directly.
+    func outdatePendingCopies() { _ = actions.onBeginCopy() }
+
+    private func copy(_ write: @MainActor (_ copyGeneration: Int) async throws -> Bool) async -> Bool {
+        // Before anything is awaited, so copies rank in the order they were asked for.
+        let copyGeneration = actions.onBeginCopy()
         errorMessage = nil
         await saveEdits()
         guard errorMessage == nil else { return false }
         do {
-            try await write()
-            return true
+            return try await write(copyGeneration)
         } catch {
             errorMessage = error.localizedDescription
             return false
@@ -605,7 +626,7 @@ private struct PinDetail: View {
                     if !showsExpected { addExpectedButton }
                 }
                 if let transcript = MarkdownExporter.exportedRawVoice(of: pin) { rawVoice(transcript) }
-                CapturedContext(pin: pin)
+                CapturedContext(model: model, pin: pin)
             }
             .padding(.horizontal, 24)
             .padding(.top, 8)
@@ -796,6 +817,7 @@ private struct LinearIssueLink: View {
 }
 
 private struct CapturedContext: View {
+    let model: SessionReviewModel
     let pin: PinItem
     @State private var didCopyURL = false
 
@@ -825,7 +847,9 @@ private struct CapturedContext: View {
                     row("Window") { Text(title).lineLimit(2).textSelection(.enabled) }
                 }
                 if let hint = pin.componentHint {
-                    row("Component") { Text(hint).lineLimit(2).textSelection(.enabled) }
+                    row("Component", onRemove: { model.removeComponentHint(from: pin.id) }) {
+                        Text(hint).lineLimit(2).textSelection(.enabled)
+                    }
                 }
             }
             // Exported with the pin, so shown before it is shared.
@@ -833,16 +857,27 @@ private struct CapturedContext: View {
                 VStack(alignment: .leading, spacing: 0) {
                     FieldLabel("Console errors").padding(.bottom, 8)
                     ForEach(Array(pin.consoleErrors.enumerated()), id: \.offset) { offset, message in
-                        row("\(offset + 1)") { Text(message).lineLimit(4).textSelection(.enabled) }
+                        row("\(offset + 1)", onRemove: { model.removeConsoleError(at: offset, from: pin.id) }) {
+                            Text(message).lineLimit(4).textSelection(.enabled).help(message)
+                        }
                     }
                 }
             }
             if !pin.failedRequests.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     FieldLabel("Failed requests").padding(.bottom, 8)
-                    ForEach(Array(pin.failedRequests.enumerated()), id: \.offset) { _, request in
-                        row(request.statusCode.map(String.init) ?? "Failed") {
-                            Text("\(request.method) \(request.url)").lineLimit(2).textSelection(.enabled)
+                    ForEach(Array(pin.failedRequests.enumerated()), id: \.offset) { offset, request in
+                        row(
+                            request.statusCode.map(String.init) ?? "Failed",
+                            onRemove: { model.removeFailedRequest(at: offset, from: pin.id) }
+                        ) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(request.method) \(request.url)").lineLimit(2).help(request.url)
+                                if let snippet = request.snippet, !snippet.isEmpty {
+                                    Text(snippet).foregroundStyle(PinpointTheme.inkSecondary)
+                                }
+                            }
+                            .textSelection(.enabled)
                         }
                     }
                 }
@@ -860,7 +895,12 @@ private struct CapturedContext: View {
         }
     }
 
-    private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+    /// - Parameter onRemove: For what the page reported, which may be private: takes it out of the pin and every export.
+    private func row<Content: View>(
+        _ label: String,
+        onRemove: (() -> Void)? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
         VStack(spacing: 0) {
             RowDivider()
             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -870,6 +910,12 @@ private struct CapturedContext: View {
                     .frame(width: 88, alignment: .leading)
                 content()
                 Spacer(minLength: 0)
+                if let onRemove {
+                    Button("Remove from this pin", systemImage: "xmark", action: onRemove)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(IconButtonStyle(size: 22))
+                        .help("Remove from this pin")
+                }
             }
             .font(.system(size: 12.5))
             .padding(.vertical, 7)
@@ -878,6 +924,7 @@ private struct CapturedContext: View {
     }
 
     private func copy(_ url: String) {
+        model.outdatePendingCopies()
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url, forType: .string)
         didCopyURL = true

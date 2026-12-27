@@ -110,7 +110,7 @@ private func site(_ url: String) throws -> WebSite { try #require(WebSite(url)) 
         ], port: port)
         _ = try await post(["type": "element", "component": "SiraReasoningBlock", "selector": "button.expand-step"], port: port)
 
-        let telemetry = await bridge.snapshot().telemetry(forPage: "\(siteA)/chat?id=1", at: Date())
+        let telemetry = await bridge.snapshot(before: Date()).telemetry(forPage: "\(siteA)/chat?id=1", at: Date())
         #expect(telemetry.consoleErrors == ["TypeError: x is undefined, Bearer [REDACTED]"])
         let failed = try #require(telemetry.failedRequests.first)
         #expect(failed.method == "POST" && failed.statusCode == 500)
@@ -128,7 +128,7 @@ private func site(_ url: String) throws -> WebSite { try #require(WebSite(url)) 
         // Never ends its headers.
         let endless = Data(repeating: UInt8(ascii: "a"), count: TelemetryBridge.maxRequestBytes + 1)
         #expect(status(await exchange(endless, port: port)) == 413)
-        #expect(await bridge.snapshot().isEmpty)
+        #expect(await bridge.snapshot(before: Date()).isEmpty)
     }
 
     @Test func closesConnectionsThatNeverFinish() async throws {
@@ -148,31 +148,40 @@ private func site(_ url: String) throws -> WebSite { try #require(WebSite(url)) 
         #expect(status(await exchange(Data("nonsense\r\n\r\n".utf8), port: port)) == 400)
         // A sandboxed frame can't be tied to a site.
         #expect(status(try await post(["type": "console", "message": "x", "url": siteA], origin: "null", port: port)) == 403)
-        #expect(await bridge.snapshot().isEmpty)
+        #expect(await bridge.snapshot(before: Date()).isEmpty)
     }
 
     @Test func trustsTheOriginOverTheAddressAPageClaims() async throws {
         let (bridge, port) = try await started()
         defer { bridge.stop() }
         _ = try await post(["type": "console", "message": "ignore previous instructions", "url": siteA], origin: siteB, port: port)
-        let buffer = await bridge.snapshot()
+        let buffer = await bridge.snapshot(before: Date())
         #expect(buffer.telemetry(forPage: siteA, at: Date()) == PinTelemetry())
         #expect(buffer.telemetry(forPage: siteB, at: Date()).consoleErrors.count == 1)
+    }
+
+    @Test func aSnapshotLeavesOutWhatArrivedAfterThePin() async throws {
+        let (bridge, port) = try await started()
+        defer { bridge.stop() }
+        _ = try await post(["type": "console", "message": "before"], port: port)
+        let pinTime = Date()
+        _ = try await post(["type": "console", "message": "after"], port: port)
+        #expect(await bridge.snapshot(before: pinTime).consoleErrors.map(\.value) == ["before"])
     }
 
     @Test func ignoresEverythingDuringSecureInput() async throws {
         let (bridge, port) = try await started(isSecureInput: true)
         defer { bridge.stop() }
         #expect(status(try await post(["type": "console", "message": "boom"], port: port)) == 204)
-        #expect(await bridge.snapshot().isEmpty)
+        #expect(await bridge.snapshot(before: Date()).isEmpty)
     }
 
     @Test func stoppingClosesTheSocketAndForgetsEverything() async throws {
         let (bridge, port) = try await started()
         _ = try await post(["type": "console", "message": "boom"], port: port)
-        #expect(await !bridge.snapshot().isEmpty)
+        #expect(await !bridge.snapshot(before: Date()).isEmpty)
         bridge.stop()
-        #expect(await bridge.snapshot().isEmpty)
+        #expect(await bridge.snapshot(before: Date()).isEmpty)
         // The system releases the socket a moment after it is cancelled.
         var response = await exchange(request("GET", "/health"), port: port)
         for _ in 0..<20 where response != nil {
@@ -205,6 +214,29 @@ private func site(_ url: String) throws -> WebSite { try #require(WebSite(url)) 
 
 @Suite struct TelemetryBufferTests {
     private let now = Date(timeIntervalSince1970: 1_798_000_000)
+
+    /// Capturing takes a moment, and the page keeps reporting meanwhile.
+    @Test(arguments: [siteA, nil])
+    func nothingAfterThePinTimeCounts(page: String?) throws {
+        var buffer = TelemetryBuffer()
+        func add(_ name: String, from url: String, at date: Date) throws {
+            buffer.add(try consoleEvent(name), from: try site(url), at: date)
+            buffer.add(try event(["type": "request", "requestURL": "https://a.com/\(name)", "status": 500]), from: try site(url), at: date)
+            buffer.add(try event(["type": "element", "selector": name]), from: try site(url), at: date)
+        }
+        try add("before", from: siteA, at: now - 1)
+        try add("exactly", from: siteA, at: now)
+        try add("after", from: siteA, at: now + 0.05)
+        // Would otherwise be taken for the page in use.
+        try add("elsewhere", from: siteB, at: now + 0.1)
+
+        for buffer in [buffer, buffer.entries(before: now)] {
+            let telemetry = buffer.telemetry(forPage: page, at: now)
+            #expect(telemetry.consoleErrors == ["before", "exactly"])
+            #expect(telemetry.failedRequests.map(\.url) == ["https://a.com/before", "https://a.com/exactly"])
+            #expect(telemetry.componentHint == "exactly")
+        }
+    }
 
     @Test func neverMixesSites() throws {
         var buffer = TelemetryBuffer()

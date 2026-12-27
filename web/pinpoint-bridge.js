@@ -7,7 +7,7 @@
  *     visitors never see Chrome's permission prompt for reaching this device. Allow it when Chrome asks you.
  *
  * It sends only to the Pinpoint app on this computer, which listens only during a session. It never reads request
- * headers, cookies, request bodies, or anything typed into a field.
+ * headers, cookies, request or response bodies, or anything typed into a field.
  */
 (() => {
   if (typeof window === 'undefined' || window.__pinpointBridge || !isEnabled()) return;
@@ -56,13 +56,14 @@
   // Cut between words, so half a secret never gets past Pinpoint's redaction.
   const clip = (text, max) => text.length > max ? text.slice(0, max).replace(/[^\s,;&]*$/, '') + '…' : text;
 
+  // Objects are never serialized: that would run the page's own getters and toJSON.
   function describe(value) {
     if (value instanceof Error) {
-      const stack = value.stack || '';
-      return (stack.includes(value.message) ? stack : `${value}\n${stack}`).split('\n').slice(0, 4).join('\n');
+      const { name, message } = value;
+      return `${typeof name === 'string' ? name : 'Error'}: ${typeof message === 'string' ? message : ''}`;
     }
-    if (typeof value !== 'object' || value === null) return String(value);
-    try { return JSON.stringify(value); } catch { return String(value); }
+    const isObject = (typeof value === 'object' && value !== null) || typeof value === 'function';
+    return isObject ? '[Object]' : String(value);
   }
 
   function reportError(...args) {
@@ -78,29 +79,54 @@
   window.addEventListener('error', (e) => reportError(e.error ?? `${e.message} (${e.filename}:${e.lineno})`));
   window.addEventListener('unhandledrejection', (e) => reportError('Unhandled rejection:', e.reason));
 
-  async function reportRequest([input, init], response, error) {
-    if (Date.now() < retryAt) return;
+  // A plain `method` option. One behind a getter is left alone, since fetch reads it too and it may only work once.
+  function methodOption(init) {
+    for (let object = init; object; object = Object.getPrototypeOf(object)) {
+      const property = Object.getOwnPropertyDescriptor(object, 'method');
+      if (!property) continue;
+      if (typeof property.value === 'string') return property.value;
+      return 'value' in property && property.value === undefined ? undefined : 'UNKNOWN';
+    }
+  }
+
+  // Strings only, taken before the request starts, so nothing keeps the page's objects or reads them again later.
+  function describeRequest(input, init) {
     try {
       const request = input instanceof Request ? input : null;
-      let snippet = error ? describe(error).split('\n')[0] : '';
-      const reader = response?.clone().body?.getReader();
-      if (reader) {
-        const { value } = await reader.read();
-        reader.cancel().catch(() => {});
-        snippet = new TextDecoder().decode(value);
-      }
-      send({
-        type: 'request', method: String(init?.method ?? request?.method ?? 'GET'),
-        requestURL: new URL(request?.url ?? input, document.baseURI).href,
-        status: response?.status, snippet: clip(snippet, 300),
-      });
-    } catch { /* Same. */ }
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : request ? request.url : '';
+      return url && { url: new URL(url, document.baseURI).href, method: methodOption(init) ?? request?.method ?? 'GET' };
+    } catch { return null; }
+  }
+
+  // Never touches the response body: cloning or reading it could stall or change what the page gets.
+  function reportRequest(request, startedAt, status, reason) {
+    if (!request) return;
+    const durationMs = Math.round(performance.now() - startedAt);
+    send({
+      type: 'request', method: request.method, requestURL: request.url, status,
+      snippet: clip([reason, `${durationMs} ms`].filter(Boolean).join(', '), 300),
+    });
   }
 
   window.fetch = function (...args) {
+    const request = describeRequest(args[0], args[1]);
+    const startedAt = performance.now();
     return nativeFetch.apply(this ?? window, args).then(
-      (response) => { if (response.status >= 400) reportRequest(args, response); return response; },
-      (error) => { if (error?.name !== 'AbortError') reportRequest(args, null, error); throw error; },
+      (response) => {
+        try {
+          if (response.status >= 400) reportRequest(request, startedAt, response.status, response.statusText);
+        } catch { /* Same. */ }
+        return response;
+      },
+      (error) => {
+        try {
+          // Anything else is a reason the page gave for aborting.
+          if (error instanceof Error && error.name !== 'AbortError') {
+            reportRequest(request, startedAt, undefined, describe(error));
+          }
+        } catch { /* Same. */ }
+        throw error;
+      },
     );
   };
 

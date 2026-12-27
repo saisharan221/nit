@@ -49,13 +49,10 @@ final class TelemetryBridge: @unchecked Sendable {
         queue.async { self.close() }
     }
 
-    /// What was received recently.
-    func snapshot() async -> TelemetryBuffer {
+    /// What was received in the couple of minutes up to `pinTime`, and nothing later.
+    func snapshot(before pinTime: Date) async -> TelemetryBuffer {
         await withCheckedContinuation { continuation in
-            queue.async {
-                self.buffer.expire(at: Date())
-                continuation.resume(returning: self.buffer)
-            }
+            queue.async { continuation.resume(returning: self.buffer.entries(before: pinTime)) }
         }
     }
 
@@ -260,9 +257,20 @@ struct TelemetryBuffer: Sendable {
         elementHints.removeAll { $0.date < cutoff }
     }
 
-    /// What belongs to a pin on `page`: only reports from the same site. If the address couldn't be read, those from the
-    /// last page heard from just before the pin.
+    /// Only what had arrived by `date`, so nothing that happens while a pin is captured counts toward it.
+    func entries(before date: Date) -> TelemetryBuffer {
+        var past = self
+        past.expire(at: date)
+        past.consoleErrors.removeAll { $0.date > date }
+        past.failedRequests.removeAll { $0.date > date }
+        past.elementHints.removeAll { $0.date > date }
+        return past
+    }
+
+    /// What belongs to a pin made on `page` at `date`: only earlier reports from the same site. If the address couldn't
+    /// be read, those from the last page heard from just before the pin.
     func telemetry(forPage page: String?, at date: Date) -> PinTelemetry {
+        let past = entries(before: date)
         var earliest = Date.distantPast
         let site: WebSite
         if let page {
@@ -270,8 +278,11 @@ struct TelemetryBuffer: Sendable {
             site = pageSite
         } else {
             earliest = date.addingTimeInterval(-Self.activePageWindow)
-            let latest = [consoleErrors.last.map { ($0.site, $0.date) }, failedRequests.last.map { ($0.site, $0.date) },
-                          elementHints.last.map { ($0.site, $0.date) }]
+            let latest = [
+                past.consoleErrors.last.map { ($0.site, $0.date) },
+                past.failedRequests.last.map { ($0.site, $0.date) },
+                past.elementHints.last.map { ($0.site, $0.date) },
+            ]
                 .compactMap(\.self).max { $0.1 < $1.1 }
             guard let latest, latest.1 >= earliest else { return PinTelemetry() }
             site = latest.0
@@ -280,11 +291,11 @@ struct TelemetryBuffer: Sendable {
             entries.filter { $0.site == site && $0.date >= earliest }.map(\.value)
         }
         var seen: Set<String> = []
-        let newestErrors = matching(consoleErrors, since: earliest).reversed().filter { seen.insert($0).inserted }
+        let newestErrors = matching(past.consoleErrors, since: earliest).reversed().filter { seen.insert($0).inserted }
         return PinTelemetry(
             consoleErrors: newestErrors.prefix(Self.maxPerPin).reversed(),
-            failedRequests: matching(failedRequests, since: earliest).suffix(Self.maxPerPin),
-            componentHint: matching(elementHints, since: date.addingTimeInterval(-Self.hintWindow)).last
+            failedRequests: matching(past.failedRequests, since: earliest).suffix(Self.maxPerPin),
+            componentHint: matching(past.elementHints, since: date.addingTimeInterval(-Self.hintWindow)).last
         )
     }
 

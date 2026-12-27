@@ -40,8 +40,9 @@ private func storeActions(_ store: SessionStore, sessionID: String, failDeletes:
             if failDeletes { throw PinpointError.storageFailed("disk full") }
             try await store.removePin(id: id, sessionID: sessionID)
         },
-        onCopyBrief: {},
-        onCopyPin: { _ in },
+        onBeginCopy: { 0 },
+        onCopyBrief: { _ in true },
+        onCopyPin: { _, _ in true },
         onShipToLinear: { _, _ in QASession(id: sessionID) },
         onOpenFolder: {},
         onReexportBundle: {}

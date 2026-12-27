@@ -90,9 +90,11 @@ scripts/
 ## 6. Web Bridge (Console Errors, Failed Requests, React Components)
 - **Lifecycle:** `TelemetryBridge` opens an `NWListener` on `127.0.0.1:47892` (`webBridgeEnabled`, `webBridgePort`) when a session starts and closes it, with all it received, when the session ends. There is no socket when idle.
 - **Any page can call it, so requests are untrusted:** 64 KiB and 2 seconds per request, 32 connections, one request each. Text and URLs go through `SecretRedactor` before they are stored, and nothing is accepted during Secure Input. CORS and `Access-Control-Allow-Private-Network` headers are on every response.
-- **Matching:** reports are filed under the browser's `Origin` header, not the address the page claims, so one site can't write into another site's pins. A pin takes the last 8 unique console errors, the last 8 failed requests (both at most 2 minutes old) and the last component clicked within 15 seconds, all from its own site. If its URL couldn't be read, it uses the page last heard from in the previous 30 seconds.
+- **Matching:** reports are filed under the browser's `Origin` header, not the address the page claims, so one site can't write into another site's pins. A pin takes the last 8 unique console errors, the last 8 failed requests (both at most 2 minutes old) and the last component clicked within 15 seconds, all from its own site and none later than the pin. If its URL couldn't be read, it uses the page last heard from in the previous 30 seconds.
 - **Snippet:** off on public sites until opted in with `?pinpoint=1`, because Chrome 142+ asks every visitor for permission when a page calls this device.
-- **Session briefs** print the full repro trail for the first pin and only `Steps since Pin #N` after that. A pin exported on its own keeps its full trail.
+- **Response bodies are never read.** A failed `fetch` is reported at once with its method, URL, status, status text and duration. Logged objects appear as `[Object]`, so the page's getters never run.
+- **Review** shows everything the page reported, and each item can be removed before export.
+- **Session briefs** print the full repro trail for the first pin and only `Steps since Pin #N` after that. A step recorded too late for the pin before it goes under `Earlier steps`. A pin exported on its own keeps its full trail.
 
 ## 7. Operational Performance & Safety Notes (Verified in Wave 2A)
 - Register only the session shortcut when idle; register pin, end and voice only while a session is active so shortcuts aren't hijacked in other apps. All registrations pause while Settings records a new shortcut, and saving re-registers immediately.

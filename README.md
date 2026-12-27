@@ -81,7 +81,7 @@ Testing your own web app? Add [`web/pinpoint-bridge.js`](web/pinpoint-bridge.js)
 2. On `localhost` it just works. On any other address it stays off until you open the site once with `?pinpoint=1`, so your visitors never get a permission prompt. `?pinpoint=0` turns it off again.
 3. Chrome 142 and later asks once whether the site may reach this device. Click **Allow**.
 
-Pinpoint listens on `127.0.0.1:47892` only while a session is running. Secrets are removed on arrival, and a pin only gets reports from the site it was made on. The script never reads request headers, cookies, request bodies or what you type. While no session is running, the browser console may show a refused connection now and then, at most about two a minute.
+Pinpoint listens on `127.0.0.1:47892` only while a session is running. Secrets are removed on arrival, and a pin only gets reports from the site it was made on. The script never reads request headers, cookies, request or response bodies, or what you type. While no session is running, the browser console may show a refused connection now and then, at most about two a minute.
 
 ## Privacy and performance by design
 

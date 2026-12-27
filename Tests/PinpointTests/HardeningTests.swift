@@ -76,8 +76,9 @@ private final class ReviewHost {
                 saved.append(pin)
             },
             onDeletePin: { _ in },
-            onCopyBrief: {},
-            onCopyPin: { _ in },
+            onBeginCopy: { 0 },
+            onCopyBrief: { _ in true },
+            onCopyPin: { _, _ in true },
             onShipToLinear: { _, _ in QASession(id: "s") },
             onOpenFolder: {},
             onReexportBundle: { [self] in

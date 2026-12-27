@@ -2,6 +2,19 @@ import AppKit
 import Carbon.HIToolbox
 import Combine
 
+/// What the controller needs from the Mac itself, so tests can run it without permissions or the user's clipboard.
+struct SessionEnvironment {
+    var pasteboard = NSPasteboard.general
+    /// Nil asks macOS, prompting if needed.
+    var hasScreenRecording: Bool?
+    var captureDisplay: @Sendable (CGDirectDisplayID?) async throws -> FreezeFrame = {
+        try await ScreenCapturer().captureActiveDisplay(preferring: $0)
+    }
+    var renderBrief: @Sendable (QASession, URL) async -> String = {
+        MarkdownExporter.renderSession($0, sessionDirectory: $1)
+    }
+}
+
 /// Runs a QA session end to end. Everything the user can do from a hotkey, the HUD, the menubar or a window goes
 /// through here; `SessionStore` stays the only source of truth for what was captured.
 @MainActor
@@ -22,6 +35,7 @@ public final class SessionController: ObservableObject {
 
     private let store: SessionStore
     private let settingsStore: SettingsStore
+    private let environment: SessionEnvironment
     private let capturer = ScreenCapturer()
     private let tracker = EventTracker()
     private let webBridge = TelemetryBridge()
@@ -46,19 +60,26 @@ public final class SessionController: ObservableObject {
     /// Ending and quitting share one finalization, so Quit waits for an End already under way.
     private let finalization = FinalizationGate()
     /// Capturing and composing a pin; cancelled by End or Quit until the user saves it.
-    private var captureTask: Task<Void, Never>?
+    private(set) var captureTask: Task<Void, Never>?
     /// Pins the user already saved that are still being written. Ending and quitting wait for these, and only these.
-    private var activeSaveTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeSaveTasks: [UUID: Task<Bool, Never>] = [:]
     private var keyframeTask: Task<Void, Never>?
     private var lastKeyframeAt = Date.distantPast
     private var isShipping = false
+    /// Bumped by every copy request. Only the newest may write the clipboard, however long older ones take to render.
+    private var copyGeneration = 0
     /// Hotkeys that apply right now: only the start shortcut while idle, so the rest stay free for other apps.
     private var activeHotKeys: Set<HotKeyAction> = [.toggleSession]
     /// Hotkeys are off meanwhile, so pressing a current shortcut records it instead of running it.
     private var isRecordingShortcut = false
     private var subscriptions: Set<AnyCancellable> = []
 
-    public init(store: SessionStore = SessionStore(), settingsStore: SettingsStore = SettingsStore()) {
+    public convenience init(store: SessionStore = SessionStore(), settingsStore: SettingsStore = SettingsStore()) {
+        self.init(store: store, settingsStore: settingsStore, environment: SessionEnvironment())
+    }
+
+    init(store: SessionStore, settingsStore: SettingsStore, environment: SessionEnvironment) {
+        self.environment = environment
         self.store = store
         self.settingsStore = settingsStore
         let settings = settingsStore.load()
@@ -205,7 +226,7 @@ public final class SessionController: ObservableObject {
         defer { isTransitioning = false }
         // A pin still being captured is dropped; one the user already saved is waited for.
         invalidatePinFlows()
-        for save in activeSaveTasks.values { await save.value }
+        for save in activeSaveTasks.values { _ = await save.value }
         guard let id = liveSessionID else { return }
         let events = stopCapturing()
         do {
@@ -286,7 +307,7 @@ public final class SessionController: ObservableObject {
 
     // MARK: Pinning
 
-    /// When idle this is a Quick Pin: it starts a session first, and backing out of the pin discards that session.
+    /// When idle this is a Quick Pin: it starts a session first, and a cancelled or failed pin discards that session.
     public func pinIssue() {
         pinIssue(fromHUD: false)
     }
@@ -302,16 +323,18 @@ public final class SessionController: ObservableObject {
             let isQuickPin = liveSession == nil
             guard await beginSession(capturingWarmup: false), let id = liveSessionID else { return }
             let generation = sessionGeneration
+            var isSaved = false
             do {
-                let saved = try await capturePin(sessionID: id, generation: generation, display: preferredDisplay)
-                if isQuickPin, !saved, generation == sessionGeneration { await discardSession(id) }
+                isSaved = try await capturePin(sessionID: id, generation: generation, display: preferredDisplay)
             } catch {
                 report(error)
             }
+            // Cancelled or failed, the session started just for this pin has nothing in it.
+            if isQuickPin, !isSaved, generation == sessionGeneration { await discardSession(id) }
         }
     }
 
-    /// Returns whether a pin was saved; false when the user cancelled or the session ended or quit first.
+    /// Returns whether a pin was saved; false when the user cancelled, the session ended or quit first, or saving failed.
     private func capturePin(sessionID: String, generation: Int, display: CGDirectDisplayID?) async throws -> Bool {
         let pinTime = Date()
         // Reading the browser URL can take longer than the freeze, so the overlay doesn't wait for it.
@@ -321,7 +344,7 @@ public final class SessionController: ObservableObject {
         var capturedImage: CGImage?
         let screen: NSScreen
         do {
-            let freeze = try await capturer.captureActiveDisplay(preferring: display)
+            let freeze = try await environment.captureDisplay(display)
             guard let display = freeze.screen else {
                 throw PinpointError.captureFailed("The display was disconnected.")
             }
@@ -329,7 +352,7 @@ public final class SessionController: ObservableObject {
             screen = display
         }
         // Taken now, so what led up to the pin doesn't expire during a long dictation.
-        let telemetry = await webBridge.snapshot()
+        let telemetry = await webBridge.snapshot(before: pinTime)
         // Checked right before covering the screen: never for a session that ended, or while quitting.
         guard !Task.isCancelled, !isQuitting, generation == sessionGeneration, liveSessionID == sessionID else {
             return false
@@ -347,7 +370,7 @@ public final class SessionController: ObservableObject {
 
         // Saved from here on, even if the session ends meanwhile; End and Quit wait for it.
         let saveID = UUID()
-        let save = Task {
+        let save = Task { () -> Bool in
             defer { activeSaveTasks[saveID] = nil }
             let (appName, windowTitle, url) = await context.value
             let pin = Self.makePin(
@@ -369,7 +392,8 @@ public final class SessionController: ObservableObject {
                     sessionID: sessionID
                 )
             } catch {
-                return report(error)
+                report(error)
+                return false
             }
             tracker.record(.pin, appName: appName, windowTitle: windowTitle, url: url, at: pinTime)
             let pinCount = (liveSession?.pinCount ?? 0) + 1
@@ -377,10 +401,10 @@ public final class SessionController: ObservableObject {
             hud.updatePinCount(pinCount)
             errorMessage = nil
             if case .failure(let error) = assets { report(error) }
+            return true
         }
         activeSaveTasks[saveID] = save
-        await save.value
-        return true
+        return await save.value
     }
 
     /// Nil when cancelled. Live narration keeps running: its last few seconds start the note, the rest flows in.
@@ -462,37 +486,44 @@ public final class SessionController: ObservableObject {
             totalBytes: recentSessions.first { $0.id == id }?.totalBytes ?? session.totalBytes,
             groupIssues: settingsStore.load().groupLinearIssues,
             pinShortcut: shortcuts.pinIssue.displayString,
-            actions: SessionReviewActions(
-                onUpdatePin: { [store] in try await store.updatePin($0, sessionID: id) },
-                onDeletePin: { [store] in try await store.removePin(id: $0, sessionID: id) },
-                onCopyBrief: { [weak self] in try await self?.writeBrief(of: id) },
-                onCopyPin: { [weak self] in try await self?.writePin($0, of: id) },
-                onShipToLinear: { [weak self] pinIDs, grouped in
-                    guard let self else { throw CancellationError() }
-                    return try await ship(pinIDs, of: id, grouped: grouped)
-                },
-                onOpenFolder: { [store] in _ = NSWorkspace.shared.open(store.directory(for: id)) },
-                // The window calls this after every saved edit or deletion, which keeps `bundle.md` and `latest.md`
-                // in step without rendering twice.
-                onReexportBundle: { [weak self] in
-                    guard let self else { return }
-                    try await store.finalizeSession(id: id, markdown: Self.markdown)
-                    await refreshRecentSessions()
-                }
-            )
+            actions: reviewActions(for: id)
         )
     }
 
-    /// Returns whether the brief reached the clipboard. Unsaved edits in a review of the same session go first.
+    func reviewActions(for id: String) -> SessionReviewActions {
+        SessionReviewActions(
+            onUpdatePin: { [store] in try await store.updatePin($0, sessionID: id) },
+            onDeletePin: { [store] in try await store.removePin(id: $0, sessionID: id) },
+            onBeginCopy: { [weak self] in self?.beginCopy() ?? 0 },
+            onCopyBrief: { [weak self] in try await self?.writeBrief(of: id, copyGeneration: $0) ?? false },
+            onCopyPin: { [weak self] in try await self?.writePin($0, of: id, copyGeneration: $1) ?? false },
+            onShipToLinear: { [weak self] pinIDs, grouped in
+                guard let self else { throw CancellationError() }
+                return try await ship(pinIDs, of: id, grouped: grouped)
+            },
+            onOpenFolder: { [store] in _ = NSWorkspace.shared.open(store.directory(for: id)) },
+            // The window calls this after every saved edit or deletion, which keeps `bundle.md` and `latest.md`
+            // in step without rendering twice.
+            onReexportBundle: { [weak self] in
+                guard let self else { return }
+                try await store.finalizeSession(id: id, markdown: Self.markdown)
+                await refreshRecentSessions()
+            }
+        )
+    }
+
+    /// Returns whether the brief reached the clipboard; false too when a newer copy replaced this one. Unsaved edits in a
+    /// review of the same session go first.
     public func copyBrief(_ id: String) async -> Bool {
         if let model = review.model, model.session.id == id {
             let copied = await model.copyBrief()
             if !copied, let message = model.errorMessage { report(message) }
             return copied
         }
+        let copyGeneration = beginCopy()
         do {
             await review.waitForPendingSaves()
-            try await writeBrief(of: id)
+            guard try await writeBrief(of: id, copyGeneration: copyGeneration) else { return false }
             errorMessage = nil
             return true
         } catch {
@@ -501,25 +532,34 @@ public final class SessionController: ObservableObject {
         }
     }
 
-    private func writeBrief(of id: String) async throws {
-        let session = try await store.loadSession(id: id)
-        let directory = store.directory(for: id)
-        let markdown = await Task.detached { MarkdownExporter.renderSession(session, sessionDirectory: directory) }.value
-        try copyToClipboard(markdown)
+    private func beginCopy() -> Int {
+        copyGeneration += 1
+        return copyGeneration
     }
 
-    private func writePin(_ pinID: PinItem.ID, of id: String) async throws {
+    private func writeBrief(of id: String, copyGeneration: Int) async throws -> Bool {
+        let session = try await store.loadSession(id: id)
+        let directory = store.directory(for: id)
+        let markdown = await Task.detached { [render = environment.renderBrief] in await render(session, directory) }.value
+        return try copyToClipboard(markdown, copyGeneration: copyGeneration)
+    }
+
+    private func writePin(_ pinID: PinItem.ID, of id: String, copyGeneration: Int) async throws -> Bool {
         guard let pin = try await store.loadSession(id: id).pins.first(where: { $0.id == pinID }) else {
             throw PinpointError.storageFailed("this pin no longer exists.")
         }
-        try copyToClipboard(MarkdownExporter.renderPin(pin, sessionDirectory: store.directory(for: id)) + "\n")
+        let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: store.directory(for: id)) + "\n"
+        return try copyToClipboard(markdown, copyGeneration: copyGeneration)
     }
 
-    private func copyToClipboard(_ markdown: String) throws {
-        NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.setString(markdown, forType: .string) else {
+    /// Returns false, leaving the clipboard alone, when a newer copy was requested meanwhile.
+    private func copyToClipboard(_ markdown: String, copyGeneration: Int) throws -> Bool {
+        guard copyGeneration == self.copyGeneration else { return false }
+        environment.pasteboard.clearContents()
+        guard environment.pasteboard.setString(markdown, forType: .string) else {
             throw PinpointError.storageFailed("the clipboard didn't accept the brief.")
         }
+        return true
     }
 
     public func deleteSession(_ id: String) {
@@ -659,6 +699,7 @@ public final class SessionController: ObservableObject {
 
     /// Pinpoint can do nothing without it, so ask right away instead of failing on the first pin.
     private func ensureScreenRecording() -> Bool {
+        if let hasScreenRecording = environment.hasScreenRecording { return hasScreenRecording }
         permissions.refresh()
         guard permissions.screenRecording != .granted else { return true }
         permissions.requestScreenRecording()

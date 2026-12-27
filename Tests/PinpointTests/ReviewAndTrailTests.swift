@@ -27,10 +27,10 @@ private func sections(_ pins: [PinItem], selectedOnly: Bool = true) -> [String] 
 
     private var pins: [PinItem] {
         [
-            PinItem(index: 1, title: "One", appName: "Chrome", reproSteps: [open, save]),
-            PinItem(index: 2, title: "Two", appName: "Chrome", reproSteps: [open, save, pinned1, menu]),
+            PinItem(index: 1, createdAt: start + 10, title: "One", appName: "Chrome", reproSteps: [open, save]),
+            PinItem(index: 2, createdAt: start + 20, title: "Two", appName: "Chrome", reproSteps: [open, save, pinned1, menu]),
             // Back to back: only Pin #2 itself happened since.
-            PinItem(index: 3, title: "Three", appName: "Chrome", reproSteps: [open, save, pinned1, menu, pinned2]),
+            PinItem(index: 3, createdAt: start + 21, title: "Three", appName: "Chrome", reproSteps: [open, save, pinned1, menu, pinned2]),
         ]
     }
 
@@ -66,14 +66,83 @@ private func sections(_ pins: [PinItem], selectedOnly: Bool = true) -> [String] 
         #expect(sections(pins)[1].contains("Clicked Menu"))
     }
 
-    @Test func matchesTheSameStepSavedUnderAnotherID() {
-        let copy = step("Clicked Save", at: 5)
-        let again = step("Clicked Save", at: 9)
-        let pins = [
-            PinItem(index: 1, appName: "Chrome", reproSteps: [save]),
-            PinItem(index: 2, appName: "Chrome", reproSteps: [copy, again]),
-        ]
-        #expect(sections(pins)[1].components(separatedBy: "Clicked Save").count == 2)
+    @Test func distinctStepsInTheSameMillisecondAreAllShown() {
+        let twin = step("Clicked Save", at: 5)
+        let late = step("Clicked Save", at: 5)
+        let again = step("Clicked Save", at: 15)
+        let againTwin = step("Clicked Save", at: 15)
+        let sections = sections([
+            PinItem(index: 1, createdAt: start + 10, appName: "Chrome", reproSteps: [save, twin]),
+            // `late` was still being inspected when Pin #1 was saved.
+            PinItem(index: 2, createdAt: start + 20, appName: "Chrome", reproSteps: [save, twin, late, again, againTwin]),
+        ])
+        #expect(sections[0].components(separatedBy: "Clicked Save").count - 1 == 2)
+
+        let groups = sections[1].components(separatedBy: "**Steps since Pin #1:**")
+        #expect(groups.count == 2)
+        #expect(groups[0].contains("**Earlier steps:**\n\n1. "))
+        #expect(groups[0].components(separatedBy: "Clicked Save").count - 1 == 1)
+        #expect(groups[1].components(separatedBy: "Clicked Save").count - 1 == 2)
+    }
+
+    @Test func aDelayedEarlierStepIsNeverCalledSince() {
+        let sections = sections([
+            PinItem(index: 1, createdAt: start + 10, appName: "Chrome", reproSteps: [open]),
+            PinItem(index: 2, createdAt: start + 20, appName: "Chrome", reproSteps: [open, save]),
+        ])
+        #expect(sections[1].contains("**Earlier steps:**\n\n1. "))
+        #expect(!sections[1].contains("Steps since"))
+    }
+}
+
+// MARK: - Removing telemetry
+
+@MainActor
+@Suite struct RemovingTelemetryTests {
+    @Test func removedReportsAreGoneFromDiskAndEveryExport() async throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: "pinpoint-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = SessionStore(baseURL: base)
+        let id = try await store.createSession().id
+        func request(_ name: String) -> FailedRequestSummary {
+            FailedRequestSummary(method: "GET", url: "https://a.com/\(name)", statusCode: 500, timestamp: start, snippet: "\(name) snippet")
+        }
+        let pin = try await store.addPin(
+            PinItem(appName: "Chrome", consoleErrors: ["same", "private", "same"],
+                    failedRequests: [request("one"), request("two")], componentHint: "SecretBar"),
+            annotatedPNG: nil, croppedPNG: nil, sessionID: id
+        )
+        let model = SessionReviewModel(
+            session: try await store.loadSession(id: id), directory: store.directory(for: id), totalBytes: 0, groupIssues: false,
+            actions: SessionReviewActions(
+                onUpdatePin: { try await store.updatePin($0, sessionID: id) },
+                onDeletePin: { _ in },
+                onBeginCopy: { 0 },
+                onCopyBrief: { _ in true },
+                onCopyPin: { _, _ in true },
+                onShipToLinear: { _, _ in QASession(id: id) },
+                onOpenFolder: {},
+                onReexportBundle: {
+                    try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
+                }
+            )
+        )
+        model.removeConsoleError(at: 1, from: pin.id)
+        model.removeConsoleError(at: 1, from: pin.id)
+        model.removeFailedRequest(at: 0, from: pin.id)
+        model.removeComponentHint(from: pin.id)
+        // Out of range, as after a double click.
+        model.removeFailedRequest(at: 5, from: pin.id)
+        await model.saveEdits()
+        #expect(model.errorMessage == nil)
+
+        let saved = try await store.loadSession(id: id).pins[0]
+        #expect(saved.consoleErrors == ["same"])
+        #expect(saved.failedRequests.map(\.snippet) == ["two snippet"])
+        #expect(saved.componentHint == nil)
+        let bundle = try String(contentsOf: store.directory(for: id).appending(path: "bundle.md"), encoding: .utf8)
+        #expect(bundle.contains("two snippet"))
+        for removed in ["private", "one snippet", "SecretBar"] { #expect(!bundle.contains(removed)) }
     }
 }
 
@@ -91,8 +160,9 @@ private final class CopyHost {
             actions: SessionReviewActions(
                 onUpdatePin: { [self] in saved.append($0.id) },
                 onDeletePin: { _ in },
-                onCopyBrief: { [self] in briefs += 1 },
-                onCopyPin: { [self] in self.pins.append($0) },
+                onBeginCopy: { 0 },
+                onCopyBrief: { [self] _ in briefs += 1; return true },
+                onCopyPin: { [self] id, _ in self.pins.append(id); return true },
                 onShipToLinear: { _, _ in QASession(id: "s") },
                 onOpenFolder: {},
                 onReexportBundle: {}
