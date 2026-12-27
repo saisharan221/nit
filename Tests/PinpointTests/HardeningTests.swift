@@ -395,8 +395,8 @@ private func linearText(of pin: PinItem) -> String {
                 PinItem(title: "Before", appName: "Arc"), annotatedPNG: Data("png".utf8), croppedPNG: nil, sessionID: session.id
             )
             try await store.updateSession(session.id) { session in
-                session.pins[0].linearIssueIdentifier = "VID-7"
-                session.pins[0].linearIssueURL = "https://linear.app/x/issue/VID-7"
+                session.pins[0].linearIssueIdentifier = "ACME-7"
+                session.pins[0].linearIssueURL = "https://linear.app/x/issue/ACME-7"
                 session.pins[0].uploadedAssetURLs = ["pins/pin-001-annotated.png": "https://uploads.linear.app/a"]
             }
             var edited = stale
@@ -406,8 +406,8 @@ private func linearText(of pin: PinItem) -> String {
 
             let stored = try await store.loadSession(id: session.id).pins[0]
             #expect(stored.title == "After")
-            #expect(stored.linearIssueIdentifier == "VID-7")
-            #expect(stored.linearIssueURL == "https://linear.app/x/issue/VID-7")
+            #expect(stored.linearIssueIdentifier == "ACME-7")
+            #expect(stored.linearIssueURL == "https://linear.app/x/issue/ACME-7")
             #expect(stored.uploadedAssetURLs == ["pins/pin-001-annotated.png": "https://uploads.linear.app/a"])
             #expect(stored.annotatedImagePath == "pins/pin-001-annotated.png")
         }

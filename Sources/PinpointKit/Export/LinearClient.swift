@@ -558,7 +558,7 @@ public struct LinearClient: LinearShipping {
         mutation CommentCreate($input: CommentCreateInput!) { \
         commentCreate(input: $input) { success comment { id } } }
         """
-    /// Linear takes an identifier like `VID-1` for the ID. Every key starts with `pinpoint-`, so this leaves out
+    /// Linear takes an identifier like `ACME-1` for the ID. Every key starts with `pinpoint-`, so this leaves out
     /// most of a long discussion.
     static let issueForUpdateQuery = """
         query IssueForUpdate($id: String!) { issue(id: $id) { id identifier url title description \

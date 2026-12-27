@@ -263,7 +263,7 @@ private final class LevelLog: @unchecked Sendable {
     @Test func readsAddressBarTextAsAURL() {
         #expect(AccessibilityURLReader.addressURL(from: "github.com/argmaxinc/WhisperKit") == "https://github.com/argmaxinc/WhisperKit")
         #expect(AccessibilityURLReader.addressURL(from: "localhost:3000/app") == "http://localhost:3000/app")
-        #expect(AccessibilityURLReader.addressURL(from: "https://staging.videntic.com/a?b=1") == "https://staging.videntic.com/a?b=1")
+        #expect(AccessibilityURLReader.addressURL(from: "https://staging.acme.dev/a?b=1") == "https://staging.acme.dev/a?b=1")
         // What someone is typing to search isn't a page address.
         #expect(AccessibilityURLReader.addressURL(from: "how to fix modal") == nil)
         #expect(AccessibilityURLReader.addressURL(from: "Search or enter address") == nil)
@@ -272,8 +272,8 @@ private final class LevelLog: @unchecked Sendable {
     }
 
     @Test func accessibilityURLsAreSanitized() throws {
-        let raw = try #require(AccessibilityURLReader.addressURL(from: "app.videntic.com/cases?id=7&token=hunter2"))
-        #expect(BrowserURLReader.sanitized(raw) == "https://app.videntic.com/cases?id=7")
+        let raw = try #require(AccessibilityURLReader.addressURL(from: "app.acme.dev/cases?id=7&token=hunter2"))
+        #expect(BrowserURLReader.sanitized(raw) == "https://app.acme.dev/cases?id=7")
         #expect(BrowserURLReader.isSupported(bundleID: "com.mirror-browser"))
         #expect(BrowserURLReader.isSupported(bundleID: "org.mozilla.firefox"))
     }

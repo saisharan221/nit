@@ -1141,8 +1141,8 @@ extension LiveSessionTests {
                 onShipToLinear: { _, pinIDs, _ in
                     #expect(pinIDs.isEmpty)
                     var session = QASession(id: "s")
-                    session.walkthroughIssueIdentifier = "VID-9"
-                    session.walkthroughIssueURL = "https://linear.app/x/issue/VID-9"
+                    session.walkthroughIssueIdentifier = "ACME-9"
+                    session.walkthroughIssueURL = "https://linear.app/x/issue/ACME-9"
                     return session
                 },
                 onOpenFolder: {}, onReexportBundle: {}
@@ -1168,7 +1168,7 @@ extension LiveSessionTests {
         let model = model()
         #expect(model.canCopy && model.canShip && model.copySubject == "Walkthrough")
         await model.shipToLinear().value
-        #expect(model.linearIssues.map(\.identifier) == ["VID-9"])
+        #expect(model.linearIssues.map(\.identifier) == ["ACME-9"])
         #expect(!model.canShip)
         #expect(!self.model(narrated: false).canShip)
     }

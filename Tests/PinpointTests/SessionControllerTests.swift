@@ -116,12 +116,12 @@ func withController(
 @MainActor
 @Suite struct CopyIssueLinksTests {
     @Test func listsOneIssuePerLine() throws {
-        let first = (identifier: "VID-3950", url: try #require(URL(string: "https://linear.app/x/issue/VID-3950")))
-        let second = (identifier: "VID-3951", url: try #require(URL(string: "https://linear.app/x/issue/VID-3951")))
-        #expect(SessionReviewModel.linkText(for: [first]) == "VID-3950 https://linear.app/x/issue/VID-3950")
+        let first = (identifier: "ACME-3950", url: try #require(URL(string: "https://linear.app/x/issue/ACME-3950")))
+        let second = (identifier: "ACME-3951", url: try #require(URL(string: "https://linear.app/x/issue/ACME-3951")))
+        #expect(SessionReviewModel.linkText(for: [first]) == "ACME-3950 https://linear.app/x/issue/ACME-3950")
         #expect(SessionReviewModel.linkText(for: [first, second]) == """
-            VID-3950 https://linear.app/x/issue/VID-3950
-            VID-3951 https://linear.app/x/issue/VID-3951
+            ACME-3950 https://linear.app/x/issue/ACME-3950
+            ACME-3951 https://linear.app/x/issue/ACME-3951
             """)
     }
 
@@ -140,10 +140,10 @@ func withController(
             )
             let bulk = model.copyBrief()
             await gate.waitUntilStarted()
-            #expect(model.copyText("VID-1 https://linear.app/x/issue/VID-1"))
+            #expect(model.copyText("ACME-1 https://linear.app/x/issue/ACME-1"))
             await gate.open()
             #expect(await bulk.value == false)
-            #expect(pasteboard.string(forType: .string) == "VID-1 https://linear.app/x/issue/VID-1")
+            #expect(pasteboard.string(forType: .string) == "ACME-1 https://linear.app/x/issue/ACME-1")
         }
     }
 
@@ -158,9 +158,9 @@ func withController(
                 totalBytes: 0, groupIssues: false, actions: controller.reviewActions(for: id)
             )
             let bulk = origin == "window" ? model.copyBrief() : controller.copyBrief(id)
-            #expect(model.copyText("VID-1"))
+            #expect(model.copyText("ACME-1"))
             #expect(await bulk.value == false)
-            #expect(pasteboard.string(forType: .string) == "VID-1")
+            #expect(pasteboard.string(forType: .string) == "ACME-1")
         }
     }
 }

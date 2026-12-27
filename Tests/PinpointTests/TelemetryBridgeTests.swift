@@ -108,7 +108,7 @@ private func site(_ url: String) throws -> WebSite { try #require(WebSite(url)) 
             "type": "request", "method": "post", "status": 500, "snippet": #"{"password": "hunter2"}"#,
             "requestURL": "https://api.example.com/cb?code=oauth-code-1&access_token=tok-2&id=7",
         ], port: port)
-        _ = try await post(["type": "element", "component": "SiraReasoningBlock", "selector": "button.expand-step"], port: port)
+        _ = try await post(["type": "element", "component": "BillingPanel", "selector": "button.expand-step"], port: port)
 
         let telemetry = await bridge.snapshot(before: Date()).telemetry(forPage: "\(siteA)/chat?id=1", at: Date())
         #expect(telemetry.consoleErrors == ["TypeError: x is undefined, Bearer [REDACTED]"])
@@ -116,7 +116,7 @@ private func site(_ url: String) throws -> WebSite { try #require(WebSite(url)) 
         #expect(failed.method == "POST" && failed.statusCode == 500)
         #expect(failed.url == "https://api.example.com/cb?id=7")
         #expect(failed.snippet?.contains("hunter2") == false)
-        #expect(telemetry.componentHint == "SiraReasoningBlock (button.expand-step)")
+        #expect(telemetry.componentHint == "BillingPanel (button.expand-step)")
     }
 
     @Test func rejectsOversizedRequests() async throws {

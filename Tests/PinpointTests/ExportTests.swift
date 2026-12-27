@@ -401,7 +401,7 @@ private final class LinearStub: URLProtocol, @unchecked Sendable {
     static let happyPath: Handler = { call, prior in
         if call.method == "PUT" { return (200, "") }
         if call.isOperation("teams") {
-            return (200, #"{"data":{"teams":{"nodes":[{"id":"team-1","key":"VID","name":"Videntic"}]}}}"#)
+            return (200, #"{"data":{"teams":{"nodes":[{"id":"team-1","key":"ACME","name":"Acme"}]}}}"#)
         }
         if call.isOperation("issues") { return (200, #"{"data":{"issues":{"nodes":[]}}}"#) }
         if call.isOperation("fileUpload") {
@@ -419,8 +419,8 @@ private final class LinearStub: URLProtocol, @unchecked Sendable {
         }
         let number = prior.operations("issueCreate").count + 1
         return (200, """
-            {"data":{"issueCreate":{"success":true,"issue":{"id":"i\(number)","identifier":"VID-\(number)",
-            "url":"https://linear.app/x/issue/VID-\(number)","title":"T\(number)"}}}}
+            {"data":{"issueCreate":{"success":true,"issue":{"id":"i\(number)","identifier":"ACME-\(number)",
+            "url":"https://linear.app/x/issue/ACME-\(number)","title":"T\(number)"}}}}
             """)
     }
 }
@@ -457,8 +457,8 @@ extension LinearStub {
         guard let filed else { return (200, #"{"data":{"issues":{"nodes":[]}}}"#) }
         let number = filed + 1
         return (200, """
-            {"data":{"issues":{"nodes":[{"id":"i\(number)","identifier":"VID-\(number)",
-            "url":"https://linear.app/x/issue/VID-\(number)","title":"T\(number)"\(comments)}]}}}
+            {"data":{"issues":{"nodes":[{"id":"i\(number)","identifier":"ACME-\(number)",
+            "url":"https://linear.app/x/issue/ACME-\(number)","title":"T\(number)"\(comments)}]}}}
             """)
     }}
 }
@@ -477,7 +477,7 @@ extension LinearStub {
             let nodes = states.filter { !isFiltered || $0.lowercased() == wanted }.prefix(50)
                 .map { #"{"id":"state-\#($0.lowercased())","name":"\#($0)"}"# }.joined(separator: ",")
             return (200, """
-                {"data":{"teams":{"nodes":[{"id":"team-1","key":"VID","name":"Videntic","states":{"nodes":[\(nodes)]}}]}}}
+                {"data":{"teams":{"nodes":[{"id":"team-1","key":"ACME","name":"Acme","states":{"nodes":[\(nodes)]}}]}}}
                 """)
         }
     }
@@ -542,9 +542,9 @@ extension [LinearStub.Call] {
         try await withSession { session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             let results = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: " Bearer lin_api_abc\n", teamKey: "vid", grouped: false
+                session, directory: directory, apiKey: " Bearer lin_api_abc\n", teamKey: "acme", grouped: false
             )
-            #expect(results.map(\.identifier) == ["VID-1", "VID-2"])
+            #expect(results.map(\.identifier) == ["ACME-1", "ACME-2"])
 
             let graphQL = calls().using("POST")
             // A team lookup, three uploads, two issues, and a comment for the only pin with a crop.
@@ -553,7 +553,7 @@ extension [LinearStub.Call] {
                 #expect(call.url == "https://api.linear.app/graphql")
                 #expect(call.headers["Authorization"] == "lin_api_abc")
             }
-            #expect(graphQL[0].variables["key"] as? String == "VID")
+            #expect(graphQL[0].variables["key"] as? String == "ACME")
 
             let png = try makePNG(width: 4, height: 4)
             var uploadedNames: Set<String> = []
@@ -591,9 +591,9 @@ extension [LinearStub.Call] {
         try await withSession { session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             let results = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "lin_api_abc", teamKey: "VID", grouped: true
+                session, directory: directory, apiKey: "lin_api_abc", teamKey: "ACME", grouped: true
             )
-            #expect(results.map(\.identifier) == ["VID-1"])
+            #expect(results.map(\.identifier) == ["ACME-1"])
             let issues = calls().operations("issueCreate").map(\.input)
             #expect(issues.count == 1)
             #expect(issues[0]["title"] as? String == "QA session: First (+1 more)")
@@ -615,7 +615,7 @@ extension [LinearStub.Call] {
             if hasEverything { session.pins.removeAll { !$0.isSelectedForExport } }
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "lin_api_abc", teamKey: "VID", grouped: true
+                session, directory: directory, apiKey: "lin_api_abc", teamKey: "ACME", grouped: true
             )
             let title = calls().operations("issueCreate").first?.input["title"] as? String
             #expect(title == (hasEverything ? session.title : "QA session: First (+1 more)"))
@@ -633,7 +633,7 @@ extension [LinearStub.Call] {
         try await withSession { session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (200, labels)))
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped,
+                session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: grouped,
                 defaultStateName: " triage ", defaultLabelName: " pinpoint "
             )
             let issues = calls().operations("issueCreate").map(\.input)
@@ -673,10 +673,10 @@ extension [LinearStub.Call] {
         try await withSession { session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (status, body)))
             let results = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false,
+                session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: false,
                 defaultStateName: "Nope", defaultLabelName: "nope"
             )
-            #expect(results.map(\.identifier) == ["VID-1", "VID-2"])
+            #expect(results.map(\.identifier) == ["ACME-1", "ACME-2"])
             for issue in calls().operations("issueCreate").map(\.input) {
                 #expect(issue["stateId"] == nil && issue["labelIds"] == nil)
             }
@@ -696,7 +696,7 @@ extension [LinearStub.Call] {
             ]
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped
+                session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: grouped
             )
             let bodies = calls().operations("commentCreate").compactMap { $0.input["body"] as? String }
             func count(_ text: String, in body: String) -> Int { body.components(separatedBy: text).count - 1 }
@@ -718,7 +718,7 @@ extension [LinearStub.Call] {
             try FileManager.default.removeItem(at: directory.appendingPathComponent("pins/pin-003-annotated.png"))
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+                session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: false
             )
             let last = try #require(calls().operations("issueCreate").last?.input["description"] as? String)
             #expect(last.contains("screenshot file was missing"))
@@ -745,7 +745,7 @@ extension [LinearStub.Call] {
             }
             await #expect(throws: PinpointError.self) {
                 try await LinearClient(urlSession: urlSession).shipSession(
-                    session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+                    session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: false
                 )
             }
             #expect(calls().operations("issueCreate").isEmpty)
@@ -786,11 +786,11 @@ extension [LinearStub.Call] {
             }
             let error = await #expect(throws: PinpointError.self) {
                 try await LinearClient(urlSession: urlSession).shipSession(
-                    session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+                    session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: false
                 )
             }
             let message = try #require(error?.errorDescription)
-            #expect(message.contains("Created VID-1, then pin #3 failed"))
+            #expect(message.contains("Created ACME-1, then pin #3 failed"))
             #expect(message.contains("Rate limited"))
         }
     }
@@ -809,17 +809,17 @@ extension [LinearStub.Call] {
             let (failing, _) = LinearStub.session(LinearStub.failingSecondIssue)
             await #expect(throws: PinpointError.self) {
                 try await LinearClient(urlSession: failing).shipSession(
-                    LinearClient.unshipped(loaded, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
+                    LinearClient.unshipped(loaded, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "ACME",
                     grouped: false, onProgress: persisting(to: store, sessionID: created.id)
                 )
             }
             let afterFailure = try await store.loadSession(id: created.id)
-            #expect(afterFailure.pins.map(\.linearIssueIdentifier) == ["VID-1", nil])
+            #expect(afterFailure.pins.map(\.linearIssueIdentifier) == ["ACME-1", nil])
             #expect(uploadedPaths(afterFailure) == ["pins/pin-001-annotated.png", "pins/pin-002-annotated.png"])
 
             let (retrySession, retryCalls) = LinearStub.session(LinearStub.happyPath)
             let results = try await LinearClient(urlSession: retrySession).shipSession(
-                LinearClient.unshipped(afterFailure, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
+                LinearClient.unshipped(afterFailure, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "ACME",
                 grouped: false, onProgress: persisting(to: store, sessionID: created.id)
             )
             #expect(results.count == 1)
@@ -827,11 +827,11 @@ extension [LinearStub.Call] {
             #expect(retryCalls().using("PUT").isEmpty)
             let description = try #require(retryCalls().operations("issueCreate").first?.input["description"] as? String)
             #expect(description.contains("![Annotated](https://uploads.linear.app/pin-002-annotated.png)"))
-            #expect(try await store.loadSession(id: created.id).pins.map(\.linearIssueIdentifier) == ["VID-1", "VID-1"])
+            #expect(try await store.loadSession(id: created.id).pins.map(\.linearIssueIdentifier) == ["ACME-1", "ACME-1"])
         }
     }
 
-    /// H3: `issueCreate` filed VID-1 but saving that failed. The retry finds VID-1 by its submission key and files
+    /// H3: `issueCreate` filed ACME-1 but saving that failed. The retry finds ACME-1 by its submission key and files
     /// nothing new.
     @Test(arguments: [false, true])
     func retryAfterUnsavedCreateReconcilesInsteadOfFilingTwice(grouped: Bool) async throws {
@@ -847,7 +847,7 @@ extension [LinearStub.Call] {
 
             await #expect(throws: PinpointError.self) {
                 try await client.shipSession(
-                    LinearClient.unshipped(loaded, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
+                    LinearClient.unshipped(loaded, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "ACME",
                     grouped: grouped, onProgress: failingToSaveCreatedIssues(save)
                 )
             }
@@ -859,16 +859,16 @@ extension [LinearStub.Call] {
             #expect(filed.hasSuffix("_Tracked by Pinpoint · `\(key)`_"))
 
             let results = try await client.shipSession(
-                LinearClient.unshipped(afterFailure, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "VID",
+                LinearClient.unshipped(afterFailure, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "ACME",
                 grouped: grouped, onProgress: save
             )
-            #expect(results.map(\.identifier) == ["VID-1"])
+            #expect(results.map(\.identifier) == ["ACME-1"])
             #expect(calls().operations("issueCreate").count == 1)
             let lookup = try #require(calls().operations("issues").last)
             #expect(lookup.variables["key"] as? String == key)
             #expect(lookup.variables["teamId"] as? String == "team-1")
             let reconciled = try await store.loadSession(id: created.id)
-            #expect(identifiers(reconciled) == ["VID-1"])
+            #expect(identifiers(reconciled) == ["ACME-1"])
             #expect(reconciled.groupedLinearSubmissionKey == nil)
         }
     }
@@ -890,7 +890,7 @@ extension [LinearStub.Call] {
                 let session = try await store.loadSession(id: created.id)
                 _ = try await LinearClient(urlSession: urlSession).shipSession(
                     LinearClient.unshipped(session, pinIDs: session.pins.map(\.id)), directory: store.directory(for: created.id),
-                    apiKey: "k", teamKey: "VID", grouped: grouped, onProgress: onProgress
+                    apiKey: "k", teamKey: "ACME", grouped: grouped, onProgress: onProgress
                 )
             }
             await #expect(throws: PinpointError.self) { try await ship(failingToSaveCreatedIssues(save)) }
@@ -905,14 +905,14 @@ extension [LinearStub.Call] {
             #expect(calls().operations("commentCreate").allSatisfy { $0.input["issueId"] as? String == "i1" })
             let lookup = try #require(calls().operations("issues").last)
             #expect(lookup.variables["key"] as? String == key)
-            #expect(try await store.loadSession(id: created.id).pins[0].linearIssueIdentifier == "VID-1")
+            #expect(try await store.loadSession(id: created.id).pins[0].linearIssueIdentifier == "ACME-1")
         }
     }
 
     /// C3: a password in a window title, a control's name or a sentence, and a Groq key, wherever text can go.
     @Test func labelledPasswordsAndGroqKeysNeverLeaveInAnyForm() async throws {
         let leaks = ["DemoBlue", "gsk_DEMOabc1234567890"]
-        let window = "Window: Password: DemoBlue | Videntic", key = "Key gsk_DEMOabc1234567890"
+        let window = "Window: Password: DemoBlue | Acme", key = "Key gsk_DEMOabc1234567890"
         try await withStore { store in
             let id = try await store.createSession().id
             let step = ActionEvent(kind: .click, appName: window, windowTitle: window, elementTitle: key, summary: "Clicked \(window)")
@@ -954,14 +954,14 @@ extension [LinearStub.Call] {
                     shipped.pins = pins
                     let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
                     _ = try await LinearClient(urlSession: urlSession).shipSession(
-                        shipped, directory: store.directory(for: id), apiKey: "k", teamKey: "VID", grouped: grouped
+                        shipped, directory: store.directory(for: id), apiKey: "k", teamKey: "ACME", grouped: grouped
                     )
                     #expect(calls().operations("issueCreate").count == 1 && calls().operations("commentCreate").count == 1)
                     texts += calls().map { String(decoding: $0.body, as: UTF8.self) }
                 }
             }
             for text in texts { for leak in leaks { #expect(!text.contains(leak), "\(text)") } }
-            #expect(texts[0].contains("Videntic"))
+            #expect(texts[0].contains("Acme"))
         }
         let clip = AudioClip(startedAt: Date(), url: URL(fileURLWithPath: "/tmp/none.wav"))
         for spoken in [window, key] {
@@ -1004,7 +1004,7 @@ extension [LinearStub.Call] {
             texts.append(try #require(await MCPServer.handleRequestLine(request, store: store)))
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: store.directory(for: id), apiKey: "k", teamKey: "VID", grouped: true
+                session, directory: store.directory(for: id), apiKey: "k", teamKey: "ACME", grouped: true
             )
             #expect(calls().operations("issueCreate").count == 1)
             texts += calls().map { String(decoding: $0.body, as: UTF8.self) }
@@ -1021,7 +1021,7 @@ extension [LinearStub.Call] {
             tampered.pins[0].croppedImagePath = nil
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                tampered, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+                tampered, directory: directory, apiKey: "k", teamKey: "ACME", grouped: false
             )
             #expect(uploadedFilenames(calls()) == ["pin-003-annotated.png"])
         }
@@ -1037,7 +1037,7 @@ extension [LinearStub.Call] {
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             let results = try await LinearClient(urlSession: urlSession).shipSession(
                 try await store.loadSession(id: created.id), directory: store.directory(for: created.id),
-                apiKey: "k", teamKey: "VID", grouped: true
+                apiKey: "k", teamKey: "ACME", grouped: true
             )
             #expect(results.count == 1)
             #expect(calls().using("PUT").count == 18)
@@ -1051,7 +1051,7 @@ extension [LinearStub.Call] {
         PinItem(
             index: index, createdAt: start + Double(index * 10), type: .uxPolish, title: "Actions feel clumped \(index)",
             note: "Too much at once, lin_api_AbC123dEf456.", expectedBehavior: "Show less.", appName: "Strawberry",
-            windowTitle: "Project | Videntic", url: "https://app.videntic.com/clients/1844?tab=actions&token=hunter2",
+            windowTitle: "Project | Acme", url: "https://app.acme.dev/projects/42?tab=actions&token=hunter2",
             rawVoiceTranscript: "um so there is way too much here ghp_voice123456",
             annotatedImagePath: "pins/pin-00\(index)-annotated.png", croppedImagePath: "pins/pin-00\(index)-crop.png",
             reproSteps: [
@@ -1081,7 +1081,7 @@ extension [LinearStub.Call] {
     func splitsAnIssueIntoACleanDescriptionAndATechnicalComment(grouped: Bool) async throws {
         let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
         let results = try await LinearClient(urlSession: urlSession).shipSession(
-            Self.richSession(), directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped
+            Self.richSession(), directory: directory, apiKey: "k", teamKey: "ACME", grouped: grouped
         )
         let descriptions = calls().operations("issueCreate").compactMap { $0.input["description"] as? String }
         let comments = calls().operations("commentCreate").map(\.input)
@@ -1091,7 +1091,7 @@ extension [LinearStub.Call] {
         for description in descriptions {
             for present in [
                 "**Observed:** Too much at once, [REDACTED].", "**Expected:** Show less.",
-                "**Page:** [app.videntic.com/clients/1844](https://app.videntic.com/clients/1844?tab=actions)",
+                "**Page:** [app.acme.dev/projects/42](https://app.acme.dev/projects/42?tab=actions)",
                 "![Annotated](https://uploads.linear.app/1-annotated)", "_Tracked by Pinpoint · `pinpoint-",
             ] where grouped || description == descriptions[0] { #expect(description.contains(present), "\(present)") }
             for absent in [
@@ -1108,7 +1108,7 @@ extension [LinearStub.Call] {
             for present in [
                 "> **Raw voice:** um so there is way too much here [REDACTED]", "![Cropped](https://uploads.linear.app/\(index + 1)-crop)",
                 "Clicked Tab \(index + 1)", "**Component:** ActionList (div)", "**Console Errors:**", "`GET https://a.com/api` → 500",
-                "**Window:** Project | Videntic (Strawberry)", "_Session `20261227-rich` • 1m 52s_", "_Pinpoint context · `pinpoint-",
+                "**Window:** Project | Acme (Strawberry)", "_Session `20261227-rich` • 1m 52s_", "_Pinpoint context · `pinpoint-",
             ] { #expect(body.contains(present), "\(present)") }
             for secret in ["hunter2", "ghp_voice", "sk-console"] { #expect(!body.contains(secret)) }
             #expect(body.contains("- [00:03] “The inbox is clumped.”") == grouped)
@@ -1121,7 +1121,7 @@ extension [LinearStub.Call] {
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             let pin = PinItem(index: 1, title: "Broken", note: "Broken", appName: "Figma", rawVoiceTranscript: "um broken")
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                QASession(id: "s", pins: [pin]), directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped
+                QASession(id: "s", pins: [pin]), directory: directory, apiKey: "k", teamKey: "ACME", grouped: grouped
             )
             #expect(calls().operations("commentCreate").isEmpty)
             let description = calls().operations("issueCreate").first?.input["description"] as? String
@@ -1143,13 +1143,13 @@ extension [LinearStub.Call] {
                 call.isOperation("commentCreate") ? (status, body) : LinearStub.happyPath(call, prior)
             }
             let results = try await LinearClient(urlSession: urlSession).shipSession(
-                try await store.loadSession(id: id), directory: store.directory(for: id), apiKey: "k", teamKey: "VID",
+                try await store.loadSession(id: id), directory: store.directory(for: id), apiKey: "k", teamKey: "ACME",
                 grouped: false, onProgress: persisting(to: store, sessionID: id)
             )
-            #expect(results.map(\.identifier) == ["VID-1", "VID-2"])
+            #expect(results.map(\.identifier) == ["ACME-1", "ACME-2"])
             #expect(calls().operations("commentCreate").count == 2)
             let shipped = try await store.loadSession(id: id)
-            #expect(identifiers(shipped) == ["VID-1", "VID-2"])
+            #expect(identifiers(shipped) == ["ACME-1", "ACME-2"])
             #expect(LinearClient.unshipped(shipped, pinIDs: shipped.pins.map(\.id)).pins.isEmpty)
         }
     }
@@ -1159,7 +1159,7 @@ extension [LinearStub.Call] {
         let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
         await #expect(throws: PinpointError.storageFailed("disk full")) {
             try await LinearClient(urlSession: urlSession).shipSession(
-                Self.richSession(), directory: directory, apiKey: "k", teamKey: "VID", grouped: true,
+                Self.richSession(), directory: directory, apiKey: "k", teamKey: "ACME", grouped: true,
                 onProgress: failingToSaveCreatedIssues { _ in }
             )
         }
@@ -1172,7 +1172,7 @@ extension [LinearStub.Call] {
             session.transcriptSegments += [.init(offsetSeconds: 6, text: "Um..."), .init(offsetSeconds: 8, text: "And, um, it never stops.")]
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+                session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: false
             )
             let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
             #expect(description.hasPrefix("""
@@ -1233,7 +1233,7 @@ extension [LinearStub.Call] {
             let client = LinearClient(urlSession: urlSession)
             _ = try await client.shipSession(
                 LinearClient.unshipped(session, pinIDs: session.pins.map(\.id)), directory: directory,
-                apiKey: "k", teamKey: "VID", grouped: true, onProgress: persisting(to: store, sessionID: session.id)
+                apiKey: "k", teamKey: "ACME", grouped: true, onProgress: persisting(to: store, sessionID: session.id)
             )
             let upload = try #require(calls().operations("fileUpload").first { $0.variables["filename"] as? String == "recording.mp4" })
             #expect(upload.variables["contentType"] as? String == "video/mp4")
@@ -1262,13 +1262,13 @@ extension [LinearStub.Call] {
             session.pins[0].linearSubmissionKey = "filed-before"
             let (urlSession, calls) = LinearStub.session { call, prior in
                 call.isOperation("issues")
-                    ? (200, #"{"data":{"issues":{"nodes":[{"id":"i","identifier":"VID-9","url":"https://linear.app/VID-9","title":"First","comments":{"nodes":[{"id":"c"}]}}]}}}"#)
+                    ? (200, #"{"data":{"issues":{"nodes":[{"id":"i","identifier":"ACME-9","url":"https://linear.app/ACME-9","title":"First","comments":{"nodes":[{"id":"c"}]}}]}}}"#)
                     : LinearStub.happyPath(call, prior)
             }
             let results = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: true
+                session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: true
             )
-            #expect(results.map(\.identifier) == ["VID-9", "VID-1"])
+            #expect(results.map(\.identifier) == ["ACME-9", "ACME-1"])
             let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
             #expect(description.contains("Second") && !description.contains("Both are broken") && !description.contains("recording.mp4"))
             #expect(!calls().operations("commentCreate").contains { ($0.input["body"] as? String)?.contains("choppy") == true })
@@ -1284,7 +1284,7 @@ extension [LinearStub.Call] {
                 let pinIDs = session.pins.filter(\.isSelectedForExport).map(\.id)
                 _ = try await LinearClient(urlSession: urlSession).shipSession(
                     LinearClient.unshipped(session, pinIDs: pinIDs), directory: directory,
-                    apiKey: "k", teamKey: "VID", grouped: grouped
+                    apiKey: "k", teamKey: "ACME", grouped: grouped
                 )
                 #expect(!uploadedFilenames(calls()).contains("recording.mp4"))
                 for issue in calls().operations("issueCreate") {
@@ -1301,7 +1301,7 @@ extension [LinearStub.Call] {
         try await withWalkthrough(["First"], videoBytes: LinearClient.maxVideoBytes + 1) { _, session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             _ = try await LinearClient(urlSession: urlSession).shipSession(
-                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: true
+                session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: true
             )
             #expect(uploadedFilenames(calls()) == ["pin-001-annotated.png"])
             let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
@@ -1317,22 +1317,22 @@ extension [LinearStub.Call] {
             let save = persisting(to: store, sessionID: session.id)
             await #expect(throws: PinpointError.self) {
                 try await client.shipSession(
-                    LinearClient.unshipped(session, pinIDs: []), directory: directory, apiKey: "k", teamKey: "VID",
+                    LinearClient.unshipped(session, pinIDs: []), directory: directory, apiKey: "k", teamKey: "ACME",
                     grouped: false, onProgress: failingToSaveCreatedIssues(save)
                 )
             }
             let retried = try await client.shipSession(
                 LinearClient.unshipped(try await store.loadSession(id: session.id), pinIDs: []), directory: directory,
-                apiKey: "k", teamKey: "VID", grouped: false, onProgress: save
+                apiKey: "k", teamKey: "ACME", grouped: false, onProgress: save
             )
-            #expect(retried.map(\.identifier) == ["VID-1"])
+            #expect(retried.map(\.identifier) == ["ACME-1"])
             #expect(uploadedFilenames(calls()) == ["recording.mp4"])
             let issues = calls().operations("issueCreate").map(\.input)
             #expect(issues.count == 1)
             #expect(issues[0]["title"] as? String == "Walkthrough: The loader is really choppy")
             #expect((issues[0]["description"] as? String)?.contains("uploads.linear.app/recording.mp4") == true)
             let shipped = try await store.loadSession(id: session.id)
-            #expect(shipped.walkthroughIssueIdentifier == "VID-1")
+            #expect(shipped.walkthroughIssueIdentifier == "ACME-1")
             #expect(shipped.groupedLinearSubmissionKey == nil && shipped.walkthroughLinearSubmissionKey == nil)
         }
     }
@@ -1347,11 +1347,11 @@ extension [LinearStub.Call] {
         let loaded = try JSONDecoder.pinpoint.decode(QASession.self, from: JSONEncoder.pinpoint.encode(session))
         #expect(loaded.walkthroughLinearSubmissionKey == "walkthrough")
 
-        let issue = LinearIssueResult(id: "i", identifier: "VID-1", url: "u", title: "T")
+        let issue = LinearIssueResult(id: "i", identifier: "ACME-1", url: "u", title: "T")
         session.record(.created(pinIDs: [pin.id], issue: issue))
         #expect(session.walkthroughLinearSubmissionKey == "walkthrough" && session.groupedLinearSubmissionKey == nil)
         session.record(.created(pinIDs: [], issue: issue))
-        #expect(session.walkthroughLinearSubmissionKey == nil && session.walkthroughIssueIdentifier == "VID-1")
+        #expect(session.walkthroughLinearSubmissionKey == nil && session.walkthroughIssueIdentifier == "ACME-1")
     }
 
     /// M2: whatever the caller passes in, unchecked highlights take the story and the recording with them.
@@ -1361,7 +1361,7 @@ extension [LinearStub.Call] {
             partial.pins[1].isSelectedForExport = false
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             let client = LinearClient(urlSession: urlSession)
-            _ = try await client.shipSession(partial, directory: directory, apiKey: "k", teamKey: "VID", grouped: true)
+            _ = try await client.shipSession(partial, directory: directory, apiKey: "k", teamKey: "ACME", grouped: true)
             #expect(uploadedFilenames(calls()) == ["pin-001-annotated.png"])
             let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
             #expect(!description.contains("choppy") && !description.contains("recording"))
@@ -1370,11 +1370,11 @@ extension [LinearStub.Call] {
             var unchecked = session
             unchecked.pins[0].isSelectedForExport = false
             var shipped = session
-            shipped.pins[0].linearIssueIdentifier = "VID-1"
+            shipped.pins[0].linearIssueIdentifier = "ACME-1"
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             for session in [unchecked, LinearClient.unshipped(unchecked, pinIDs: []), LinearClient.unshipped(shipped, pinIDs: [])] {
                 let results = try await LinearClient(urlSession: urlSession).shipSession(
-                    session, directory: directory, apiKey: "k", teamKey: "VID", grouped: true
+                    session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: true
                 )
                 #expect(results.isEmpty)
             }
@@ -1392,7 +1392,7 @@ extension [LinearStub.Call] {
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             let error = await #expect(throws: PinpointError.self) {
                 try await LinearClient(urlSession: urlSession).shipSession(
-                    silent, directory: directory, apiKey: "k", teamKey: "VID", grouped: false,
+                    silent, directory: directory, apiKey: "k", teamKey: "ACME", grouped: false,
                     onProgress: persisting(to: store, sessionID: session.id)
                 )
             }
@@ -1406,7 +1406,7 @@ extension [LinearStub.Call] {
         let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
         let session = QASession(id: "s1", pins: [makePin(selected: false)])
         let results = try await LinearClient(urlSession: urlSession).shipSession(
-            session, directory: directory, apiKey: "k", teamKey: "VID", grouped: true
+            session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: true
         )
         #expect(results.isEmpty)
         #expect(calls().isEmpty)

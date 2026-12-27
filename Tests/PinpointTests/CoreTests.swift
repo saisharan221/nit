@@ -133,7 +133,7 @@ import Testing
             selectionRect: NormalizedRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4), reproSteps: [event],
             consoleErrors: ["boom"],
             failedRequests: [FailedRequestSummary(method: "GET", url: "/x", statusCode: 500, timestamp: start)],
-            linearIssueIdentifier: "VID-1", isSelectedForExport: false
+            linearIssueIdentifier: "ACME-1", isSelectedForExport: false
         )
         let session = QASession(
             id: "s", startedAt: start, endedAt: start.addingTimeInterval(90), pins: [pin],

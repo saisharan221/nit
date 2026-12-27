@@ -279,7 +279,7 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
     }
 
     @Test(arguments: [
-        ("I mean, as you can see here, Sira is like just-- Saying things.", "As you can see here, Sira is like just-- Saying things.", false),
+        ("I mean, as you can see here, Acme is like just-- Saying things.", "As you can see here, Acme is like just-- Saying things.", false),
         ("And so the scope stuff doesn’t make sense", "The scope stuff doesn't make sense.", false),
         ("She just... explaining, um, that it is zero", "She just.. Explaining that it is zero", false),
         ("um uh like the total is wrong", "The total is wrong", false),
@@ -299,7 +299,7 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
 
 @Suite struct LinearDeduplicationTests {
     @Test func shipsOnlyRequestedPinsWithoutAnIssue() {
-        let pins = [makePin("Shipped", issue: "VID-1"), makePin("New", selected: false), makePin("Not requested")]
+        let pins = [makePin("Shipped", issue: "ACME-1"), makePin("New", selected: false), makePin("Not requested")]
         let session = QASession(id: "s", pins: pins)
         let pending = LinearClient.unshipped(session, pinIDs: [pins[0].id, pins[1].id])
         #expect(pending.pins.map(\.title) == ["New"])
@@ -311,7 +311,7 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         var session = QASession(id: "s", pins: [makePin("A"), makePin("B")])
         let ids = session.pins.map(\.id)
         #expect(LinearClient.unshipped(session, pinIDs: ids).pins.count == 2)
-        for index in session.pins.indices { session.pins[index].linearIssueIdentifier = "VID-\(index)" }
+        for index in session.pins.indices { session.pins[index].linearIssueIdentifier = "ACME-\(index)" }
         #expect(LinearClient.unshipped(session, pinIDs: ids).pins.isEmpty)
     }
 }

@@ -2,7 +2,7 @@
 
 ## 1. Product Goal
 **Pinpoint** is a featherweight native macOS menubar app ("Jam, but built for AI agents and continuous testing").
-Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` and think out loud → press `⌘⇧P` whenever you spot something to freeze the screen, sketch on it and press Return → press `⌘⇧E` (or click **End**) to review the whole walkthrough and ship it as **Agent-Ready Markdown** or **Linear issues** (with embedded annotated screenshots and the recording) in one click. Nothing in between asks for typing: a session without a single pin is still a complete brief.
+Browse `app.acme.dev` (or any Mac app) normally → press `⌘⇧R` and think out loud → press `⌘⇧P` whenever you spot something to freeze the screen, sketch on it and press Return → press `⌘⇧E` (or click **End**) to review the whole walkthrough and ship it as **Agent-Ready Markdown** or **Linear issues** (with embedded annotated screenshots and the recording) in one click. Nothing in between asks for typing: a session without a single pin is still a complete brief.
 
 ## 2. Hard Performance & Simplicity Budgets
 - **One third-party dependency:** WhisperKit, for on-device Whisper transcription. Everything else is Apple frameworks (`SwiftUI`, `AppKit`, `ScreenCaptureKit`, `Carbon`, `AVFoundation`, `AVKit`, `Speech`, `Network`, `ImageIO`, `UniformTypeIdentifiers`, `Security`, and `FoundationModels`, weakly linked, on macOS 26 and later).

@@ -100,10 +100,10 @@ enum AppContextNaming {
         return best?.name ?? hostName ?? titles.first { !$0.isEmpty }?.first
     }
 
-    /// The brand in a page title like "Project | Videntic". Nil when nothing in it could be one.
+    /// The brand in a page title like "Project | Acme". Nil when nothing in it could be one.
     static func productName(fromWindowTitle title: String) -> String? { segments(of: title).last }
 
-    /// "Videntic" for `app.videntic.com`. Nil for local servers, raw addresses and tunnels, whose hosts name no product.
+    /// "Acme" for `app.acme.dev`. Nil for local servers, raw addresses and tunnels, whose hosts name no product.
     static func productName(fromHost host: String) -> String? {
         var labels = host.lowercased().split(separator: ".").map(String.init)
         guard labels.count > 1, !host.contains(":"), !labels.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return nil }

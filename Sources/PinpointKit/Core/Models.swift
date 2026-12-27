@@ -485,7 +485,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         return "\(type.label) \(index)"
     }
 
-    /// For example "Highlight 1 in Videntic". Names the app or the site, never the browser.
+    /// For example "Highlight 1 in Acme". Names the app or the site, never the browser.
     var placeTitle: String {
         let place = AppContextNaming.Place(appName: appName, windowTitle: windowTitle, url: url)
         let product = AppContextNaming.productNames(in: [place]).first

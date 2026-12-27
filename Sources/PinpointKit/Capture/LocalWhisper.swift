@@ -379,7 +379,7 @@ protocol WhisperTranscribing: Sendable {
 /// Owns a loaded WhisperKit pipeline. Give it one recording at a time.
 final class WhisperRunner: WhisperTranscribing, @unchecked Sendable {
     /// Names Whisper mostly gets wrong otherwise. A prompt biases spelling without forcing words in.
-    static let vocabulary = "Videntic, Sira, Pinpoint, GitHub, Linear, T3, MCP, API, modal, dropdown, sidebar, localhost, staging."
+    static let vocabulary = "Pinpoint, GitHub, Linear, Figma, MCP, API, modal, dropdown, sidebar, localhost, staging."
 
     private let kit: WhisperKit
     private let promptTokens: [Int]

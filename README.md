@@ -76,19 +76,14 @@ Your agent gets the full timestamped transcript, annotated Retina screenshots, p
 
 ## Or ship structured tickets to Linear
 
-- **Clean to read, complete to act on:** the description keeps to what you saw, what you expected, the page link, and one annotated screenshot. The first comment adds the zoomed crop, click-by-click repro steps, and (with the optional [Web Bridge](#more)) the exact React component, console errors, and failed API calls.
+- **Clean to read, complete to act on:** the description keeps to what you saw, what you expected, the page link, and one annotated screenshot. The first comment adds the zoomed crop, click-by-click repro steps, and (with the optional [Web Bridge](#optional-web-bridge)) the exact React component, console errors, and failed API calls.
 - **Per-highlight or whole walkthrough:** file one issue per highlight, or group the entire session into one ticket with its full timeline and screen recording (up to 45 MB).
 - **Safe to retry:** links every created issue back onto the highlight so shipping again never creates duplicates.
 - **Stays current:** rewrite a shipped highlight, or edit it and click **Update in Linear**, and the same issue and comment are updated in place.
 
 Add your Linear key once in **Settings → Linear** (stored in `~/.pinpoint/credentials.json`, readable only by you).
 
-## More
-
-<details>
-<summary><b>Optional Web Bridge — console errors, failed APIs & React components</b></summary>
-
-<br>
+## Optional Web Bridge
 
 Drop [`web/pinpoint-bridge.js`](web/pinpoint-bridge.js) into your own web app (or click **Copy Snippet** in **Settings → Voice & Capture**) to automatically attach console errors, failed HTTP requests, and React component names in **any browser** — no Chrome extension required.
 
@@ -98,7 +93,7 @@ Drop [`web/pinpoint-bridge.js`](web/pinpoint-bridge.js) into your own web app (o
 
 Listens strictly on `127.0.0.1:47892` only while a session is active. Never reads request headers, cookies, bodies, or typed inputs.
 
-</details>
+## More
 
 <details>
 <summary><b>Manual MCP config & CLI</b></summary>
@@ -133,7 +128,7 @@ pinpoint --show <id>   # specific session as Markdown
 
 <br>
 
-- **Featherweight native Swift:** ~12 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3 MB/min for 10 fps hardware H.265 video (toggleable in Settings).
+- **Featherweight native Swift:** ~14 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3 MB/min for 10 fps hardware H.265 video (toggleable in Settings).
 - **Offline speech by default:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs on the Apple Neural Engine (~218 MB one-time model download), once per session, and leaves memory after 5 idle minutes.
 - **Optional cloud speech:** Choose Groq or OpenAI in **Settings → Voice & Capture** and add your own API key, kept in `~/.pinpoint/credentials.json` (`0600`, like `~/.ssh`). Audio is then sent when you end a session. Switching later never uploads something you recorded before. If the service fails, a downloaded Whisper model takes over.
 - **Your voice isn't kept:** The recording is deleted as soon as it is transcribed, or if that fails, you quit, or the app crashes (at the next launch).
@@ -164,13 +159,17 @@ NOTARY_PROFILE=pinpoint VERSION=2.0.0 \
 **Building locally?** Create a self-signed *Code Signing* certificate named `Pinpoint Local Dev` in Keychain Access and trust it for code signing.
 `build-app.sh` picks it up automatically, so macOS keeps your Screen Recording, Accessibility and Mic permissions across rebuilds.
 
-Run the test suite (`391` tests):
+Run the test suite (`554` tests):
 
 ```sh
 D=/Library/Developer/CommandLineTools/Library/Developer
 swift test -Xswiftc -F$D/Frameworks -Xlinker -rpath -Xlinker $D/Frameworks -Xlinker -rpath -Xlinker $D/usr/lib
 ```
 
-Architecture & performance budgets live in [ARCHITECTURE.md](ARCHITECTURE.md).
+Architecture & performance budgets live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 </details>
+
+## License
+
+MIT — see [LICENSE](LICENSE).

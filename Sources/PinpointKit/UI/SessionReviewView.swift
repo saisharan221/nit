@@ -868,7 +868,7 @@ public final class SessionReviewModel: ObservableObject {
         }
     }
 
-    /// One `VID-1 https://…` line per issue.
+    /// One `ACME-1 https://…` line per issue.
     nonisolated static func linkText(for issues: [(identifier: String, url: URL)]) -> String {
         issues.map { "\($0.identifier) \($0.url.absoluteString)" }.joined(separator: "\n")
     }
