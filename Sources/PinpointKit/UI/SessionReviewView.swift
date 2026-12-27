@@ -125,7 +125,7 @@ public final class SessionReviewModel: ObservableObject {
     /// Goes up when the session is rewritten again or left, so an earlier rewrite has nothing to say any more.
     private var rewriteCount = 0
     private var didRewriteOnDevice = false
-    /// Goes up when anything said is corrected or removed. A cloud service that was told about an older one may repeat
+    /// Goes up when anything a cloud service is told about is corrected or removed. A cloud service that was told about an older one may repeat
     /// what is gone, so its answer no longer counts.
     private var speechRevision = 0
 
@@ -274,7 +274,7 @@ public final class SessionReviewModel: ObservableObject {
     }
 
     func removeRawVoice(_ id: PinItem.ID) {
-        edit(id) { $0.rawVoiceTranscript = nil }
+        withhold(from: id) { $0.rawVoiceTranscript = nil }
     }
 
     func removeConsoleError(at index: Int, from id: PinItem.ID) {
@@ -286,7 +286,19 @@ public final class SessionReviewModel: ObservableObject {
     }
 
     func removeComponentHint(from id: PinItem.ID) {
-        edit(id) { $0.componentHint = nil }
+        withhold(from: id) { $0.componentHint = nil }
+    }
+
+    /// Removes something a cloud service is told about every highlight's surroundings, so whatever it wrote about any
+    /// of them may repeat it.
+    private func withhold(from id: PinItem.ID, _ remove: (inout PinItem) -> Void) {
+        guard let pin = session.pins.first(where: { $0.id == id }) else { return }
+        var without = pin
+        remove(&without)
+        guard without != pin else { return }
+        dropGeneratedText()
+        unsavedPinIDs.formUnion(session.restoreOwnText())
+        edit(id, remove)
     }
 
     func transcriptBinding(_ id: TranscriptSegment.ID) -> Binding<String> {
@@ -510,7 +522,7 @@ public final class SessionReviewModel: ObservableObject {
         }
     }
 
-    /// Something said was corrected or removed, so nothing made from all of it may stay or still arrive.
+    /// Something said or captured was corrected or removed, so nothing made from all of it may stay or still arrive.
     private func dropGeneratedText() {
         speechRevision += 1
         titling?.cancel()

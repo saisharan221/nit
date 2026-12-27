@@ -137,7 +137,12 @@ public enum SecretRedactor {
             guard let first = words.first, let last = words.last else { continue }
             let head = (text as NSString).substring(with: first)
             var start = 0
-            let secrets = tail.isEmpty ? [] : brokenSecrets(in: tail, continuedBy: head)
+            let starts = parts.map { part in
+                defer { start += part.range.length }
+                return start
+            }
+            let secrets = tail.isEmpty ? [] : brokenSecrets(in: tail, startingAt: starts, continuedBy: head)
+            start = 0
             for part in parts + [(index, first)] {
                 for secret in secrets {
                     let shared = NSIntersectionRange(secret, NSRange(location: start, length: part.range.length))
@@ -159,7 +164,9 @@ public enum SecretRedactor {
     }
 
     /// Where `tail + head` holds a secret that neither holds all of.
-    private static func brokenSecrets(in tail: String, continuedBy head: String) -> [NSRange] {
+    /// - Parameter starts: Where each text's part of `tail` starts. A key can start there even right after a letter,
+    ///   like `sk-ant-abc` after a text that ends in `key`.
+    private static func brokenSecrets(in tail: String, startingAt starts: [Int], continuedBy head: String) -> [NSRange] {
         var head = head
         while let last = head.last, trailingPunctuation.contains(last) { head.removeLast() }
         let joined = tail + head
@@ -177,15 +184,23 @@ public enum SecretRedactor {
             let location = max(cut, value.location)
             secrets.append(NSRange(location: location, length: value.upperBound - location))
         }
-        for rule in rules {
-            for match in rule.regex.matches(in: joined, range: whole) where match.range.location < cut && match.range.upperBound > cut {
-                let isWholeBefore = rule.regex.matches(in: tail, range: NSRange(location: 0, length: cut))
+        func find(_ rule: Rule, from start: Int, options: NSRegularExpression.MatchingOptions = []) {
+            let range = NSRange(location: start, length: whole.length - start)
+            for match in rule.regex.matches(in: joined, options: options, range: range)
+            where match.range.location < cut && match.range.upperBound > cut {
+                let isWholeBefore = rule.regex.matches(in: tail, options: options, range: NSRange(location: start, length: cut - start))
                     .contains { $0.range.upperBound == cut }
                 guard !isWholeBefore || goesOn else { continue }
                 // After the label, if the rule has one.
                 let location = match.numberOfRanges > 2 ? match.range(at: 2).upperBound : match.range.location
                 secrets.append(NSRange(location: location, length: match.range.upperBound - location))
             }
+        }
+        for rule in rules {
+            find(rule, from: 0)
+            // A label may have anything in front of it, so those are all found from the start.
+            guard rule.regex.numberOfCaptureGroups == 0 else { continue }
+            for start in starts.dropFirst() { find(rule, from: start, options: .anchored) }
         }
         return secrets
     }

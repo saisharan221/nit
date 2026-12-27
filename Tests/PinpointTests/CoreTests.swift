@@ -94,6 +94,10 @@ import Testing
         (["At /cb?tab=2&code=sample-", "code-123, it fails."], ["At /cb?tab=2", "[REDACTED], it fails."]),
         (["At /cb?code=", "sample-", "code-123 it fails."], ["At /cb", "[REDACTED]", "[REDACTED] it fails."]),
         (["The key is sk-ant-abc", "def123456789 here."], ["The key is [REDACTED]", "[REDACTED] here."]),
+        (["The key", "sk-ant-abc", "def123456789 here"], ["The key", "[REDACTED]", "[REDACTED] here"]),
+        (["The key", "gsk_abc", "def123456789 here"], ["The key", "[REDACTED]", "[REDACTED] here"]),
+        (["The", "key", "gsk_", "abc123", "def456789 here"], ["The", "key", "[REDACTED]", "[REDACTED]", "[REDACTED] here"]),
+        (["The key", "gsk_abcdefghijkl", "which leaks."], ["The key", "[REDACTED]", "which leaks."]),
         (["Send Bearer", "abc123def456 along."], ["Send Bearer", "[REDACTED] along."]),
         (["It says password=", "hunter2 there."], ["It says password=", "[REDACTED] there."]),
         // Whole, and followed by an ordinary word.

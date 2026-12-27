@@ -267,6 +267,16 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         for secret in ["hunter2", "sk-ant"] { #expect(!input.prompt.contains(secret) && !input.speech.contains(secret)) }
     }
 
+    @Test(arguments: ["sk-ant-abc", "gsk_abc"])
+    func hidesAKeyCutInTwoAfterAnOrdinaryLine(start: String) throws {
+        let input = WholeSessionSynthesisInput(spoken(["The key", start, "def123456789 here"]))
+        let answer = written(highlights: [["index": 1, "title": "The key", "observed": "Leaks \(start)", "expectedBehavior": "def123456789 here"]])
+        let result = try #require(CloudTicketSynthesizer.synthesis(from: answer, speech: "The key", highlightIndexes: [1])?.highlights[1])
+        for text in [input.prompt, input.speech, result.note, result.expectedBehavior] {
+            #expect(!text.contains(start) && !text.contains("def123456789") && text.contains("[REDACTED]"), "\(text)")
+        }
+    }
+
     @Test(arguments: [
         ["Opened /cb?code=sample-code-123 there."], ["It is https://example.com/cb?code=", "sample-code-123 and it fails."],
         ["It is /cb?code=sample-", "code-123 and it fails."], ["It is /cb?co", "de=sample-code-123 there."],
@@ -449,7 +459,9 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
                 let segment = TranscriptSegment(offsetSeconds: Double(offset), text: text)
                 try await store.addTranscriptSegment(segment, sessionID: id)
                 if offset < 2 {
-                    try await store.addPin(dictatedPin(text, from: [segment.id]), annotatedPNG: nil, croppedPNG: nil, sessionID: id)
+                    var pin = dictatedPin(text, from: [segment.id])
+                    if offset == 1 { pin.componentHint = "SecretBar" }
+                    try await store.addPin(pin, annotatedPNG: nil, croppedPNG: nil, sessionID: id)
                 }
             }
             let session = try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
@@ -640,7 +652,7 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
 
     // MARK: What never leaves this Mac
 
-    @Test(arguments: ["edit", "remove", "copy", "copy one", "ship", "delete highlight", "delete session", "switch"], [true, false])
+    @Test(arguments: ["edit", "remove", "copy", "copy one", "ship", "delete highlight", "delete session", "switch", "remove component", "remove voice"], [true, false])
     func nothingIsSentOnceCancelledDuringTheKeychainRead(action: String, isWholeSession: Bool) async throws {
         let held = HeldKey()
         try await withReview(held: held) { model, controller, _ in
@@ -656,6 +668,8 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
             case "copy one": model.copyPin(pins[1].id)
             case "ship": model.shipToLinear()
             case "delete highlight": model.delete(pins[1].id)
+            case "remove component": model.removeComponentHint(from: pins[1].id)
+            case "remove voice": model.removeRawVoice(pins[1].id)
             case "delete session": controller.deleteSession(model.session.id)
             default: controller.openReview("another")
             }
@@ -847,6 +861,39 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         }
     }
 
+    /// The service is told about highlight 2's component, so it may name it anywhere.
+    @Test(arguments: [true, false])
+    func aRemovedComponentLeavesNoTrace(whilePending: Bool) async throws {
+        let held = HeldKey()
+        let answer = anthropic(written(title: "SecretBar is slow", summary: "SecretBar is slow.", highlights: [
+            ["index": 1, "title": "SecretBar blocks export", "observed": "SecretBar blocks it.", "expectedBehavior": "SecretBar is fast."],
+        ]))
+        try await withReview(answer: answer, held: held) { model, _, store in
+            let second = model.session.pins[1].id
+            model.rewriteAll()
+            await waitUntil { held.isAsked }
+            if whilePending {
+                model.removeComponentHint(from: second)
+                #expect(!model.isRewriting)
+            }
+            held.release()
+            await waitUntil { held.hasAnswered && !model.isRewriting }
+            await settle()
+            if !whilePending {
+                #expect(requests.values.first?.text.contains("SecretBar") == true && model.session.summary == "SecretBar is slow.")
+                model.removeComponentHint(from: second)
+            }
+            #expect(requests.values.count == (whilePending ? 0 : 1))
+            #expect(await model.finishEditing())
+            for session in [model.session, try await store.loadSession(id: model.session.id)] {
+                #expect(!String(describing: session).contains("SecretBar"))
+                #expect(session.summary == nil && session.pins[0].note == "Export does nothing.")
+            }
+            let bundle = try String(contentsOf: model.directory.appending(path: "bundle.md"), encoding: .utf8)
+            #expect(!bundle.contains("SecretBar"))
+        }
+    }
+
     @Test func aCopiedHighlightIsInItsOwnWords() async throws {
         try await withReview { model, _, _ in
             model.rewriteAll()
@@ -872,6 +919,53 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         object["pins"] = pins
         let own = try JSONDecoder().decode(QASession.self, from: JSONSerialization.data(withJSONObject: object)).pins[0].inOwnText()
         #expect(own.note == "Export does nothing." && own.title == "Export does nothing" && own.expectedBehavior.isEmpty)
+    }
+
+    /// Without the speech, the first version left even less to tell what was rewritten.
+    @Test(arguments: ["voice removed", "expectation typed", "note typed before", "title typed", "note typed since", "line shared"], [true, false])
+    func textRewrittenByTheFirstVersionLeavesNoTraceWithoutItsSpeech(history: String, deletesLine: Bool) throws {
+        var session = spoken(["Export does nothing.", "Replies are slow."])
+        let ids = session.transcriptSegments.map(\.id)
+        var first = PinItem(
+            index: 1, title: "Slow replies", isAutoGeneratedTitle: true, note: "Replies are slow.", expectedBehavior: "Fast replies.",
+            appName: "Arc", sourceSegmentIDs: [ids[0]], expectedSourceSegmentIDs: ids, titleSourceSegmentIDs: ids
+        )
+        var second = dictatedPin("Replies are slow.", from: [ids[1]])
+        second.index = 2
+        second.isSelectedForExport = false
+        switch history {
+        case "expectation typed": (first.expectedBehavior, first.expectedSourceSegmentIDs, first.titleSourceSegmentIDs) = ("My wish", [], [ids[0]])
+        case "note typed before": first.sourceSegmentIDs = []
+        case "title typed": (first.title, first.isAutoGeneratedTitle, first.titleSourceSegmentIDs) = ("My title", false, [])
+        case "note typed since":
+            (first.title, first.note, first.sourceSegmentIDs, first.titleSourceSegmentIDs) = ("My note", "My note", [], [])
+        case "line shared": first.sourceSegmentIDs = ids
+        default: break
+        }
+        session.pins = [first, second]
+        var object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as? [String: Any])
+        var pins = try #require(object["pins"] as? [[String: Any]])
+        pins[0]["ownText"] = nil
+        pins[0]["contextSegmentIDs"] = ids.map(\.uuidString)
+        #expect(pins[0]["rawVoiceTranscript"] == nil)
+        object["pins"] = pins
+        var old = try JSONDecoder().decode(QASession.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(old.pins[0].note == first.note && old.pins[0].title == first.title)
+        // Saving it in today's format loses nothing.
+        old = try JSONDecoder().decode(QASession.self, from: JSONEncoder().encode(old))
+        if deletesLine { old.setTranscript([old.transcriptSegments[0]]) }
+
+        let text = MarkdownExporter.renderSession(old, sessionDirectory: URL(filePath: "/tmp/s"))
+        #expect(!text.lowercased().contains("replies"), "\(text)")
+        if deletesLine { #expect(!String(describing: old.pins[0]).lowercased().contains("replies")) }
+        let kept = switch history {
+        case "expectation typed": "My wish"
+        case "title typed": "My title"
+        case "note typed since": "My note"
+        case "note typed before": "Bug 1"
+        default: "Export does nothing"
+        }
+        #expect(text.contains(kept), "\(text)")
     }
 
     // MARK: When the service lets go
