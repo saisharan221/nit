@@ -85,10 +85,10 @@ public final class SessionController: ObservableObject {
     private var narrationStart: Task<Void, Never>?
     /// Speech still being written to the session, in the order it was heard.
     private var transcriptWrites: Task<Void, Never>?
-    /// Everything written to the transcript, and the stretch of time each pin took its words from. Together they say
-    /// which segments a pin quotes, whichever of the two is written first.
+    /// Everything written to the transcript, and the stretch of time each pin took its words from, with those words.
+    /// Together they say which segments a pin quotes, whichever of the two is written first.
     private var passages: [(id: TranscriptSegment.ID, passage: SpokenPassage)] = []
-    private var narratedPins: [(id: PinItem.ID, start: Date, end: Date)] = []
+    private var narratedPins: [(id: PinItem.ID, window: NarrationWindow, quote: String)] = []
     /// Done once the recorder is running, or has given up or been torn down.
     private var videoStart: Task<Void, Never>?
     private(set) var recording: (any SessionVideoRecording)?
@@ -322,6 +322,7 @@ public final class SessionController: ObservableObject {
         await pinSaves?.value
         await transcriptWrites?.value
         await linkNarration(sessionID: id)
+        await finishNarration(sessionID: id)
         let isRecorded = await hasVideo
         stopCapturing()
         let events = tracker.sessionEvents().filter { $0.timestamp <= endedAt }
@@ -400,11 +401,34 @@ public final class SessionController: ObservableObject {
     /// Lets a later edit of the transcript reach the pins that quote it.
     private func linkNarration(sessionID: String) async {
         let sources = narratedPins.map { pin in
-            let quoted = passages.filter { $0.passage.heard.contains { $0 > pin.start && $0 <= pin.end } }
+            let quoted = passages.filter { $0.passage.heard.contains { $0 > pin.window.start && $0 <= pin.window.end } }
             return (pin.id, quoted.map(\.id))
         }
         do {
             try await store.linkNarration(Dictionary(uniqueKeysWithValues: sources), sessionID: sessionID)
+        } catch {
+            report(error)
+        }
+    }
+
+    /// Completes the pins that were done in the middle of a sentence, now that the rest of it has been read. Leaves alone
+    /// what the user has edited since.
+    private func finishNarration(sessionID: String) async {
+        do {
+            let freezes = try await store.loadSession(id: sessionID).pins.map(\.createdAt)
+            let finished = NarrationFinisher.finish(narratedPins.map(\.window), passages: passages.map(\.passage), freezes: freezes)
+            let changes = zip(narratedPins, finished).compactMap { pin, finished in
+                finished.map { (id: pin.id, quote: pin.quote, narration: $0.narration, sources: $0.sources.map { passages[$0].id }) }
+            }
+            guard !changes.isEmpty else { return }
+            try await store.updateSession(sessionID) { session in
+                for change in changes {
+                    guard let index = session.pins.firstIndex(where: { $0.id == change.id }),
+                          session.pins[index].rawVoiceTranscript == change.quote
+                    else { continue }
+                    session.pins[index].requote(change.narration, from: change.sources)
+                }
+            }
         } catch {
             report(error)
         }
@@ -577,8 +601,8 @@ public final class SessionController: ObservableObject {
                 changePinCount(by: -1)
                 return report(error)
             }
-            if let narrated {
-                narratedPins.append((pin.id, narrated.start, narrated.end))
+            if let narrated, let quote = pin.rawVoiceTranscript {
+                narratedPins.append((pin.id, narrated, quote))
                 await linkNarration(sessionID: sessionID)
             }
             tracker.record(.pin, appName: appName, windowTitle: windowTitle, url: url, at: pinTime)
@@ -594,8 +618,8 @@ public final class SessionController: ObservableObject {
         hud.updatePinCount(count + change)
     }
 
-    /// A finished drawing, and the moment it was finished: anything said later belongs to the next pin, however long
-    /// this one takes to save.
+    /// A finished drawing, and the moment it was finished: apart from the rest of that sentence, anything said later
+    /// belongs to the next pin, however long this one takes to save.
     private struct Snap {
         let draft: PinDraft
         let doneAt: Date
@@ -628,7 +652,7 @@ public final class SessionController: ObservableObject {
     /// Returns when that was, or nil if nothing was said.
     private func narrate(
         _ draft: inout PinDraft, pinnedAt pinTime: Date, until snap: Snap
-    ) async -> (start: Date, end: Date)? {
+    ) async -> NarrationWindow? {
         await snap.speech.value
         let start = max(pinTime.addingTimeInterval(-Self.narrationLeadIn), lastSnippetEnd)
         lastSnippetEnd = snap.doneAt
@@ -640,7 +664,7 @@ public final class SessionController: ObservableObject {
         draft.note = narration.text
         draft.rawVoiceTranscript = narration.text
         draft.titleSource = narration.titleSource
-        return (start, snap.doneAt)
+        return NarrationWindow(start: start, pinnedAt: pinTime, end: snap.doneAt)
     }
 
     nonisolated static func makePin(
@@ -670,11 +694,8 @@ public final class SessionController: ObservableObject {
             componentHint: telemetry.componentHint
         )
         if draft.rawVoiceTranscript != nil {
-            let feedback = VoiceFeedbackStructurer.structure(draft.note)
-            let title = draft.titleSource.map { VoiceFeedbackStructurer.structure($0).title } ?? ""
-            pin.title = title.isEmpty ? feedback.title : title
             pin.isAutoGeneratedTitle = true
-            pin.note = feedback.note
+            pin.takeSpeech(draft.note, titleSource: draft.titleSource)
         }
         return pin
     }

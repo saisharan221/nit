@@ -20,6 +20,8 @@ public final class EventTracker: EventTracking {
     private(set) var settleTask: Task<Void, Never>?
     private let lookUpURL: URLLookup
     private let navigationSettleDelay: Duration
+    private let findFrontmostApp: @MainActor () -> TrackedApp?
+    private let findTopVisibleApp: @MainActor () -> TrackedApp?
     /// Signals queued or being processed, so a pin can wait briefly for the click right before it.
     private var pendingSignals = 0
     private var idleWaiters: [AsyncStream<Void>.Continuation] = []
@@ -32,9 +34,18 @@ public final class EventTracker: EventTracking {
         self.init(lookUpURL: { await urlReader.url(forBundleID: $0, fresh: $1) })
     }
 
-    init(lookUpURL: @escaping URLLookup, navigationSettleDelay: Duration = .seconds(1)) {
+    init(
+        lookUpURL: @escaping URLLookup,
+        navigationSettleDelay: Duration = .seconds(1),
+        frontmostApp: @escaping @MainActor () -> TrackedApp? = {
+            NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
+        },
+        topVisibleApp: @escaping @MainActor () -> TrackedApp? = { EventTracker.topVisibleApp(in: EventTracker.onScreenWindows()) }
+    ) {
         self.lookUpURL = lookUpURL
         self.navigationSettleDelay = navigationSettleDelay
+        findFrontmostApp = frontmostApp
+        findTopVisibleApp = topVisibleApp
     }
 
     // MARK: Lifecycle
@@ -45,7 +56,8 @@ public final class EventTracker: EventTracking {
         events.removeAll()
         journey.removeAll()
         lastURLs.removeAll()
-        currentApp = NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
+        // Started from the menubar, Pinpoint itself is in front of the app under test.
+        currentApp = findFrontmostApp() ?? findTopVisibleApp()
 
         let (signals, continuation) = AsyncStream.makeStream(of: Signal.self, bufferingPolicy: .bufferingNewest(Self.capacity))
         if let currentApp {
@@ -143,8 +155,7 @@ public final class EventTracker: EventTracking {
 
     /// For a pin: reads the browser URL fresh instead of trusting a lookup from up to half a second ago.
     public func currentContext() async -> (appName: String, windowTitle: String?, url: String?) {
-        let frontmost = NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
-        guard let app = frontmost ?? currentApp else { return ("Unknown", nil, nil) }
+        guard let app = findFrontmostApp() ?? currentApp ?? findTopVisibleApp() else { return ("Unknown", nil, nil) }
         async let title = Self.windowTitle(pid: app.pid)
         async let url = readURL(of: app, fresh: true)
         return await (app.name, title.map(Self.cleaned), url)
@@ -368,12 +379,28 @@ public final class EventTracker: EventTracking {
     /// Title of the app's frontmost window. Uses the window server, which needs only the Screen Recording permission
     /// Pinpoint already requires and can't be stalled by a hung app.
     private nonisolated static func windowTitle(pid: pid_t) async -> String? {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[CFString: Any]] ?? []
-        return windows.lazy
+        onScreenWindows().lazy
             .filter { $0[kCGWindowOwnerPID] as? pid_t == pid && $0[kCGWindowLayer] as? Int == 0 }
             .compactMap { $0[kCGWindowName] as? String }
             .first { !$0.isEmpty }
+    }
+
+    /// Front to back.
+    private nonisolated static func onScreenWindows() -> [[CFString: Any]] {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        return CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[CFString: Any]] ?? []
+    }
+
+    /// The app whose ordinary window is in front of all others, passing over the ones `TrackedApp` leaves out.
+    static func topVisibleApp(
+        in windows: [[CFString: Any]],
+        resolve: (pid_t) -> TrackedApp? = { NSRunningApplication(processIdentifier: $0).flatMap(TrackedApp.init) }
+    ) -> TrackedApp? {
+        windows.lazy
+            .filter { $0[kCGWindowLayer] as? Int == 0 && $0[kCGWindowAlpha] as? Double != 0 }
+            .compactMap { $0[kCGWindowOwnerPID] as? pid_t }
+            .compactMap(resolve)
+            .first
     }
 }
 

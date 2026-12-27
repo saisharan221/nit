@@ -56,6 +56,7 @@ Sources/Pinpoint/
     VideoRecorder.swift         # SCStream -> AVAssetWriter (HEVC), one file per session
     VoiceTranscriber.swift      # Session-long narration: local Whisper, or Apple's on-device recognizer until it is ready
     VoiceFeedbackStructurer.swift # Speech -> title / note, plain text rules
+    NarrationWindow.swift       # Which words a pin quotes, carried on to the end of a sentence still being said at Done
     OnDeviceTicketStructurer.swift # Speech -> title / note / expected / type, Apple's on-device model
     TelemetryBridge.swift       # Loopback HTTP listener for web/pinpoint-bridge.js, live only during a session
   UI/                           # Wave 2B (Craft macOS UI)
@@ -94,7 +95,7 @@ scripts/
 - **A mute holds** (`userMutedInSession`): no pin turns the microphone back on until the user does. `autoListenOnPin` applies only when `autoNarrateOnStart` is off.
 - **End means now.** `cutOffCapture()` runs before `endSession()` or `prepareToQuit()` does anything else: no later frame, word, click or keyframe is taken, and only the start shortcut stays registered. Finalizing only saves what was already in. A recorder that is still starting tears itself down.
 - **A recording keeps the receiver it started with,** so late words of one session can't land in the next.
-- **Pins borrow from the transcript:** up to 15 seconds before the freeze, plus whatever is said while drawing, minus what an earlier pin already has. Done is the exact end, however long Whisper takes to catch up; what follows belongs to the next pin. The title comes from the sentence that was being said, or the next one.
+- **Pins borrow from the transcript:** up to 15 seconds before the freeze, plus whatever is said while drawing, minus what an earlier pin already has. Done is the end, however long Whisper takes to catch up; what follows belongs to the next pin. The one exception is a sentence still being said at Done: when the session ends, `NarrationFinisher` gives the pin the rest of it, never past the next freeze. The title comes from the sentence that was being said, or the next one.
 - **Pins stay linked to what they quote** (`PinItem.sourceSegmentIDs`). Correcting or deleting a line of the transcript rewrites or clears the text generated from it (`QASession.setTranscript`). A note the user edits is theirs: it loses the link and is never rewritten.
 - **Video shares one clock with the transcript.** The first frame is timed at the session's start, so second 18 of `recording.mp4` is `[00:18]` in the timeline. `SCStream` never touches audio; the microphone belongs to dictation. Frames the encoder isn't ready for are dropped, never queued. Stopping takes 3 s at most, and any failure leaves a session with screenshots only.
 - **`recording.mp4` always plays.** It is written as `recording.mp4.tmp` and renamed only once it is finished and has a picture. Every failure deletes it. After a crash, `SessionStore.recoverVideo` keeps whichever file plays and deletes the rest.

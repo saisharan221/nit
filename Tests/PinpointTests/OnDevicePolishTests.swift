@@ -128,10 +128,10 @@ private func withReview(
         #expect(try await invented.polish(TicketInput(note: speech + " It should be blue.")).expectedBehavior.isEmpty)
 
         let stated = structurer { _ in
-            Draft(title: "Export", observed: "Nothing happens.", expectedBehavior: "Downloads a CSV", kind: "nonsense")
+            Draft(title: "Export", observed: "Nothing happens.", expectedBehavior: "Export downloads a CSV", kind: "nonsense")
         }
         let result = try await stated.polish(TicketInput(note: "Export does nothing. It should download a CSV."))
-        #expect(result.expectedBehavior == "Downloads a CSV" && result.type == nil)
+        #expect(result.expectedBehavior == "Export downloads a CSV" && result.type == nil)
 
         let code = structurer { _ in Draft(title: "Save fails", observed: "Error 503.", expectedBehavior: "", kind: "bug") }
         await #expect(throws: (any Error).self) { try await code.polish(TicketInput(note: "Save shows an error")) }
@@ -144,7 +144,7 @@ private func withReview(
         let secret = "\(label): exampleOnly"
         let result = try await structurer {
             continuation.yield($0)
-            return Draft(title: "\(secret) fails", observed: "Fails with \(secret)", expectedBehavior: "Accept \(secret)", kind: "bug")
+            return Draft(title: "\(secret) fails", observed: "Fails with \(secret)", expectedBehavior: "It should accept \(secret)", kind: "bug")
         }.polish(TicketInput(
             note: "It fails with \(secret) and should accept \(secret)", windowTitle: secret, componentHint: secret, reproSteps: [secret]
         ))
@@ -187,6 +187,22 @@ private func withReview(
             let result = try? await structurer { _ in draft }.polish(ticket)
             #expect((result != nil) == isUsable)
         }
+    }
+
+    @Test(arguments: [
+        ("We can take.", false),
+        ("We should take primitives from", false),
+        ("We should take primitives from other providers and.", false),
+        ("Take the primitives of the", false),
+        ("We should take primitives from other providers.", true),
+        ("Take primitives from providers", true),
+    ])
+    func dropsAnExpectationThatStopsShort(expected: String, isKept: Bool) async throws {
+        let result = try await structurer { _ in
+            Draft(title: "Hard coded", observed: "It is hard coded.", expectedBehavior: expected, kind: "idea")
+        }.polish(TicketInput(note: "It is hard coded. We should take primitives from other providers and the like."))
+        #expect(result.expectedBehavior == (isKept ? expected : ""))
+        #expect(result.note == "It is hard coded.")
     }
 
     @Test func dropsAnExpectationThatWasTurnedAround() async throws {

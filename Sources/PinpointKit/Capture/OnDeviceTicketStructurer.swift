@@ -228,7 +228,7 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
         guard !title.isEmpty, !note.isEmpty, !contradicts(title, speech), !contradicts(note, speech) else {
             throw Failure.unusable
         }
-        if contradicts(expected, speech) || !isWish(expected, statedIn: speech) { expected = "" }
+        if isFragment(expected) || contradicts(expected, speech) || !isWish(expected, statedIn: speech) { expected = "" }
         // The model never saw the end of it, so its summary would lose what was said there.
         if speech.count > speechLimit { note = VoiceFeedbackStructurer.structure(speech).note }
         return StructuredTicketResult(
@@ -237,6 +237,12 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
             expectedBehavior: expected,
             type: PinType(rawValue: draft.kind)
         )
+    }
+
+    /// Whether `text` is too short to say what should happen, or stops in the middle of saying it.
+    private static func isFragment(_ text: String) -> Bool {
+        let words = SentenceEnd.words(text).filter { WhisperTextFilter.hasWords(String($0)) }
+        return words.count < 4 || words.last.map(SentenceEnd.isOpenEnded) == true
     }
 
     /// The model likes to turn "it's cut off" into "it should be fully visible". An expectation only counts when the
@@ -374,12 +380,19 @@ private struct GeneratedTicket: Generable {
         GenerationSchema(type: Self.self, description: "A ticket made only from what the tester said", properties: [
             .init(
                 name: "observed",
-                description: "One to three sentences on what went wrong or felt off, with every name the tester used",
+                description: """
+                    Summarize the tester's main point in 1 to 3 clear, complete sentences. Include what is wrong or missing \
+                    AND the key context they mentioned, keeping every product, feature, page and button name.
+                    """,
                 type: String.self
             ),
             .init(
                 name: "expectedBehavior",
-                description: "What the tester said should happen instead. An empty string if they didn't say",
+                description: """
+                    If the tester explained what should happen instead or what they want built, summarize that complete goal \
+                    clearly in 1 to 2 sentences. Never output a cut-off fragment. Leave empty if they did not state what \
+                    should happen instead.
+                    """,
                 type: String.self
             ),
             .init(

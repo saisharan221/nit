@@ -165,6 +165,54 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         #expect(tracker.snapshotRecentEvents(limit: -1).isEmpty)
     }
 
+    private static func window(pid: pid_t, layer: Int = 0, alpha: Double = 1) -> [CFString: Any] {
+        [kCGWindowOwnerPID: pid, kCGWindowLayer: layer, kCGWindowAlpha: alpha]
+    }
+
+    @Test func findsTheAppBehindPinpointAndSystemDialogs() {
+        let own = ProcessInfo.processInfo.processIdentifier
+        let bundleIDs: [pid_t: String] = [
+            own: "com.videntic.pinpoint", -2: "com.apple.SecurityAgent", -3: "com.example.menubar",
+            -4: "com.example.overlay", -5: "com.mirror-browser", -6: "com.apple.finder",
+        ]
+        func resolve(_ pid: pid_t) -> EventTracker.TrackedApp? {
+            guard let id = bundleIDs[pid], EventTracker.TrackedApp.isTracked(pid: pid, bundleID: id) else { return nil }
+            return EventTracker.TrackedApp(pid: pid, name: id, bundleID: id)
+        }
+        let covering = [
+            Self.window(pid: -3, layer: 25), Self.window(pid: own), Self.window(pid: -2), Self.window(pid: -4, alpha: 0),
+        ]
+        let windows = covering + [Self.window(pid: -5), Self.window(pid: -6)]
+        #expect(EventTracker.topVisibleApp(in: windows, resolve: resolve)?.pid == -5)
+        #expect(EventTracker.topVisibleApp(in: covering, resolve: resolve) == nil)
+    }
+
+    /// The session was started from the menubar popover, so Pinpoint is the active app.
+    @Test func aPinRightAfterStartingFromTheMenubarKnowsItsApp() async {
+        let browser = EventTracker.TrackedApp(pid: -5, name: "Strawberry", bundleID: "com.mirror-browser")
+        let editor = EventTracker.TrackedApp(pid: -6, name: "Editor", bundleID: "com.example.editor")
+        var visible: EventTracker.TrackedApp? = browser
+        var active: EventTracker.TrackedApp?
+        let tracker = EventTracker(
+            lookUpURL: { _, _ in "https://app.test/chat" }, frontmostApp: { active }, topVisibleApp: { visible }
+        )
+        var context = await tracker.currentContext()
+        #expect(context.appName == "Strawberry" && context.url == "https://app.test/chat")
+
+        // From the start on it is the app under test, whatever comes to the front while Pinpoint is active.
+        tracker.start()
+        visible = editor
+        context = await tracker.currentContext()
+        #expect(context.appName == "Strawberry")
+        active = editor
+        context = await tracker.currentContext()
+        #expect(context.appName == "Editor" && context.url == nil)
+        tracker.stop()
+
+        let lost = EventTracker(lookUpURL: { _, _ in nil }, frontmostApp: { nil }, topVisibleApp: { nil })
+        #expect(await lost.currentContext().appName == "Unknown")
+    }
+
     @Test func scrubsEverythingItStoresAndReports() async throws {
         let secret = "sk-proj-abc123DEF456ghi789"
         let tracker = EventTracker()
