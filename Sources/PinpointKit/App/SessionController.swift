@@ -1020,7 +1020,7 @@ public final class SessionController: ObservableObject {
         deletingSessionIDs.insert(id)
         if let model = review.model, model.session.id == id {
             model.cancelPolishing()
-            model.cancelLinearUpdate()
+            model.cancelLinearUpdates()
         }
         cancelTranscription(of: id)
         attempt {

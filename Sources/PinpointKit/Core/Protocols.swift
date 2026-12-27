@@ -101,8 +101,10 @@ public struct LinearIssueResult: Codable, Equatable, Sendable {
 public enum LinearShipEvent: Equatable, Sendable {
     case uploaded(relativePath: String, assetURL: String)
     /// About to call `issueCreate` for `pinIDs`, or for the walkthrough itself when empty; the key is in the description so a retry can find the issue.
-    case submitting(pinIDs: [PinItem.ID], key: String, grouped: Bool)
+    case submitting(pinIDs: [PinItem.ID], key: String, grouped: Bool, includesWalkthrough: Bool = false)
     case created(pinIDs: [PinItem.ID], issue: LinearIssueResult)
+    /// What an older version didn't save about an issue it filed, read back from Linear.
+    case identified(pinIDs: [PinItem.ID], issueID: String, includesWalkthrough: Bool)
 }
 
 public protocol LinearShipping: Sendable {
@@ -124,10 +126,12 @@ public protocol LinearShipping: Sendable {
     ) async throws -> [LinearIssueResult]
 
     /// Rewrites issues that were already filed so they say what the session says now, context comment included.
-    /// Each issue keeps to the highlights it was filed for. The session's summary, narration and recording go only into
-    /// one that covers every highlight. Files already uploaded are reused, and `onProgress` reports the others.
+    /// Each issue keeps to the highlights it was filed for that are still checked. The session's summary, narration and
+    /// recording go only into one that was filed with them and covers every highlight. An issue that doesn't carry this
+    /// session's marker is never written to. Files already uploaded are reused, and `onProgress` reports the others.
     /// - Parameter pinIDs: Updates only the issues of these pins. Nil updates every issue, or that of the walkthrough.
-    /// - Returns: The updated issues. If any fails the rest are still updated, and the error names both.
+    /// - Returns: The updated issues. If any fails, or keeps an outdated comment, the rest are still updated, and the
+    ///   error names both.
     func updateShippedIssues(
         in session: QASession,
         pinIDs: [PinItem.ID]?,
@@ -160,6 +164,8 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     case linearRequestFailed(String)
     /// Carries the identifiers of the issues that failed and of those that didn't, and the first reason.
     case linearUpdateFailed([String], updated: [String], reason: String)
+    /// Every issue in `updated` was, except that these still have an outdated context comment.
+    case linearCommentsOutdated([String], updated: [String], reason: String)
     /// Carries the whole explanation.
     case nothingToExport(String)
     /// Carries the shortcuts macOS refused, for display.
@@ -189,6 +195,10 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
         case .linearUpdateFailed(let failed, let updated, let reason):
             "Couldn’t update \(failed.joined(separator: ", ")): \(reason)"
                 + (updated.isEmpty ? "" : " Updated \(updated.joined(separator: ", ")).")
+        case .linearCommentsOutdated(let outdated, let updated, let reason):
+            "Updated \(updated.joined(separator: ", ")), but couldn’t update "
+                + (updated.count == 1 ? "its context comment" : "the context comment of \(outdated.joined(separator: ", "))")
+                + ": \(reason)"
         case .nothingToExport(let reason): reason
         case .shortcutsTaken(let shortcuts):
             "Another app is using \(shortcuts.joined(separator: " and ")). Choose a different shortcut in Settings."

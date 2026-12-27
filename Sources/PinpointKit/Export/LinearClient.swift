@@ -62,7 +62,10 @@ public struct LinearClient: LinearShipping {
         if grouped {
             let pinIDs = pins.map(\.id)
             let key = "\(Self.sessionKeyPrefix)\(session.id)-\(Self.keyPart(pinIDs[0]))"
-            try await onProgress(.submitting(pinIDs: pinIDs, key: key, grouped: true))
+            try await onProgress(.submitting(
+                pinIDs: pinIDs, key: key, grouped: true,
+                includesWalkthrough: session.exportsWalkthrough && session.hasWalkthroughContent
+            ))
             let content = Self.content(of: session, pins: pins, grouped: true, video: video, assetURLs: assetURLs)
             let issue = try await createIssue(content, key: key, destination: destination, authorization: authorization)
             try await finish(issue, pinIDs: pinIDs, context: content.context, key: key, authorization: authorization, onProgress: onProgress)
@@ -98,7 +101,7 @@ public struct LinearClient: LinearShipping {
         authorization: String,
         onProgress: @Sendable (LinearShipEvent) async throws -> Void
     ) async throws -> LinearIssueResult {
-        let key = "pinpoint-walkthrough-\(session.id)"
+        let key = Self.walkthroughKey(of: session)
         if session.walkthroughLinearSubmissionKey == key,
            let found = try await findIssue(key: key, teamID: destination.teamID, authorization: authorization) {
             let context = found.lacksContext
@@ -137,54 +140,86 @@ public struct LinearClient: LinearShipping {
         apiKey: String,
         onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void = { _ in }
     ) async throws -> [LinearIssueResult] {
-        let identifiers = session.linearIssueIdentifiers(covering: pinIDs)
-        guard !identifiers.isEmpty else { return [] }
+        let issues = session.filedIssues(covering: pinIDs)
+        guard !issues.isEmpty else { return [] }
         let authorization = try Self.authorization(for: apiKey)
+        // Shared, so a file that several issues show is uploaded once.
+        var assetURLs = Self.uploadedURLs(session, issues.flatMap(\.pins))
         var updated: [LinearIssueResult] = []
         var failures: [(identifier: String, reason: String)] = []
-        for identifier in identifiers {
+        var outdated: [(identifier: String, reason: String)] = []
+        for issue in issues {
             do {
                 try Task.checkCancellation()
-                updated.append(try await updateIssue(
-                    identifier, of: session, directory: directory, authorization: authorization, onProgress: onProgress
-                ))
+                let (result, commentFailure) = try await updateIssue(
+                    issue, of: session, directory: directory, assetURLs: &assetURLs, authorization: authorization, onProgress: onProgress
+                )
+                updated.append(result)
+                if let commentFailure { outdated.append((result.identifier, commentFailure)) }
             } catch {
-                if Task.isCancelled || error is CancellationError { throw CancellationError() }
-                let reason = if case .linearRequestFailed(let reason) = error as? PinpointError { reason } else { error.localizedDescription }
-                failures.append((identifier, reason))
+                failures.append((issue.identifier, try Self.reason(of: error)))
             }
         }
         if let first = failures.first {
+            let comments = outdated.first.map {
+                " Couldn’t update the context comment of \(outdated.map(\.identifier).joined(separator: ", ")): \($0.reason)"
+            }
             throw PinpointError.linearUpdateFailed(
-                failures.map(\.identifier), updated: updated.map(\.identifier), reason: first.reason
+                failures.map(\.identifier), updated: updated.map(\.identifier), reason: first.reason + (comments ?? "")
+            )
+        }
+        if let first = outdated.first {
+            throw PinpointError.linearCommentsOutdated(
+                outdated.map(\.identifier), updated: updated.map(\.identifier), reason: first.reason
             )
         }
         return updated
     }
 
+    /// Why something failed, to show after what failed. Throws when it was only cancelled.
+    private static func reason(of error: any Error) throws -> String {
+        if Task.isCancelled || error is CancellationError { throw CancellationError() }
+        return if case .linearRequestFailed(let reason) = error as? PinpointError { reason } else { error.localizedDescription }
+    }
+
+    /// Returns the issue, and why its context comment is outdated if it is.
     private func updateIssue(
-        _ identifier: String,
+        _ issue: QASession.FiledIssue,
         of session: QASession,
         directory: URL,
+        assetURLs: inout [String: String],
         authorization: String,
         onProgress: @Sendable (LinearShipEvent) async throws -> Void
-    ) async throws -> LinearIssueResult {
+    ) async throws -> (issue: LinearIssueResult, commentFailure: String?) {
         let data: IssueForUpdateData = try await send(Self.request(
-            Self.issueForUpdateQuery, variables: ["id": identifier], authorization: authorization
+            Self.issueForUpdateQuery, variables: ["id": issue.id ?? issue.identifier], authorization: authorization
         ))
         let filed = data.issue
-        let pins = session.pins.filter { $0.linearIssueIdentifier == identifier }
-        let key = Self.key(in: filed.description ?? "") ?? Self.key(of: session, pins: pins)
+        let pins = issue.pins
+        guard let key = Self.key(in: filed.description ?? ""), Self.isKey(key, of: pins, in: session) else {
+            throw PinpointError.linearRequestFailed(
+                "\(issue.identifier) doesn’t carry this session’s Pinpoint marker, so it was left unchanged. It may belong to another session or Linear workspace."
+            )
+        }
+        let comments = filed.comments.nodes.filter { $0.body.contains(Self.contextMarker(key)) }
         let grouped = pins.count != 1 || key.hasPrefix(Self.sessionKeyPrefix)
-        let scoped = Self.scoped(session, to: pins, grouped: grouped)
+        let known = pins.map(\.linearIncludesWalkthrough)
+        let includesWalkthrough = pins.isEmpty || grouped && !known.contains(false)
+            && (!known.contains(nil) || Self.tellsWalkthrough(filed.description ?? "", comments: comments, of: session))
+        if issue.id == nil || known.contains(nil) {
+            // Unchecked highlights are in the same issue too.
+            let all = session.pins.filter { $0.linearIssueIdentifier == issue.identifier && $0.linearIssueID == issue.id }
+            try await onProgress(.identified(pinIDs: all.map(\.id), issueID: filed.id, includesWalkthrough: includesWalkthrough))
+        }
+        let scoped = Self.scoped(session, to: pins, grouped: grouped, includesWalkthrough: includesWalkthrough)
 
-        var assetURLs = Self.uploadedURLs(scoped, scoped.pins)
         // Already hosted, it stays in the issue even if the file is gone from this Mac.
         let video: Recording = if !grouped { .none } else if let path = scoped.videoPath, assetURLs[path] != nil {
             .file(path)
         } else { Self.recording(of: scoped, in: directory) }
         let missing = (pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] } + [video.path]).compactMap(\.self)
             .filter { assetURLs[$0] == nil }
+        try Task.checkCancellation()
         try await uploadAssets(missing, in: directory, authorization: authorization) { path, url in
             assetURLs[path] = url
             try await onProgress(.uploaded(relativePath: path, assetURL: url))
@@ -197,45 +232,65 @@ public struct LinearClient: LinearShipping {
             variables: ["id": filed.id, "input": ["title": content.title, "description": Self.marked(content.description, key: key)]],
             authorization: authorization
         ))
-        guard result.issueUpdate.success, let issue = result.issueUpdate.issue else {
+        guard result.issueUpdate.success, let updated = result.issueUpdate.issue else {
             throw PinpointError.linearRequestFailed("Linear did not update the issue.")
         }
         do {
-            try await updateContext(content.context, on: issue, comments: filed.comments.nodes, key: key, authorization: authorization)
+            try await updateContext(content.context, on: updated, comments: comments, key: key, authorization: authorization)
+            return (updated, nil)
         } catch {
-            Self.logger.error("Updating the context comment on \(issue.identifier) failed: \(error.localizedDescription)")
+            let reason = try Self.reason(of: error)
+            Self.logger.error("Updating the context comment on \(updated.identifier) failed: \(reason)")
+            return (updated, reason)
         }
-        return issue
     }
 
-    /// Rewrites the context comment that is there, and only adds one when there is none. With nothing left to say, what
-    /// was removed from the session must not stay behind in it.
+    /// Rewrites every context comment that is there, and only adds one when there is none. With nothing left to say, what
+    /// was removed from the session must not stay behind in any of them.
+    /// - Parameter comments: Those with the marker of `key`. A retry can have left more than one.
     private func updateContext(
         _ context: String?, on issue: LinearIssueResult, comments: [IssueForUpdateData.Comment], key: String, authorization: String
     ) async throws {
-        let comment = comments.first { $0.body.contains(Self.contextMarker(key)) }
-            ?? comments.first { $0.body.contains("<!-- pinpoint-context:") }
-        guard let comment else {
+        try Task.checkCancellation()
+        guard !comments.isEmpty else {
             if let context { try await createComment(context + "\n\n" + Self.contextMarker(key), on: issue, authorization: authorization) }
             return
         }
         let body = (context ?? "_The description says it all._") + "\n\n" + Self.contextMarker(key)
-        let data: CommentUpdateData = try await send(Self.request(
-            Self.commentUpdateMutation, variables: ["id": comment.id, "input": ["body": body]], authorization: authorization
-        ))
-        guard data.commentUpdate.success else {
-            throw PinpointError.linearRequestFailed("Linear did not update the comment.")
+        var failure: (any Error)?
+        for comment in comments {
+            try Task.checkCancellation()
+            do {
+                let data: CommentUpdateData = try await send(Self.request(
+                    Self.commentUpdateMutation, variables: ["id": comment.id, "input": ["body": body]], authorization: authorization
+                ))
+                guard data.commentUpdate.success else {
+                    throw PinpointError.linearRequestFailed("Linear did not update the comment.")
+                }
+            } catch { failure = failure ?? error }
         }
+        if let failure { throw failure }
     }
 
-    /// What of `session` belongs in the issue of `pins`, by the rules of shipping: its story only with every highlight,
-    /// and text that may repeat what was said about other highlights only once those are in Linear too.
-    static func scoped(_ session: QASession, to pins: [PinItem], grouped: Bool) -> QASession {
-        if grouped, session.exportsWalkthrough, pins.count == session.pins.count { return session }
-        let isEverythingShipped = session.exportsWalkthrough && session.pins.allSatisfy { $0.linearIssueIdentifier != nil }
+    /// What of `session` belongs in the issue of `pins`, by the rules of shipping: its story only with every highlight
+    /// and only if it was filed with it, and text that may repeat what was said about other highlights only once those
+    /// are in Linear too.
+    static func scoped(_ session: QASession, to pins: [PinItem], grouped: Bool, includesWalkthrough: Bool) -> QASession {
+        let coversEverything = grouped && pins.count == session.pins.count
+        if coversEverything, includesWalkthrough, session.exportsWalkthrough { return session }
+        // An issue filed without the story that now covers everything left out a highlight that is deleted since.
+        let isEverythingShipped = !coversEverything && session.exportsWalkthrough
+            && session.pins.allSatisfy { $0.linearIssueIdentifier != nil }
         var scoped = session.withoutWalkthrough()
         scoped.pins = isEverythingShipped ? pins : pins.map { $0.inOwnText() }
         return scoped
+    }
+
+    /// Whether an issue filed by an older version tells the story of the session, going by what only then is in it.
+    private static func tellsWalkthrough(_ description: String, comments: [IssueForUpdateData.Comment], of session: QASession) -> Bool {
+        if let url = session.uploadedVideoURL, description.contains(url) { return true }
+        let headings = Set((description + "\n" + comments.map(\.body).joined(separator: "\n")).split(whereSeparator: \.isNewline).map(String.init))
+        return !headings.isDisjoint(with: ["## Recording", "## Summary", "### Walkthrough Timeline"])
     }
 
     /// The submission key an issue was filed with. The last one, since the marker ends the description.
@@ -243,11 +298,12 @@ public struct LinearClient: LinearShipping {
         description.matches(of: /<!--\s*pinpoint-id:\s*(\S+)\s*-->/).last.map { String($0.output.1) }
     }
 
-    /// For an issue whose marker was removed in Linear.
-    private static func key(of session: QASession, pins: [PinItem]) -> String {
-        guard let first = pins.first else { return "pinpoint-walkthrough-\(session.id)" }
-        return first.linearSubmissionKey
-            ?? "\(pins.count > 1 ? sessionKeyPrefix : pinKeyPrefix)\(session.id)-\(keyPart(first.id))"
+    /// Whether an issue with this key was filed for these highlights, or without any, for the walkthrough of `session`.
+    /// Another workspace can have an issue with the same identifier.
+    private static func isKey(_ key: String, of pins: [PinItem], in session: QASession) -> Bool {
+        guard !pins.isEmpty else { return key == walkthroughKey(of: session) }
+        return [sessionKeyPrefix, pinKeyPrefix].contains { key.hasPrefix("\($0)\(session.id)-") }
+            && pins.allSatisfy { $0.linearSubmissionKey == nil || $0.linearSubmissionKey == key }
     }
 
     /// The session cut down to the requested pins that have no issue yet, so shipping twice never files duplicates.
@@ -276,8 +332,12 @@ public struct LinearClient: LinearShipping {
         var seen: Set<String> = []
         for key in pins.compactMap(\.linearSubmissionKey) where seen.insert(key).inserted {
             guard let match = try await findIssue(key: key, teamID: teamID, authorization: authorization) else { continue }
-            let pins = pins.filter { $0.linearSubmissionKey == key }
+            var pins = pins.filter { $0.linearSubmissionKey == key }
             let isWhole = key.hasPrefix(Self.sessionKeyPrefix)
+            // Filed without the story, it stays without, even if what it left out is deleted since.
+            let isPartial = isWhole && pins.contains { $0.linearIncludesWalkthrough == false }
+            let session = isPartial ? session.withoutWalkthrough() : session
+            if isPartial { pins = pins.map { $0.inOwnText() } }
             let trails = isWhole ? MarkdownExporter.deltaTrails(of: pins) : pins.map { [MarkdownExporter.fullTrail(of: $0)] }
             let context = match.lacksContext
                 ? LinearTicket.context(
@@ -333,7 +393,7 @@ public struct LinearClient: LinearShipping {
             .first { !$0.isGroup && $0.retiredBy == nil }?.id
     }
 
-    /// A few at a time, handing each hosted URL to `onUploaded` as it lands. Files missing from disk, or outside the
+    /// Each path once, a few at a time, handing each hosted URL to `onUploaded` as it lands. Files missing from disk, or outside the
     /// session folder, are skipped.
     private func uploadAssets(
         _ paths: [String],
@@ -341,8 +401,9 @@ public struct LinearClient: LinearShipping {
         authorization: String,
         onUploaded: (_ path: String, _ assetURL: String) async throws -> Void
     ) async throws {
+        var seen: Set<String> = []
         let files = paths.compactMap { path -> (String, URL, Int)? in
-            guard let file = SessionStore.safeAssetURL(relativePath: path, in: directory),
+            guard seen.insert(path).inserted, let file = SessionStore.safeAssetURL(relativePath: path, in: directory),
                   let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
             else { return nil }
             return (path, file, size)
@@ -351,7 +412,10 @@ public struct LinearClient: LinearShipping {
             var pending = files.makeIterator()
             func startNext() {
                 guard let (path, file, size) = pending.next() else { return }
-                group.addTask { (path, try await upload(file, size: size, authorization: authorization)) }
+                group.addTask {
+                    try Task.checkCancellation()
+                    return (path, try await upload(file, size: size, authorization: authorization))
+                }
             }
             for _ in 0..<Self.maxConcurrentUploads { startNext() }
             while let (path, assetURL) = try await group.next() {
@@ -588,6 +652,8 @@ public struct LinearClient: LinearShipping {
     /// Of issues that hold several highlights.
     private static let sessionKeyPrefix = "pinpoint-session-"
     private static let pinKeyPrefix = "pinpoint-pin-"
+
+    private static func walkthroughKey(of session: QASession) -> String { "pinpoint-walkthrough-\(session.id)" }
 
     static func marker(_ key: String) -> String { "<!-- pinpoint-id: \(key) -->" }
 

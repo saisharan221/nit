@@ -260,6 +260,11 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public var componentHint: String?
     public var linearIssueIdentifier: String?
     public var linearIssueURL: String?
+    /// Linear's own ID of the issue, which names the same issue in every workspace. Nil when an older version filed it.
+    public var linearIssueID: String?
+    /// Whether the issue was filed with the story of the whole session. An issue filed without it never gets it later,
+    /// not even once the highlights it left out are deleted. Nil when an older version filed it.
+    public var linearIncludesWalkthrough: Bool?
     /// Embedded in the issue description and saved before `issueCreate`, so a retry can find an issue whose
     /// creation succeeded but wasn't saved, instead of filing it again.
     public var linearSubmissionKey: String?
@@ -299,6 +304,8 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         componentHint: String? = nil,
         linearIssueIdentifier: String? = nil,
         linearIssueURL: String? = nil,
+        linearIssueID: String? = nil,
+        linearIncludesWalkthrough: Bool? = nil,
         linearSubmissionKey: String? = nil,
         uploadedAssetURLs: [String: String] = [:],
         isSelectedForExport: Bool = true
@@ -333,6 +340,8 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         self.componentHint = componentHint
         self.linearIssueIdentifier = linearIssueIdentifier
         self.linearIssueURL = linearIssueURL
+        self.linearIssueID = linearIssueID
+        self.linearIncludesWalkthrough = linearIncludesWalkthrough
         self.linearSubmissionKey = linearSubmissionKey
         self.uploadedAssetURLs = uploadedAssetURLs
         self.isSelectedForExport = isSelectedForExport
@@ -372,6 +381,8 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
             componentHint: try values.decodeIfPresent(String.self, forKey: .componentHint),
             linearIssueIdentifier: try values.decodeIfPresent(String.self, forKey: .linearIssueIdentifier),
             linearIssueURL: try values.decodeIfPresent(String.self, forKey: .linearIssueURL),
+            linearIssueID: try values.decodeIfPresent(String.self, forKey: .linearIssueID),
+            linearIncludesWalkthrough: try values.decodeIfPresent(Bool.self, forKey: .linearIncludesWalkthrough),
             linearSubmissionKey: try values.decodeIfPresent(String.self, forKey: .linearSubmissionKey),
             uploadedAssetURLs: try values.decodeIfPresent([String: String].self, forKey: .uploadedAssetURLs) ?? [:],
             isSelectedForExport: try values.decode(Bool.self, forKey: .isSelectedForExport)
@@ -600,6 +611,7 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
     /// The issue filed for the walkthrough itself, when it was shipped without highlights.
     public var walkthroughIssueIdentifier: String?
     public var walkthroughIssueURL: String?
+    public var walkthroughLinearIssueID: String?
 
     public init(
         id: String,
@@ -655,6 +667,7 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
         uploadedVideoURL = try values.decodeIfPresent(String.self, forKey: .uploadedVideoURL)
         walkthroughIssueIdentifier = try values.decodeIfPresent(String.self, forKey: .walkthroughIssueIdentifier)
         walkthroughIssueURL = try values.decodeIfPresent(String.self, forKey: .walkthroughIssueURL)
+        walkthroughLinearIssueID = try values.decodeIfPresent(String.self, forKey: .walkthroughLinearIssueID)
     }
 
     /// Whether anything was said or recorded, so the session is worth keeping even without a highlight.
@@ -674,11 +687,41 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
         pins.isEmpty && hasNarrationOrVideo && walkthroughIssueIdentifier == nil
     }
 
-    /// The issues filed for these pins, or for the whole session when nil, each once.
+    /// An issue already in Linear, and the checked highlights it is about. Without any, it is about the walkthrough.
+    struct FiledIssue {
+        let identifier: String
+        let id: String?
+        var pins: [PinItem] = []
+    }
+
+    /// The issues filed for these pins, or for the whole session when nil, each once. Unchecked highlights don't count,
+    /// neither as a reason to touch an issue nor as part of one.
+    func filedIssues(covering pinIDs: [PinItem.ID]? = nil) -> [FiledIssue] {
+        guard !pins.isEmpty else {
+            guard pinIDs == nil, let walkthroughIssueIdentifier else { return [] }
+            return [FiledIssue(identifier: walkthroughIssueIdentifier, id: walkthroughLinearIssueID)]
+        }
+        var issues: [FiledIssue] = []
+        for pin in pins where pin.isSelectedForExport {
+            guard let identifier = pin.linearIssueIdentifier else { continue }
+            if let index = issues.firstIndex(where: { $0.identifier == identifier && $0.id == pin.linearIssueID }) {
+                issues[index].pins.append(pin)
+            } else {
+                issues.append(FiledIssue(identifier: identifier, id: pin.linearIssueID, pins: [pin]))
+            }
+        }
+        guard let pinIDs else { return issues }
+        return issues.filter { $0.pins.contains { pinIDs.contains($0.id) } }
+    }
+
     func linearIssueIdentifiers(covering pinIDs: [PinItem.ID]? = nil) -> [String] {
-        guard !pins.isEmpty else { return pinIDs == nil ? [walkthroughIssueIdentifier].compactMap(\.self) : [] }
         var seen: Set<String> = []
-        return pins.filter { pinIDs?.contains($0.id) ?? true }.compactMap(\.linearIssueIdentifier).filter { seen.insert($0).inserted }
+        return filedIssues(covering: pinIDs).map(\.identifier).filter { seen.insert($0).inserted }
+    }
+
+    /// Whether there is anything `withoutWalkthrough` would leave out.
+    var hasWalkthroughContent: Bool {
+        hasNarrationOrVideo || !recentEvents.isEmpty || summary != nil || (title != nil && isAutoGeneratedTitle)
     }
 
     /// `title` as exports show it. A generated one sums up everything that was said, so it stays out along with the
@@ -844,24 +887,35 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
             for index in pins.indices where [pins[index].annotatedImagePath, pins[index].croppedImagePath].contains(path) {
                 pins[index].uploadedAssetURLs[path] = assetURL
             }
-        case .submitting(let pinIDs, let key, let grouped):
+        case .submitting(let pinIDs, let key, let grouped, let includesWalkthrough):
             guard !pinIDs.isEmpty else { return walkthroughLinearSubmissionKey = key }
-            for index in pins.indices where pinIDs.contains(pins[index].id) { pins[index].linearSubmissionKey = key }
+            for index in pins.indices where pinIDs.contains(pins[index].id) {
+                pins[index].linearSubmissionKey = key
+                pins[index].linearIncludesWalkthrough = includesWalkthrough
+            }
             if grouped { groupedLinearSubmissionKey = key }
         case .created(let pinIDs, let issue):
             guard !pinIDs.isEmpty else {
                 walkthroughIssueIdentifier = issue.identifier
                 walkthroughIssueURL = issue.url
+                walkthroughLinearIssueID = issue.id
                 walkthroughLinearSubmissionKey = nil
                 return
             }
             for index in pins.indices where pinIDs.contains(pins[index].id) {
                 pins[index].linearIssueIdentifier = issue.identifier
                 pins[index].linearIssueURL = issue.url
+                pins[index].linearIssueID = issue.id
             }
             let key = groupedLinearSubmissionKey
             if !pins.contains(where: { $0.linearSubmissionKey == key && $0.linearIssueIdentifier == nil }) {
                 groupedLinearSubmissionKey = nil
+            }
+        case .identified(let pinIDs, let issueID, let includesWalkthrough):
+            guard !pinIDs.isEmpty else { return walkthroughLinearIssueID = issueID }
+            for index in pins.indices where pinIDs.contains(pins[index].id) {
+                pins[index].linearIssueID = issueID
+                pins[index].linearIncludesWalkthrough = pins[index].linearIncludesWalkthrough ?? includesWalkthrough
             }
         }
     }

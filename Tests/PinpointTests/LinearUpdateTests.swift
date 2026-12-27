@@ -15,17 +15,42 @@ private final class FakeLinear: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: [String: Issue]
     private var log: [String] = []
+    private var asked: [String] = []
     private let failing: String?
+    private var held: DispatchSemaphore?
 
     /// - Parameter failing: The operation that always fails.
     init(_ issues: [String: Issue], failing: String? = nil) {
         stored = issues
         self.failing = failing
-        StubbedServer.answer(key) { self.answer($0) }
+        StubbedServer.answer(key) { request in
+            let answer = self.answer(request)
+            if let held = self.lock.withLock({ self.held }) { _ = held.wait(timeout: .now() + 10) }
+            return answer
+        }
+    }
+
+    /// Keeps every answer back until `release`.
+    func hold() { lock.withLock { held = DispatchSemaphore(value: 0) } }
+
+    func release() {
+        lock.withLock {
+            held?.signal()
+            held = nil
+        }
+    }
+
+    /// Makes the markers of session `s` those of the session with this ID.
+    func adopt(_ id: String) {
+        lock.withLock {
+            for identifier in stored.keys { stored[identifier]!.description.replace("-s-", with: "-\(id)-") }
+        }
     }
 
     /// Mutations and uploads in order, such as `issueUpdate VID-1`.
-    var writes: [String] { lock.withLock { log.filter { !$0.hasPrefix("issue ") } } }
+    var writes: [String] { lock.withLock { log.filter { !$0.hasPrefix("issue ") && !$0.hasPrefix("teams") } } }
+    /// Which issues were asked for, by the ID they were asked for with.
+    var lookups: [String] { lock.withLock { asked } }
     var requestCount: Int { lock.withLock { log.count } }
     var client: LinearClient { LinearClient(urlSession: StubbedServer.session) }
     var apiKey: String { "Bearer \(key)" }
@@ -43,12 +68,19 @@ private final class FakeLinear: @unchecked Sendable {
             let variables = json["variables"] as! [String: Any]
             let input = variables["input"] as? [String: Any] ?? [:]
             let id = variables["id"] as? String ?? input["issueId"] as? String ?? ""
-            let operation = ["issueUpdate", "commentUpdate", "commentCreate", "fileUpload", "issue"].first { query.contains("\($0)(") }!
+            let operation = ["issueUpdate", "issueCreate", "commentUpdate", "commentCreate", "fileUpload", "teams", "issue"].first { query.contains("\($0)(") }!
             log.append("\(operation) \(id.replacing("uuid-", with: ""))")
             if operation == failing { return (400, #"{"errors":[{"message":"Linear is down"}]}"#) }
             let identifier = id.replacing("uuid-", with: "")
             switch operation {
+            case "teams":
+                return data(["teams": ["nodes": [["id": "t", "key": "VID", "name": "V"]]]])
+            case "issueCreate":
+                let created = "VID-\(stored.count + 1)"
+                stored[created] = Issue(title: input["title"] as! String, description: input["description"] as! String)
+                return data(["issueCreate": ["success": true, "issue": reference(created)] as [String: Any]])
             case "issue":
+                asked.append(id)
                 guard let issue = stored[identifier] else { return (200, #"{"errors":[{"message":"Entity not found"}]}"#) }
                 let comments = issue.comments.map { ["id": $0.key, "body": $0.value] }
                 return data(["issue": reference(identifier).merging(
@@ -89,6 +121,7 @@ private final class Events: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: [LinearShipEvent] = []
     var all: [LinearShipEvent] { lock.withLock { stored } }
+    var uploads: [String] { all.compactMap { if case .uploaded(let path, _) = $0 { path } else { nil } } }
     func append(_ event: LinearShipEvent) { lock.withLock { stored.append(event) } }
 }
 
@@ -121,7 +154,7 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
 
     @Test func aGroupedIssueIsRewrittenInPlace() async throws {
         let linear = FakeLinear(["VID-1": .init(
-            description: "Old" + marker("session-s-original"),
+            description: "Old\n\n## Recording\n\nOld" + marker("session-s-original"),
             comments: ["chat": "Looks bad!", "context": "Old\n\n<!-- pinpoint-context: pinpoint-session-s-original -->"]
         )])
         let updated = try await linear.client.updateShippedIssues(
@@ -141,17 +174,21 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
         #expect(context.hasSuffix("<!-- pinpoint-context: pinpoint-session-s-original -->"))
     }
 
-    /// Only Linear, or only the stored key, knows that this one issue about one highlight is about the session.
-    @Test(arguments: [true, false])
-    func aGroupOfOneStaysAGroup(isMarkedInLinear: Bool) async throws {
-        let linear = FakeLinear(["VID-3993": .init(description: isMarkedInLinear ? marker("session-s-a") : "Marker removed")])
+    /// Whether this one issue about one highlight is about the session is stored or, for an older one, seen in Linear.
+    @Test(arguments: ["stored", "## Recording\n\nOld", "https://uploads.linear.app/recording", "comment"])
+    func aGroupOfOneStaysAGroup(evidence: String) async throws {
+        let isInComment = evidence == "comment"
+        let linear = FakeLinear(["VID-3993": .init(
+            description: (evidence == "stored" || isInComment ? "" : evidence) + marker("session-s-a"),
+            comments: isInComment ? ["new": "### Walkthrough Timeline\n\n<!-- pinpoint-context: pinpoint-session-s-a -->"] : [:]
+        )])
         var session = session(["VID-3993"])
-        if !isMarkedInLinear { session.pins[0].linearSubmissionKey = "pinpoint-session-s-a" }
+        if evidence == "stored" { session.pins[0].linearIncludesWalkthrough = true }
         _ = try await linear.client.updateShippedIssues(in: session, pinIDs: [session.pins[0].id], directory: nowhere, apiKey: linear.apiKey)
         let issue = linear["VID-3993"]
         #expect(issue.title == "Generated name" && issue.description.contains("The whole summary."))
         #expect(issue.description.contains("app/recording)") && issue.description.hasSuffix(marker("session-s-a")))
-        #expect(linear.writes == ["issueUpdate VID-3993", "commentCreate VID-3993"])
+        #expect(linear.writes == ["issueUpdate VID-3993", isInComment ? "commentUpdate new" : "commentCreate VID-3993"])
         #expect(issue.comments["new"]?.contains("Spoken story.") == true)
         #expect(issue.comments["new"]?.hasSuffix("<!-- pinpoint-context: pinpoint-session-s-a -->") == true)
     }
@@ -208,15 +245,32 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
         #expect(linear.writes == ["issueUpdate VID-9", "commentCreate VID-9"])
     }
 
+    /// #3: what was removed may still be in the comment, so nobody is told that all is well.
     @Test(arguments: ["commentUpdate", "commentCreate"])
-    func aFailedCommentNeverFailsTheUpdate(operation: String) async throws {
+    func aFailedCommentIsReported(operation: String) async throws {
         let comments = operation == "commentUpdate" ? ["c": "<!-- pinpoint-context: pinpoint-pin-s-a -->"] : [:]
         let linear = FakeLinear(["VID-1": .init(description: marker("pin-s-a"), comments: comments)], failing: operation)
-        let updated = try await linear.client.updateShippedIssues(
-            in: session(["VID-1"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
-        )
-        #expect(updated.map(\.identifier) == ["VID-1"] && linear["VID-1"].title == "Alpha")
-        #expect(linear.writes.count == 2)
+        let error = await #expect(throws: PinpointError.self) {
+            _ = try await linear.client.updateShippedIssues(
+                in: session(["VID-1"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
+            )
+        }
+        #expect(error == .linearCommentsOutdated(["VID-1"], updated: ["VID-1"], reason: "Linear is down"))
+        #expect(error?.errorDescription == "Updated VID-1, but couldn’t update its context comment: Linear is down")
+        #expect(linear["VID-1"].title == "Alpha" && linear.writes.count == 2)
+    }
+
+    /// #3: next to an issue that failed altogether, both are named.
+    @Test func aFailedCommentIsReportedAlongAFailedIssue() async throws {
+        let linear = FakeLinear(["VID-2": .init(description: marker("pin-s-b"))], failing: "commentCreate")
+        let error = await #expect(throws: PinpointError.self) {
+            _ = try await linear.client.updateShippedIssues(
+                in: session(["VID-1", "VID-2"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
+            )
+        }
+        let message = try #require(error?.errorDescription)
+        #expect(message.contains("Couldn’t update VID-1: Entity not found"))
+        #expect(message.contains("Couldn’t update the context comment of VID-2: Linear is down"))
     }
 
     /// What the user removed since doesn't live on in the comment.
@@ -253,9 +307,237 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
         _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: directory, apiKey: linear.apiKey) {
             events.append($0)
         }
-        #expect(events.all == [.uploaded(relativePath: "pins/2.png", assetURL: "https://uploads.linear.app/new/2.png")])
+        #expect(events.uploads == ["pins/2.png"])
         #expect(linear["VID-1"].description.contains("https://uploads.linear.app/new/2.png"))
         #expect(linear["VID-1"].description.contains("https://uploads.linear.app/1)"))
+    }
+
+    // MARK: Unchecked highlights
+
+    /// #1: whoever unchecks a highlight takes it out of an issue it shares, and its files are never uploaded.
+    @Test(arguments: [true, false])
+    func anUncheckedHighlightLeavesASharedIssue(updatesAll: Bool) async throws {
+        try await withFiles(["pins/1.png", "pins/2.png", "pins/2-crop.png"]) { directory in
+            let linear = FakeLinear(["VID-1": .init(
+                description: "## Recording\n\nBravo" + marker("session-s-a"),
+                comments: ["c": "Bravo\n\n<!-- pinpoint-context: pinpoint-session-s-a -->"]
+            )])
+            var session = session(["VID-1", "VID-1"])
+            for index in 0...1 { session.pins[index].uploadedAssetURLs = [:] }
+            session.pins[1].croppedImagePath = "pins/2-crop.png"
+            session.pins[1].rawVoiceTranscript = "Um, Bravo is so broken."
+            session.pins[1].isSelectedForExport = false
+            session.pins[0].apply(StructuredTicketResult(title: "T", note: "Rewritten knowing Bravo."), context: [UUID()])
+            let events = Events()
+            _ = try await linear.client.updateShippedIssues(
+                in: session, pinIDs: updatesAll ? nil : [session.pins[0].id], directory: directory, apiKey: linear.apiKey
+            ) { events.append($0) }
+            #expect(events.uploads == ["pins/1.png"])
+            #expect(linear.writes == ["fileUpload ", "PUT", "issueUpdate VID-1", "commentUpdate c"])
+            let issue = linear["VID-1"]
+            let everything = issue.title + issue.description + issue.comments.values.joined()
+            #expect(everything.contains("Alpha is broken.") && everything.contains("AlphaError"))
+            for text in ["Bravo", "2.png", "2-crop", "linear.app/2", "summary", "Spoken", "app/recording"] {
+                #expect(!everything.contains(text), "\(text)")
+            }
+        }
+    }
+
+    /// #1
+    @Test func updatingEverythingSkipsTheIssuesOfUncheckedHighlights() async throws {
+        let linear = FakeLinear(["VID-1": .init(description: marker("pin-s-a")), "VID-2": .init(description: marker("pin-s-b"))])
+        var session = session(["VID-1", "VID-2"])
+        session.pins[1].isSelectedForExport = false
+        let updated = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
+        #expect(updated.map(\.identifier) == ["VID-1"] && linear.lookups == ["VID-1"])
+        #expect(linear["VID-2"].title == "Old title")
+        let asked = try await linear.client.updateShippedIssues(
+            in: session, pinIDs: [session.pins[1].id], directory: nowhere, apiKey: linear.apiKey
+        )
+        #expect(asked.isEmpty && linear.lookups == ["VID-1"])
+    }
+
+    /// #1
+    @Test func withEverythingUncheckedNothingIsUpdated() async throws {
+        let linear = FakeLinear(["VID-1": .init(description: marker("session-s-a")), "VID-9": .init(description: marker("walkthrough-s"))])
+        var session = session(["VID-1", "VID-1"])
+        session.walkthroughIssueIdentifier = "VID-9"
+        for index in 0...1 { session.pins[index].isSelectedForExport = false }
+        for pinIDs in [nil, session.pins.map(\.id)] {
+            let updated = try await linear.client.updateShippedIssues(in: session, pinIDs: pinIDs, directory: nowhere, apiKey: linear.apiKey)
+            #expect(updated.isEmpty)
+        }
+        #expect(linear.requestCount == 0)
+    }
+
+    // MARK: Partial issues
+
+    /// #2: shipped without Bravo, Alpha's issue never tells the whole story, even once Bravo is deleted. An older
+    /// version didn't note that, so then it shows in what is in Linear.
+    @Test(arguments: [true, false])
+    func aPartialIssueStaysPartialAfterADeletion(isLegacy: Bool) async throws {
+        let linear = FakeLinear([:])
+        var session = session([nil, nil])
+        session.pins[1].isSelectedForExport = false
+        let events = Events()
+        _ = try await linear.client.shipSession(
+            LinearClient.unshipped(session, pinIDs: [session.pins[0].id]), directory: nowhere, apiKey: linear.apiKey,
+            teamKey: "VID", grouped: true
+        ) { events.append($0) }
+        events.all.forEach { session.record($0) }
+        #expect(session.pins[0].linearIncludesWalkthrough == false && session.pins[0].linearIssueID == "uuid-VID-1")
+        if isLegacy { (session.pins[0].linearIncludesWalkthrough, session.pins[0].linearIssueID) = (nil, nil) }
+
+        session.pins.remove(at: 1)
+        let updates = Events()
+        _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey) {
+            updates.append($0)
+        }
+        let issue = linear["VID-1"]
+        let everything = issue.title + issue.description + issue.comments.values.joined()
+        #expect(everything.contains("Alpha is broken."))
+        for text in ["summary", "Spoken", "recording", "Generated", "Timeline"] { #expect(!everything.contains(text), "\(text)") }
+        // An older one is noted now, so later updates don't depend on what is in Linear.
+        updates.all.forEach { session.record($0) }
+        #expect(session.pins[0].linearIncludesWalkthrough == false && session.pins[0].linearIssueID == "uuid-VID-1")
+        #expect(updates.all.isEmpty == !isLegacy)
+    }
+
+    /// #2: an issue shipped with the story keeps it, also after an update that had to leave it out.
+    @Test func anIssueShippedWithTheStoryGetsItBack() async throws {
+        let linear = FakeLinear([:])
+        var session = session([nil, nil])
+        let events = Events()
+        _ = try await linear.client.shipSession(session, directory: nowhere, apiKey: linear.apiKey, teamKey: "VID", grouped: true) {
+            events.append($0)
+        }
+        events.all.forEach { session.record($0) }
+        #expect(session.pins.allSatisfy { $0.linearIncludesWalkthrough == true })
+        for isChecked in [false, true] {
+            session.pins[1].isSelectedForExport = isChecked
+            _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
+            #expect(linear["VID-1"].description.contains("app/recording)") == isChecked)
+            #expect(linear["VID-1"].comments["new"]?.contains("Spoken story.") == isChecked)
+        }
+    }
+
+    // MARK: Identity
+
+    /// #4: the same identifier in another workspace, or of another session, is somebody else's issue.
+    @Test(arguments: [
+        "Their issue", "Theirs" + marker("session-other-a"), "Theirs" + marker("pin-s2-a"), "Theirs" + marker("walkthrough-s"),
+        marker("session-s-a") + marker("session-other-a"),
+    ])
+    func anIssueThatIsNotOursIsNeverTouched(description: String) async throws {
+        let linear = FakeLinear(["VID-3993": .init(description: description, comments: ["c": "<!-- pinpoint-context: pinpoint-session-s-a -->"])])
+        let error = await #expect(throws: PinpointError.self) {
+            _ = try await linear.client.updateShippedIssues(
+                in: session(["VID-3993"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
+            )
+        }
+        #expect(error?.errorDescription?.contains("VID-3993 doesn’t carry this session’s Pinpoint marker") == true)
+        #expect(linear.writes.isEmpty && linear["VID-3993"].description == description)
+    }
+
+    /// #4: nor is an issue of this very session that was filed for other highlights.
+    @Test func anIssueOfOtherHighlightsIsNeverTouched() async throws {
+        let linear = FakeLinear(["VID-1": .init(description: marker("pin-s-b"))])
+        var session = session(["VID-1"])
+        session.pins[0].linearSubmissionKey = "pinpoint-pin-s-a"
+        await #expect(throws: PinpointError.self) {
+            _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
+        }
+        #expect(linear.writes.isEmpty)
+    }
+
+    /// #4
+    @Test func onlyTheCommentOfThisIssueIsRewritten() async throws {
+        let other = "Theirs\n\n<!-- pinpoint-context: pinpoint-pin-s-b -->"
+        let linear = FakeLinear(["VID-1": .init(description: marker("pin-s-a"), comments: ["other": other])])
+        _ = try await linear.client.updateShippedIssues(in: session(["VID-1"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
+        #expect(linear.writes == ["issueUpdate VID-1", "commentCreate VID-1"] && linear["VID-1"].comments["other"] == other)
+    }
+
+    /// #4: Linear's own ID finds the issue; older sessions only have the identifier until their first update.
+    @Test func theIssueIsFoundByItsOwnID() async throws {
+        let linear = FakeLinear(["VID-1": .init(description: marker("pin-s-a")), "VID-9": .init(description: marker("walkthrough-s"))])
+        var highlights = session(["VID-1"])
+        var walkthrough = session([])
+        walkthrough.walkthroughIssueIdentifier = "VID-9"
+        for _ in 0...1 {
+            for index in 0...1 {
+                let events = Events()
+                _ = try await linear.client.updateShippedIssues(
+                    in: index == 0 ? highlights : walkthrough, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
+                ) { events.append($0) }
+                for event in events.all { if index == 0 { highlights.record(event) } else { walkthrough.record(event) } }
+            }
+        }
+        #expect(linear.lookups == ["VID-1", "VID-9", "uuid-VID-1", "uuid-VID-9"])
+    }
+
+    /// #2, #4
+    @Test func whatIsKnownAboutAnIssueIsSavedAndOlderSessionsStillLoad() throws {
+        var session = session(["VID-1"])
+        let old = String(decoding: try JSONEncoder.pinpoint.encode(session), as: UTF8.self)
+        #expect(!old.contains("linearIssueID") && !old.contains("linearIncludesWalkthrough") && !old.contains("walkthroughLinearIssueID"))
+        #expect(try JSONDecoder.pinpoint.decode(QASession.self, from: Data(old.utf8)).pins[0].linearIncludesWalkthrough == nil)
+        session.pins[0].linearIssueID = "i"
+        session.pins[0].linearIncludesWalkthrough = false
+        session.walkthroughLinearIssueID = "w"
+        let loaded = try JSONDecoder.pinpoint.decode(QASession.self, from: JSONEncoder.pinpoint.encode(session))
+        #expect(loaded.pins[0].linearIssueID == "i" && loaded.pins[0].linearIncludesWalkthrough == false)
+        #expect(loaded.walkthroughLinearIssueID == "w")
+    }
+
+    // MARK: Comments and files
+
+    /// #8
+    @Test(arguments: [true, false])
+    func everyDuplicateOfTheCommentIsRewritten(fails: Bool) async throws {
+        let old = "AlphaSecret\n\n<!-- pinpoint-context: pinpoint-pin-s-a -->"
+        let linear = FakeLinear(
+            ["VID-1": .init(description: marker("pin-s-a"), comments: ["one": old, "two": old])], failing: fails ? "commentUpdate" : nil
+        )
+        let update = {
+            try await linear.client.updateShippedIssues(in: session(["VID-1"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
+        }
+        if fails {
+            await #expect(throws: PinpointError.linearCommentsOutdated(["VID-1"], updated: ["VID-1"], reason: "Linear is down")) {
+                _ = try await update()
+            }
+        } else {
+            _ = try await update()
+            #expect(linear["VID-1"].comments.values.allSatisfy { !$0.contains("AlphaSecret") && $0.contains("AlphaError") })
+        }
+        #expect(Set(linear.writes) == ["issueUpdate VID-1", "commentUpdate one", "commentUpdate two"])
+    }
+
+    /// #9: once per file, whether one issue shows it twice or several issues share it.
+    @Test func aSharedFileIsUploadedOnce() async throws {
+        try await withFiles(["pins/1.png"]) { directory in
+            let linear = FakeLinear(["VID-1": .init(description: marker("pin-s-a")), "VID-2": .init(description: marker("pin-s-b"))])
+            var session = session(["VID-1", "VID-2"])
+            for index in 0...1 {
+                session.pins[index].uploadedAssetURLs = [:]
+                session.pins[index].annotatedImagePath = "pins/1.png"
+                session.pins[index].croppedImagePath = "pins/1.png"
+            }
+            let events = Events()
+            _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: directory, apiKey: linear.apiKey) {
+                events.append($0)
+            }
+            #expect(events.uploads == ["pins/1.png"] && linear.writes.count { $0 == "PUT" } == 1)
+            for identifier in ["VID-1", "VID-2"] { #expect(linear[identifier].description.contains("linear.app/new/1.png")) }
+        }
+    }
+
+    private func withFiles(_ names: [String], _ body: (URL) async throws -> Void) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "pinpoint-update-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory.appending(path: "pins"), withIntermediateDirectories: true)
+        for name in names { try Data([1]).write(to: directory.appending(path: name)) }
+        try await body(directory)
     }
 }
 
@@ -264,13 +546,20 @@ private func marker(_ kind: String) -> String { "\n\n<!-- pinpoint-id: pinpoint-
 private struct Rewriter: TicketPolishing {
     var availability = OnDeviceAvailability.available
     var gate: RenderGate?
+    var titleGate: RenderGate?
+    /// Highlights that say this can't be rewritten.
+    var failing: String?
 
     func polish(_ ticket: TicketInput) async throws -> StructuredTicketResult {
         await gate?.pass()
+        if let failing, "\(ticket)".contains(failing) { throw PinpointError.writingFailed("No") }
         return StructuredTicketResult(title: "Rewritten title", note: "Rewritten note.")
     }
 
-    func summarizeSessionTitle(for input: SessionTitleInput) async throws -> String? { "Rewritten session" }
+    func summarizeSessionTitle(for input: SessionTitleInput) async throws -> String? {
+        await titleGate?.pass()
+        return "Rewritten session"
+    }
 }
 
 @MainActor
@@ -290,6 +579,7 @@ private struct Rewriter: TicketPolishing {
                     .saveKey(linear.apiKey, account: KeychainHelper.linearAccount)
             }
             let id = try await store.createSession().id
+            linear.adopt(id)
             for (offset, issue) in issues.enumerated() {
                 let segment = TranscriptSegment(offsetSeconds: Double(offset), text: "Button \(offset + 1) does nothing.")
                 try await store.addTranscriptSegment(segment, sessionID: id)
@@ -414,6 +704,97 @@ private struct Rewriter: TicketPolishing {
             await waitUntil { !model.isRewriting }
             await settle()
             #expect(linear.requestCount == 0 && model.linearNotice == nil && !model.isUpdatingLinear)
+        }
+    }
+
+    /// #5: neither the update under way nor the one waiting for it writes anything any more.
+    @Test(arguments: ["edit", "highlight", "leave", "delete"])
+    func anUpdateUnderWayStopsOnceTheUserMovedOn(action: String) async throws {
+        let linear = twoIssues
+        try await withReview(["VID-1", "VID-2"], in: linear) { model, controller, _ in
+            linear.hold()
+            model.polish(model.session.pins[0].id)
+            await waitUntil { linear.requestCount == 1 }
+            #expect(linear.lookups == ["VID-1"] && model.isUpdatingLinear)
+            model.polish(model.session.pins[1].id)
+            await waitUntil { !model.isRewriting }
+            switch action {
+            case "edit": model.binding(model.session.pins[1].id, \.note, default: "").wrappedValue = "Half a sent"
+            case "highlight": model.delete(model.session.pins[1].id)
+            case "leave": controller.review.model = nil
+            default: controller.deleteSession(model.session.id)
+            }
+            linear.release()
+            await waitUntil { !model.isUpdatingLinear }
+            await settle()
+            #expect(linear.writes.isEmpty && linear.requestCount == 1)
+            #expect(model.linearNotice == nil && model.errorMessage == nil && !model.isUpdatingLinear)
+        }
+    }
+
+    /// #6: a new title alone, or half of a shared issue, isn't what the user asked to have in Linear.
+    @Test(arguments: [
+        (["VID-1", "VID-2"], "Button", []), (["VID-1", "VID-1"], "Button 2", []), (["VID-1", "VID-2"], "Button 2", ["VID-1"]),
+    ] as [([String?], String, [String])])
+    func onlyHighlightsThatWereRewrittenAreSent(issues: [String?], failing: String, updated: [String]) async throws {
+        let linear = twoIssues
+        try await withReview(issues, in: linear, polisher: Rewriter(failing: failing)) { model, _, _ in
+            model.rewriteAll()
+            await waitUntil { !model.isRewriting && model.session.title == "Rewritten session" }
+            if !updated.isEmpty { await waitUntil { model.linearNotice != nil } }
+            await settle()
+            #expect(model.session.title == "Rewritten session" && model.session.pins[1].note != "Rewritten note.")
+            #expect(linear.lookups == updated)
+            #expect((model.linearNotice == nil) == updated.isEmpty && model.canUpdateLinear)
+        }
+    }
+
+    /// #1: a shipped highlight that is unchecked is rewritten, but stays here.
+    @Test func rewritingAllLeavesUncheckedHighlightsOut() async throws {
+        let linear = twoIssues
+        try await withReview(["VID-1", "VID-2"], in: linear) { model, _, _ in
+            model.binding(model.session.pins[1].id, \.isSelectedForExport, default: true).wrappedValue = false
+            model.rewriteAll()
+            await waitUntil { model.linearNotice != nil }
+            #expect(model.linearNotice == "Updated VID-1 in Linear" && linear.lookups == ["VID-1"])
+        }
+    }
+
+    /// #7: the highlights are rewritten and only the title is still on its way.
+    @Test func updatingByHandEndsTheRewriteUnderWay() async throws {
+        let linear = twoIssues
+        let gate = RenderGate()
+        try await withReview(["VID-1", "VID-2"], in: linear, polisher: Rewriter(titleGate: gate)) { model, _, _ in
+            let title = model.session.title
+            model.rewriteAll()
+            await gate.waitUntilStarted()
+            await waitUntil { !model.isRewriting }
+            await model.updateInLinear().value
+            #expect(model.linearNotice == "Updated 2 issues in Linear")
+            let count = linear.requestCount
+            await gate.open()
+            await settle()
+            #expect(linear.requestCount == count && model.session.title == title)
+            #expect(model.linearNotice == "Updated 2 issues in Linear" && !model.isUpdatingLinear)
+        }
+    }
+
+    /// #3
+    @Test func anOutdatedCommentIsMentioned() async throws {
+        let linear = FakeLinear(["VID-3993": .init(description: marker("session-s-a"))], failing: "commentCreate")
+        try await withReview(["VID-3993"], in: linear) { model, _, store in
+            var pin = model.session.pins[0]
+            pin.consoleErrors = ["TypeError"]
+            try await store.updatePin(pin, sessionID: model.session.id)
+            model.binding(pin.id, \.consoleErrors, default: []).wrappedValue = pin.consoleErrors
+            #expect(await model.finishEditing())
+            model.rewriteAll()
+            await waitUntil { model.linearNotice != nil }
+            #expect(model.linearNotice == "Rewritten — updated VID-3993, but couldn’t update its context comment: Linear is down")
+            #expect(model.canUpdateLinear)
+            await model.updateInLinear().value
+            #expect(model.errorMessage == "Updated VID-3993, but couldn’t update its context comment: Linear is down")
+            #expect(model.linearNotice == nil)
         }
     }
 
