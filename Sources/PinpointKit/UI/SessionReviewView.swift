@@ -116,8 +116,17 @@ public final class SessionReviewModel: ObservableObject {
     @Published private(set) var polishQueue: [PolishRequest] = []
     /// The highlight last asked for by hand that couldn't be polished.
     @Published private(set) var failedPolishID: PinItem.ID?
-    /// The cloud service chosen in Settings, for rewrites the user asks for. Nil rewrites on this Mac.
-    @Published var writer: CloudTicketSynthesizer?
+    /// The cloud service chosen in Settings, for rewrites the user asks for. Nil rewrites on this Mac. Rewrites under way
+    /// follow: one by another service stops, and one with screenshots starts over once those aren't wanted any more.
+    @Published var writer: CloudTicketSynthesizer? {
+        didSet {
+            if let synthesis, synthesis.writer.provider != writer?.provider { cancelSynthesis() }
+            withdrawPolish { $0.writer != nil && $0.writer?.provider != writer?.provider }
+            guard let writer, !writer.sendsScreenshots else { return }
+            restartSynthesis(with: writer)
+            restartPolish(with: writer) { _ in true }
+        }
+    }
     /// Why the chosen service couldn't rewrite what the user sees. Set once that is final.
     @Published private(set) var rewriteNotice: String?
     /// The highlight `rewriteNotice` is about. Nil when it is about the session.
@@ -132,7 +141,7 @@ public final class SessionReviewModel: ObservableObject {
     /// A rewrite of the whole session under way. Whatever changes a highlight takes it out, as with `polishQueue`.
     private struct Synthesis {
         var pinIDs: Set<PinItem.ID>
-        let writer: CloudTicketSynthesizer
+        var writer: CloudTicketSynthesizer
         let isManual: Bool
         var includesSessionText = true
     }
@@ -262,7 +271,10 @@ public final class SessionReviewModel: ObservableObject {
         let titleSource = session.titleSource
         session.pins[index] = pin
         if session.titleSource != titleSource { dropGeneratedText() }
-        if original.isSelectedForExport, !pin.isSelectedForExport, pin.annotatedImagePath != nil { restartSynthesis() }
+        if original.isSelectedForExport, !pin.isSelectedForExport, pin.annotatedImagePath != nil {
+            restartSynthesis()
+            restartPolish { $0.pinID == id }
+        }
         unsavedPinIDs.insert(id)
         scheduleSave()
     }
@@ -468,11 +480,23 @@ public final class SessionReviewModel: ObservableObject {
         self.session = session
     }
 
-    /// Asks again without the screenshot of a highlight that was just unchecked, which may not have been sent yet.
-    private func restartSynthesis() {
-        guard let synthesis, synthesis.writer.provider.seesScreenshots else { return }
+    /// Asks again without what may no longer be shown, which may not have been sent yet: the screenshot of a highlight
+    /// that was just unchecked, or with a new `writer`, all of them.
+    private func restartSynthesis(with writer: CloudTicketSynthesizer? = nil) {
+        guard let current = synthesis?.writer, current.sendsScreenshots else { return }
+        let writer = writer ?? current
+        synthesis?.writer = writer
         synthesizing?.cancel()
-        synthesizing = Task { await synthesize(with: synthesis.writer) }
+        synthesizing = Task { await synthesize(with: writer) }
+    }
+
+    /// As `restartSynthesis`, for highlights the user asked about one by one. They keep their place in the queue.
+    private func restartPolish(with writer: CloudTicketSynthesizer? = nil, where isAffected: (PolishRequest) -> Bool) {
+        for (position, request) in polishQueue.enumerated() where request.writer?.sendsScreenshots == true && isAffected(request) {
+            // A new request, so whatever the old one still returns doesn't count.
+            polishQueue[position] = PolishRequest(pinID: request.pinID, isManual: request.isManual, writer: writer ?? request.writer)
+            rewrites[request.id]?.cancel()
+        }
     }
 
     private func cancelSynthesis() {

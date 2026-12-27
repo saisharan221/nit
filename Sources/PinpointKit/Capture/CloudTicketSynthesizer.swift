@@ -6,8 +6,8 @@ extension WritingProvider {
     var seesScreenshots: Bool { self == .openai || self == .anthropic }
 
     /// What leaves this Mac, for Settings.
-    var privacyCaption: String {
-        seesScreenshots
+    func privacyCaption(includingScreenshots: Bool) -> String {
+        seesScreenshots && includingScreenshots
             ? "Sends redacted transcript text, page details, and annotated screenshots — never audio."
             : "Sends redacted transcript text and page details — never audio or screenshots."
     }
@@ -64,7 +64,8 @@ struct WholeSessionSynthesisInput: Equatable, Sendable {
     let speech: String
     /// The numbers of the highlights in `prompt`, the only ones an answer can be about.
     let highlightIndexes: Set<Int>
-    /// What a service that can see may look at: only the highlight asked about, or else the first ones checked for export.
+    /// What a service that can see may look at: only the highlight asked about, or else the first ones. Never one that
+    /// isn't checked for export.
     let screenshots: [Screenshot]
 
     /// - Parameter pinID: The highlight the user asked to have rewritten, which goes along whatever else has to be left
@@ -103,7 +104,7 @@ struct WholeSessionSynthesisInput: Equatable, Sendable {
             room -= highlights[position].count + 2
         }
         highlightIndexes = Set(included.map { session.pins[$0].index })
-        let shown = included.sorted().map { session.pins[$0] }.filter { pinID == nil ? $0.isSelectedForExport : $0.id == pinID }
+        let shown = included.sorted().map { session.pins[$0] }.filter { $0.isSelectedForExport && (pinID == nil || $0.id == pinID) }
         screenshots = Array(shown.compactMap { pin in
             pin.annotatedImagePath.map { Screenshot(index: pin.index, path: $0) }
         }.prefix(Self.screenshotLimit))
@@ -127,6 +128,8 @@ extension WholeSessionSynthesisInput.Screenshot {
     static let maxPixelSize = 1024
     /// For tests: called whenever one is about to be read.
     @TaskLocal static var onLoad: (@Sendable () -> Void)?
+    /// For tests: called with the highlight's number while its copy is being made, which waits for this to return.
+    @TaskLocal static var onEncode: (@Sendable (Int) -> Void)?
 
     /// A small copy. Nil if the file is missing, leads elsewhere or isn't an image.
     func jpeg(in directory: URL) -> Data? {
@@ -140,6 +143,7 @@ extension WholeSessionSynthesisInput.Screenshot {
                       kCGImageSourceThumbnailMaxPixelSize: Self.maxPixelSize,
                   ] as CFDictionary)
             else { return nil }
+            Self.onEncode?(index)
             return try? ScreenCapturer.jpegData(from: image, maxWidth: image.width, quality: 0.72)
         }
     }
@@ -158,6 +162,8 @@ struct SessionSynthesis: Equatable, Sendable {
 struct CloudTicketSynthesizer: Sendable {
     let api: CloudAPI
     let provider: WritingProvider
+    /// Only if the service can see them and the user agreed.
+    let sendsScreenshots: Bool
     /// An old key in the Keychain can block on a prompt, so this is only read off the main actor.
     private let readKey: @Sendable (CloudAPI) -> KeychainRead
     private let session: URLSession
@@ -165,12 +171,14 @@ struct CloudTicketSynthesizer: Sendable {
     /// Nil for `.appleOnDevice`.
     init?(
         _ provider: WritingProvider,
+        sendsScreenshots: Bool,
         readKey: @escaping @Sendable (CloudAPI) -> KeychainRead,
         session: URLSession = CloudSpeechClient.ephemeralSession
     ) {
         guard let api = provider.cloudAPI else { return nil }
         self.api = api
         self.provider = provider
+        self.sendsScreenshots = sendsScreenshots && provider.seesScreenshots
         self.readKey = readKey
         self.session = session
     }
@@ -192,7 +200,7 @@ struct CloudTicketSynthesizer: Sendable {
         // The Keychain may have waited for the user for minutes.
         try Task.checkCancellation()
         var images: [(index: Int, jpeg: Data)] = []
-        for screenshot in provider.seesScreenshots ? input.screenshots : [] {
+        for screenshot in sendsScreenshots ? input.screenshots : [] {
             try Task.checkCancellation()
             if let jpeg = screenshot.jpeg(in: directory) { images.append((screenshot.index, jpeg)) }
         }

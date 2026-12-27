@@ -11,9 +11,8 @@ public struct SettingsStore {
 
     public func load() -> PinpointSettings {
         guard let stored = defaults.dictionary(forKey: Self.key),
-              let base = try? Self.dictionary(from: PinpointSettings()),
-              // Overlaying on defaults keeps saved values when a later version adds settings.
-              let data = try? JSONSerialization.data(withJSONObject: base.merging(stored) { $1 }),
+              // Decoding fills in what is missing. It has to see that, since one default depends on the other settings.
+              let data = try? JSONSerialization.data(withJSONObject: stored),
               let settings = try? JSONDecoder().decode(PinpointSettings.self, from: data)
         else { return PinpointSettings() }
         return settings

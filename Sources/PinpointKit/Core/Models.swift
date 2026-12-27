@@ -936,6 +936,8 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
     public var transcriptionProvider = TranscriptionProvider.local
     /// What turns those words into tickets.
     public var writingProvider = WritingProvider.appleOnDevice
+    /// Whether OpenAI and Anthropic, which can look at them, also get the highlights' annotated screenshots.
+    public var sendScreenshotsToCloudLLM = true
     /// The user picked Apple for that themselves, so a key for speech doesn't change it.
     public var keepsWritingOnDevice = false
     public var whisperModel = WhisperModelVariant.accurate
@@ -976,6 +978,9 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         transcriptionProvider = try values.decodeIfPresent(TranscriptionProvider.self, forKey: .transcriptionProvider)
             ?? defaults.transcriptionProvider
         writingProvider = try values.decodeIfPresent(WritingProvider.self, forKey: .writingProvider) ?? defaults.writingProvider
+        // Whoever chose one of these services before it was sent screenshots only agreed to text.
+        sendScreenshotsToCloudLLM = try values.decodeIfPresent(Bool.self, forKey: .sendScreenshotsToCloudLLM)
+            ?? !writingProvider.seesScreenshots
         keepsWritingOnDevice = try values.decodeIfPresent(Bool.self, forKey: .keepsWritingOnDevice)
             ?? defaults.keepsWritingOnDevice
         whisperModel = try values.decodeIfPresent(WhisperModelVariant.self, forKey: .whisperModel) ?? defaults.whisperModel
@@ -996,6 +1001,14 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         case .groq: .groq
         case .openai: .openai
         }
+    }
+
+    /// Said next to an OpenAI speech key, which writes the tickets too unless the user chose otherwise.
+    var speechKeyNote: String? {
+        guard transcriptionProvider == .openai,
+              writingProvider == .openai || (suggestedWritingProvider == .openai && !keepsWritingOnDevice)
+        else { return nil }
+        return "OpenAI also writes ticket summaries, \(sendScreenshotsToCloudLLM ? "with annotated" : "without") screenshots."
     }
 
     /// The user's own choice, which `useSpeechServiceForWriting` respects from then on.

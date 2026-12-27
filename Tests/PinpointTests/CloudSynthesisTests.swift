@@ -109,7 +109,7 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
 
     private func synthesizer(_ provider: WritingProvider, key: String?) throws -> CloudTicketSynthesizer {
         let service = CloudTicketSynthesizer(
-            provider, readKey: { _ in key.map(KeychainRead.found) ?? .missing }, session: StubbedServer.session
+            provider, sendsScreenshots: true, readKey: { _ in key.map(KeychainRead.found) ?? .missing }, session: StubbedServer.session
         )
         return try #require(service)
     }
@@ -149,7 +149,7 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
     }
 
     @Test func appleHasNoCloudService() {
-        #expect(CloudTicketSynthesizer(.appleOnDevice, readKey: { _ in .missing }) == nil)
+        #expect(CloudTicketSynthesizer(.appleOnDevice, sendsScreenshots: true, readKey: { _ in .missing }) == nil)
     }
 
     @Test(arguments: [
@@ -409,7 +409,8 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
 
     /// The numbers and shades of the highlights shown, and the whole request.
     private func send(
-        _ session: QASession, in directory: URL, about pinID: PinItem.ID? = nil, to provider: WritingProvider = .openai
+        _ session: QASession, in directory: URL, about pinID: PinItem.ID? = nil, to provider: WritingProvider = .openai,
+        sendsScreenshots: Bool = true
     ) async throws -> (images: [String: ShownImage], request: StubbedServer.Request) {
         let key = newKey()
         let requests = Log<StubbedServer.Request>()
@@ -417,7 +418,9 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
             requests.append($0)
             return (200, provider == .anthropic ? anthropic(written()) : chat(written()))
         }
-        let writer = CloudTicketSynthesizer(provider, readKey: { _ in .found(key) }, session: StubbedServer.session)
+        let writer = CloudTicketSynthesizer(
+            provider, sendsScreenshots: sendsScreenshots, readKey: { _ in .found(key) }, session: StubbedServer.session
+        )
         let service = try #require(writer)
         _ = try await service.synthesize(session, in: directory, includingNoteOf: pinID)
         #expect(requests.values.count == 1)
@@ -435,13 +438,16 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
             let prompt = WholeSessionSynthesisInput(session).prompt
             if provider == .groq {
                 #expect(images.isEmpty && content as? String == prompt && !request.text.contains("base64"))
-                #expect(provider.privacyCaption.hasSuffix("never audio or screenshots."))
+                #expect(provider.privacyCaption(includingScreenshots: true).hasSuffix("never audio or screenshots."))
             } else {
                 let parts = try #require(content as? [[String: Any]])
                 #expect(parts.first as? [String: String] == ["type": "text", "text": prompt] && parts.count == 5)
                 #expect(images.keys.sorted() == [label(1), label(2)] && images[label(2)]?.gray == 20)
                 #expect(images.values.allSatisfy { $0.width == 1024 && $0.height == 512 })
-                #expect(provider.privacyCaption.contains("annotated screenshots — never audio."))
+                #expect(provider.privacyCaption(includingScreenshots: true).contains("annotated screenshots — never audio."))
+                let (none, textOnly) = try await send(session, in: directory, to: provider, sendsScreenshots: false)
+                #expect(none.isEmpty && !textOnly.text.contains("base64"))
+                #expect(provider.privacyCaption(includingScreenshots: false).hasSuffix("never audio or screenshots."))
             }
         }
     }
@@ -465,12 +471,14 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
         }
     }
 
-    @Test(arguments: [0, 1, 8])
+    @Test(arguments: [0, 8])
     func aHighlightAskedAboutIsShownAlone(position: Int) async throws {
         try await withScreenshots(9) { session, directory in
             session.pins[1].isSelectedForExport = false
             let images = try await send(session, in: directory, about: session.pins[position].id, to: .anthropic).images
             #expect(images.mapValues(\.gray) == [label(position + 1): (position + 1) * 10])
+            let unchecked = try await send(session, in: directory, about: session.pins[1].id, to: .anthropic)
+            #expect(unchecked.images.isEmpty && unchecked.request.text.contains("Highlight #2 at"))
             // Without one of its own, no other stands in.
             session.pins[position].annotatedImagePath = nil
             let none = try await send(session, in: directory, about: session.pins[position].id).images
@@ -512,7 +520,7 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
                 requests.append(true)
                 return (200, chat(written()))
             }
-            let writer = CloudTicketSynthesizer(.openai, readKey: { _ in held.read(key) }, session: StubbedServer.session)
+            let writer = CloudTicketSynthesizer(.openai, sendsScreenshots: true, readKey: { _ in held.read(key) }, session: StubbedServer.session)
             let service = try #require(writer)
             let work = WholeSessionSynthesisInput.Screenshot.$onLoad.withValue({ loads.append(Thread.isMainThread) }) {
                 Task { @MainActor [session] in try await service.synthesize(session, in: directory) }
@@ -524,6 +532,40 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
             #expect(loads.values == (isCancelled ? [] : [false, false]))
             #expect(requests.values.count == (isCancelled ? 0 : 1))
             if isCancelled { #expect(throws: CancellationError.self) { _ = try result.get() } }
+        }
+    }
+}
+
+extension ScreenshotTests {
+    /// Cancelled while a copy is being made, which itself can't be interrupted.
+    @Test(arguments: [1, 3])
+    func nothingIsSentOnceCancelledWhileAScreenshotIsEncoded(heldIndex: Int) async throws {
+        try await withScreenshots(3) { session, directory in
+            let (key, held) = (newKey(), HeldKey())
+            let (requests, encoded) = (Log<Bool>(), Log<Int>())
+            StubbedServer.answer(key) { _ in
+                requests.append(true)
+                return (200, chat(written()))
+            }
+            let writer = CloudTicketSynthesizer(
+                .openai, sendsScreenshots: true, readKey: { _ in .found(key) }, session: StubbedServer.session
+            )
+            let service = try #require(writer)
+            let hook: @Sendable (Int) -> Void = { index in
+                encoded.append(index)
+                if index == heldIndex { _ = held.read("") }
+            }
+            let work = WholeSessionSynthesisInput.Screenshot.$onEncode.withValue(hook) {
+                Task { @MainActor [session] in try await service.synthesize(session, in: directory) }
+            }
+            await waitUntil { held.isAsked }
+            #expect(held.isAsked && !held.hasAnswered)
+            work.cancel()
+            held.release()
+            let result = await work.result
+            await settle()
+            #expect(throws: CancellationError.self) { _ = try result.get() }
+            #expect(encoded.values == Array(1...heldIndex) && requests.values.isEmpty)
         }
     }
 }
@@ -579,6 +621,68 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
         settings.chooseWritingProvider(.anthropic)
         settings.useSpeechServiceForWriting(keyAccount: "groq-api-key")
         #expect(settings.writingProvider == .anthropic && !settings.keepsWritingOnDevice)
+    }
+
+    /// Whoever chose the service while it only got text never agreed to more.
+    @Test(arguments: [
+        ("openai", false), ("anthropic", false), ("groq", true), ("appleOnDevice", true), (nil, true),
+    ] as [(String?, Bool)])
+    func screenshotsAreOffForThoseWhoAgreedToText(provider: String?, sends: Bool) throws {
+        let name = "pinpoint.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = SettingsStore(defaults: defaults)
+        #expect(store.load().sendScreenshotsToCloudLLM && PinpointSettings().sendScreenshotsToCloudLLM)
+
+        var old = ["linearTeamKey": "VID"]
+        old["writingProvider"] = provider
+        let decoded = try JSONDecoder().decode(PinpointSettings.self, from: JSONEncoder().encode(old))
+        // As the app itself reads them.
+        defaults.set(old, forKey: "pinpoint.settings")
+        var settings = store.load()
+        #expect(decoded == settings && settings.linearTeamKey == "VID" && settings.maxKeyframeWidth == 1280)
+        #expect(settings.writingProvider.rawValue == provider ?? "appleOnDevice" && settings.sendScreenshotsToCloudLLM == sends)
+
+        // Saving something else doesn't turn it on, and the user's own choice stays.
+        try store.save(settings)
+        #expect(store.load().sendScreenshotsToCloudLLM == sends)
+        settings.sendScreenshotsToCloudLLM.toggle()
+        try store.save(settings)
+        #expect(store.load().sendScreenshotsToCloudLLM == !sends)
+    }
+
+    @Test func anOpenAISpeechKeySaysThatItAlsoWritesTickets() {
+        var settings = PinpointSettings()
+        #expect(settings.speechKeyNote == nil)
+        settings.transcriptionProvider = .openai
+        #expect(settings.speechKeyNote?.hasSuffix("with annotated screenshots.") == true)
+        settings.useSpeechServiceForWriting(keyAccount: "openai-api-key")
+        settings.sendScreenshotsToCloudLLM = false
+        #expect(settings.speechKeyNote?.hasSuffix("without screenshots.") == true)
+        settings.chooseWritingProvider(.appleOnDevice)
+        #expect(settings.speechKeyNote == nil)
+        settings.chooseWritingProvider(.anthropic)
+        #expect(settings.speechKeyNote == nil)
+    }
+
+    /// Without any window, as when Settings is closed right after clicking Save.
+    @MainActor
+    @Test(arguments: ["save", "blank", "other service", "chose Apple"])
+    func savingASpeechKeyPicksTheServiceWithoutAWindow(how: String) async throws {
+        let configure = { (settings: inout PinpointSettings) in
+            settings.transcriptionProvider = how == "other service" ? .groq : .openai
+            if how == "chose Apple" { settings.chooseWritingProvider(.appleOnDevice) }
+        }
+        try await withController(SessionEnvironment(), configure: configure) { controller, store, _ in
+            let before = controller.settingsStore.load()
+            let api = try #require(TranscriptionProvider.openai.cloudAPI)
+            try await controller.saveCloudKey(how == "blank" ? " " : "sk-speech", for: api)
+            var expected = before
+            if how == "save" { expected.writingProvider = .openai }
+            #expect(controller.settingsStore.load() == expected && controller.errorMessage == nil)
+            let saved = CredentialsStore(baseURL: store.baseURL).read(api.keyAccount)
+            #expect(saved == (how == "blank" ? .missing : .found("sk-speech")))
+        }
     }
 
     @Test func isAppleUnlessChosenAndNeverHoldsAKey() throws {
@@ -937,7 +1041,121 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
         }
     }
 
+    private func settings(
+        for controller: SessionController, _ provider: WritingProvider, sendsScreenshots: Bool = true
+    ) -> PinpointSettings {
+        var settings = controller.settingsStore.load()
+        settings.writingProvider = provider
+        settings.sendScreenshotsToCloudLLM = sendsScreenshots
+        return settings
+    }
+
+    /// Unchecked before asking, or while the rewrite is still waiting for the key.
+    @Test(arguments: [true, false])
+    func rewritingAnUncheckedHighlightShowsNoScreenshot(isUncheckedBefore: Bool) async throws {
+        let held = HeldKey()
+        try await withReview(held: held, screenshots: [png(gray: 40), png(gray: 80)]) { model, _, _ in
+            let id = model.session.pins[0].id
+            @MainActor func uncheck() { model.binding(id, \.isSelectedForExport, default: true).wrappedValue = false }
+            if isUncheckedBefore { uncheck() }
+            model.polish(id)
+            await waitUntil { held.isAsked }
+            if !isUncheckedBefore { uncheck() }
+            #expect(model.isPolishing(id))
+            held.release()
+            held.release()
+            await waitUntil { !model.isRewriting }
+            await settle()
+            let counts = try shownImages(requests.values).map(\.count)
+            #expect(counts == [0])
+            #expect(model.session.pins[0].note == "Clicking Export has no effect." && model.rewriteNotice == nil)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func turningScreenshotsOffStartsAPendingRewriteOverWithoutThem(isWholeSession: Bool) async throws {
+        let held = HeldKey()
+        try await withReview(held: held, screenshots: [png(gray: 40), png(gray: 80)]) { model, controller, _ in
+            if isWholeSession { model.rewriteAll() } else { model.polish(model.session.pins[0].id) }
+            await waitUntil { held.isAsked }
+            try controller.applySettings(settings(for: controller, .anthropic, sendsScreenshots: false))
+            #expect(model.isRewriting)
+            held.release()
+            held.release()
+            await waitUntil { !model.isRewriting }
+            await settle()
+            let counts = try shownImages(requests.values).map(\.count)
+            #expect(counts == [0])
+            #expect(model.session.pins[0].note == "Clicking Export has no effect.")
+        }
+    }
+
+    /// A service sees them on its own only if the user wanted that when recording and still does.
+    @Test(arguments: [(true, true, 1), (false, true, 0), (true, false, 0)])
+    func screenshotsNeedConsentThenAndNow(before: Bool, after: Bool, shown: Int) async throws {
+        let key = newKey()
+        StubbedServer.answer(key) { [requests] in
+            requests.append($0)
+            return (200, anthropic(written()))
+        }
+        var environment = SessionEnvironment(hasScreenRecording: true, polisher: FakePolisher())
+        environment.cloudKey = { _ in .found(key) }
+        environment.cloudSession = StubbedServer.session
+        let configure = { (settings: inout PinpointSettings) in
+            settings.structureTicketsOnDevice = true
+            settings.writingProvider = .anthropic
+            settings.sendScreenshotsToCloudLLM = before
+        }
+        try await withController(environment, configure: configure) { controller, store, _ in
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            let id = try #require(await store.listSessions().first?.id)
+            let segment = TranscriptSegment(offsetSeconds: 0, text: "Export does nothing.")
+            try await store.addTranscriptSegment(segment, sessionID: id)
+            let pin = dictatedPin(segment.text, from: [segment.id])
+            try await store.addPin(pin, annotatedPNG: png(gray: 40), croppedPNG: nil, sessionID: id)
+            controller.cutOffCapture()
+            try controller.applySettings(settings(for: controller, .anthropic, sendsScreenshots: after))
+            await controller.finishSession()
+            let model = SessionReviewModel(
+                session: try await store.loadSession(id: id), directory: store.directory(for: id), totalBytes: 0, groupIssues: false,
+                actions: controller.reviewActions(for: id), polisher: FakePolisher()
+            )
+            controller.review.model = model
+            controller.polishReview(of: id)
+            await waitUntil { !model.isRewriting }
+            let counts = try shownImages(requests.values).map(\.count)
+            #expect(counts == [shown])
+            await controller.prepareToQuit()
+        }
+    }
+
     // MARK: What never leaves this Mac
+
+    /// What the user asked one service for is never sent once they switched to another.
+    @Test(arguments: [WritingProvider.appleOnDevice, .openai], ["all", "one", "queued"])
+    func switchingServicesStopsWhatWasAskedForByHand(provider: WritingProvider, how: String) async throws {
+        let held = HeldKey()
+        try await withReview(held: held) { model, controller, _ in
+            let pins = model.session.pins
+            if how == "all" { model.rewriteAll() } else { model.polish(pins[0].id) }
+            if how == "queued" { model.polish(pins[1].id) }
+            await waitUntil { held.isAsked }
+            // Any other setting leaves it alone.
+            var unrelated = settings(for: controller, .anthropic)
+            unrelated.groupLinearIssues.toggle()
+            try controller.applySettings(unrelated)
+            #expect(model.isRewriting)
+            try controller.applySettings(settings(for: controller, provider))
+            #expect(!model.isRewriting)
+            held.release()
+            held.release()
+            await waitUntil { held.hasAnswered }
+            await settle()
+            #expect(held.hasAnswered && requests.values.isEmpty)
+            #expect(model.session.pins == pins && model.rewriteNotice == nil)
+        }
+    }
 
     @Test(arguments: ["edit", "remove", "copy", "copy one", "ship", "delete highlight", "delete session", "switch", "remove component", "remove voice"], [true, false])
     func nothingIsSentOnceCancelledDuringTheKeychainRead(action: String, isWholeSession: Bool) async throws {
@@ -1259,7 +1477,7 @@ private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String
 
     @Test func aFailedRewriteOfOneHighlightSaysWhoDidIt() async throws {
         try await withReview { model, _, _ in
-            model.writer = CloudTicketSynthesizer(.openai, readKey: { _ in .missing }, session: StubbedServer.session)
+            model.writer = CloudTicketSynthesizer(.openai, sendsScreenshots: true, readKey: { _ in .missing }, session: StubbedServer.session)
             let id = model.session.pins[0].id
             model.polish(id)
             await waitUntil { !model.isRewriting }

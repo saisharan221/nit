@@ -11,13 +11,16 @@ final class FakeKeychain: @unchecked Sendable {
     private var readCount = 0
     private let deniesReads: Bool
     private let deniesDeletes: Bool
+    /// The Keychain fails when asked whether there is a key.
+    private let deniesStatus: Bool
     /// Runs while macOS would be asking the user.
     var whileAsking: (@Sendable () -> Void)?
 
-    init(_ stored: [String: String] = [:], deniesReads: Bool = false, deniesDeletes: Bool = false) {
+    init(_ stored: [String: String] = [:], deniesReads: Bool = false, deniesDeletes: Bool = false, deniesStatus: Bool = false) {
         self.stored = stored
         self.deniesReads = deniesReads
         self.deniesDeletes = deniesDeletes
+        self.deniesStatus = deniesStatus
     }
 
     /// How often macOS might have shown a prompt.
@@ -26,7 +29,7 @@ final class FakeKeychain: @unchecked Sendable {
 
     var legacy: LegacyKeychain {
         LegacyKeychain(
-            status: { account in self.lock.withLock { self.stored[account] == nil ? .none : .saved } },
+            status: { account in self.lock.withLock { self.deniesStatus ? .denied : self.stored[account] == nil ? .none : .saved } },
             read: { account in
                 let key = self.lock.withLock {
                     self.readCount += 1
@@ -56,9 +59,10 @@ private func permissions(_ url: URL) -> Int? {
     (try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? Int
 }
 
+/// The keys, without the list of accounts that never look in the Keychain again.
 private func contents(_ base: URL) -> [String: String]? {
     guard let data = try? Data(contentsOf: base.appending(path: "credentials.json")) else { return nil }
-    return try? JSONDecoder().decode([String: String].self, from: data)
+    return try? JSONDecoder().decode([String: String].self, from: data).filter { $0.key != CredentialsStore.managedEntry }
 }
 
 private func files(in base: URL) -> [String]? { try? FileManager.default.contentsOfDirectory(atPath: base.path) }
@@ -214,8 +218,55 @@ private func files(in base: URL) -> [String]? { try? FileManager.default.content
         try withKeys(FakeKeychain(["a": "old"], deniesDeletes: true)) { keys, _ in
             try keys.saveKey("new", account: "a")
             #expect(keys.readKey(account: "a") == .found("new"))
-            // It would still be used, so clearing doesn't claim to have worked.
+            // It is still in the Keychain, and the user should know.
             #expect(throws: PinpointError.credentialsFailed("No")) { try keys.deleteKey(account: "a") }
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func anOldKeyThatCannotBeRemovedNeverComesBack(isReplacedFirst: Bool) throws {
+        let old = FakeKeychain(["a": "old", "b": "other"], deniesDeletes: true)
+        try withKeys(old) { keys, base in
+            if isReplacedFirst { try keys.saveKey("new", account: "a") }
+            #expect(throws: PinpointError.self) { try keys.deleteKey(account: "a") }
+            // Also after Pinpoint was opened again.
+            let reopened = KeychainHelper(credentials: CredentialsStore(baseURL: base), legacy: old.legacy)
+            for keys in [keys, reopened] {
+                #expect(keys.readKey(account: "a") == .missing && keys.status(account: "a").source == .none)
+            }
+            #expect(old.accounts == ["a", "b"] && old.reads == 0)
+            // Another account's is still found, and saving again works as ever.
+            #expect(keys.readKey(account: "b") == .found("other"))
+            try keys.saveKey("newer", account: "a")
+            #expect(keys.readKey(account: "a") == .found("newer") && contents(base) == ["a": "newer", "b": "other"])
+        }
+    }
+
+    /// Saved by the version before the list existed.
+    @Test func aPlainFileStillLooksInTheKeychainForWhatItLacks() throws {
+        let old = FakeKeychain(["b": "old"])
+        try withKeys(old) { keys, base in
+            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+            try Data(#"{"a":"one"}"#.utf8).write(to: base.appending(path: "credentials.json"))
+            #expect(keys.readKey(account: "a") == .found("one") && keys.status(account: "b").source == .saved)
+            #expect(keys.readKey(account: "b") == .found("old") && old.accounts.isEmpty)
+            #expect(contents(base) == ["a": "one", "b": "old"])
+        }
+    }
+
+    @Test(arguments: ["disk", "status"])
+    func anOldKeyIsOnlyDeletedOnceItsReplacementIsOnDisk(failure: String) throws {
+        let old = FakeKeychain(["a": "old"], deniesStatus: failure == "status")
+        try withKeys(old) { keys, base in
+            let staging = base.appending(path: CredentialsStore.stagingName)
+            // Nothing can be written while a folder is in the way.
+            if failure == "disk" { try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true) }
+            #expect(keys.readKey(account: "a") == .found("old"))
+            #expect(old.accounts == ["a"] && contents(base) == nil)
+            guard failure == "disk" else { return #expect(keys.status(account: "a").source == .denied) }
+            // It moves once that is possible again.
+            try FileManager.default.removeItem(at: staging)
+            #expect(keys.readKey(account: "a") == .found("old") && old.accounts.isEmpty && contents(base) == ["a": "old"])
         }
     }
 
@@ -256,7 +307,13 @@ private func files(in base: URL) -> [String]? { try? FileManager.default.content
             let resolution = keys.resolveLinearAPIKey(environment: [account: "lin_api_other_account"])
             #expect(resolution == .denied && resolution.key == nil && resolution.source == .denied)
         }
-        #expect(LegacyKeychain.deniedStatuses == [errSecAuthFailed, errSecUserCanceled, errSecInteractionNotAllowed])
+    }
+
+    @Test func onlyNotFoundMeansThatThereIsNoKey() {
+        #expect(LegacyKeychain.source(for: errSecItemNotFound) == .none && LegacyKeychain.source(for: errSecSuccess) == .saved)
+        for status in [errSecAuthFailed, errSecUserCanceled, errSecInteractionNotAllowed, errSecNotAvailable, errSecIO, errSecInternalError] {
+            #expect(LegacyKeychain.source(for: status) == .denied)
+        }
     }
 
     @Test func statusShowsOnlyTheEndOfALongKey() {

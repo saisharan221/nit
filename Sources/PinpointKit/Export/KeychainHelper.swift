@@ -65,7 +65,8 @@ struct KeychainHelper: Sendable {
         switch credentials.read(account) {
         case .found: APIKeyStatus(source: .saved)
         case .denied: APIKeyStatus(source: .denied)
-        case .missing: APIKeyStatus(source: legacy.status(account))
+        case .missing: APIKeyStatus(source: .none)
+        case nil: APIKeyStatus(source: legacy.status(account))
         }
     }
 
@@ -78,24 +79,30 @@ struct KeychainHelper: Sendable {
 
     /// The Keychain can block on a prompt, once per key that is still in there; call off the main actor.
     func readKey(account: String) -> KeychainRead {
-        let saved = credentials.read(account)
-        guard saved == .missing else { return saved }
+        if let saved = credentials.read(account) { return saved }
         let old = legacy.read(account)
         if case .found(let key) = old { return migrate(key, account) }
         // Someone else may have moved it between the two looks.
-        let moved = credentials.read(account)
-        return moved == .missing ? old : moved
+        return credentials.read(account) ?? old
     }
 
-    /// macOS may have waited for the user for minutes, so a key saved or cleared meanwhile wins.
+    /// macOS may have waited for the user for minutes, so a key saved or cleared meanwhile wins. The old one is deleted
+    /// only once the file that replaces it is on disk. Until then it stays, and moves another time.
     private func migrate(_ key: String, _ account: String) -> KeychainRead {
-        let moved = try? credentials.update { keys -> KeychainRead in
-            if let newer = keys[account].flatMap(Self.trimmed) { return .found(newer) }
-            guard legacy.status(account) != .none else { return .missing }
-            keys[account] = key
-            return .found(key)
+        var isReplaced = false
+        let moved = try? credentials.update { contents -> KeychainRead in
+            if contents[account] == nil, !contents.managed.contains(account) {
+                switch legacy.status(account) {
+                case .none: return .missing
+                case .saved: contents[account] = key
+                // The Keychain has a problem, so nothing in it is touched.
+                case .denied, .environment: return .found(key)
+                }
+            }
+            isReplaced = true
+            return contents[account].map(KeychainRead.found) ?? .missing
         } afterwards: {
-            try? legacy.delete(account)
+            if isReplaced { try? legacy.delete(account) }
         }
         return moved ?? .found(key)
     }
@@ -106,7 +113,7 @@ struct KeychainHelper: Sendable {
         try credentials.update { $0[account] = key } afterwards: { try? legacy.delete(account) }
     }
 
-    /// Succeeds when there is nothing to delete. Throws if one stays in the Keychain, since it would still be used.
+    /// Succeeds when there is nothing to delete. Throws if one stays in the Keychain, even though it isn't used any more.
     func deleteKey(account: String) throws {
         var leftover: (any Error)?
         func deleteOld() { do { try legacy.delete(account) } catch { leftover = error } }
@@ -149,9 +156,7 @@ struct LegacyKeychain: Sendable {
     static let service = "com.videntic.pinpoint"
     static let login = LegacyKeychain(
         status: { account in
-            let status = SecItemCopyMatching(statusQuery(account: account) as CFDictionary, nil)
-            if deniedStatuses.contains(status) { return .denied }
-            return status == errSecSuccess ? .saved : .none
+            source(for: SecItemCopyMatching(statusQuery(account: account) as CFDictionary, nil))
         },
         read: { account in
             var query = itemQuery(account)
@@ -159,7 +164,7 @@ struct LegacyKeychain: Sendable {
             query[kSecMatchLimit as String] = kSecMatchLimitOne
             var result: CFTypeRef?
             let status = SecItemCopyMatching(query as CFDictionary, &result)
-            if deniedStatuses.contains(status) { return .denied }
+            guard source(for: status) != .denied else { return .denied }
             guard status == errSecSuccess, let data = result as? Data,
                   let key = KeychainHelper.trimmed(String(data: data, encoding: .utf8))
             else { return .missing }
@@ -174,7 +179,14 @@ struct LegacyKeychain: Sendable {
         }
     )
 
-    static let deniedStatuses: Set = [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled]
+    /// Only one answer means that there is no key. Any other failure leaves open whether there is one.
+    static func source(for status: OSStatus) -> KeySource {
+        switch status {
+        case errSecSuccess: .saved
+        case errSecItemNotFound: .none
+        default: .denied
+        }
+    }
 
     /// Asks only for the item's attributes: asking for the key itself is what makes macOS show a prompt.
     static func statusQuery(account: String) -> [String: Any] {

@@ -9,6 +9,8 @@ public struct SettingsActions {
     public var onClearLinearKey: @MainActor () async throws -> Void
     public var onResolveKeyStatus: @MainActor () async -> APIKeyStatus
     var onSaveCloudKey: @MainActor (String, CloudAPI) async throws -> Void
+    /// Has that service write the tickets too, unless the user chose otherwise.
+    var onSpeechKeyReady: @MainActor (_ account: String) -> Void
     var onResolveCloudKeyStatus: @MainActor (CloudAPI) async -> APIKeyStatus
     /// Outlives the window, so reopening it can't overtake a change still under way.
     let keychain: KeychainAccounts
@@ -19,7 +21,7 @@ public struct SettingsActions {
     /// - Parameters:
     ///   - onSaveSettings: Called on every change; also apply it to whatever is running, hotkeys included.
     ///   - onRecordingShortcut: True while the user is pressing a new shortcut; global hotkeys must be off meanwhile.
-    ///   - onSaveCloudKey: A blank key deletes the saved one.
+    ///   - onSaveCloudKey: A blank key deletes the saved one. Any other also does what `onSpeechKeyReady` does.
     ///   - onPruneSessions: Returns how many sessions were deleted.
     @MainActor
     init(
@@ -30,6 +32,7 @@ public struct SettingsActions {
         onClearLinearKey: @escaping @MainActor () async throws -> Void,
         onResolveKeyStatus: @escaping @MainActor () async -> APIKeyStatus,
         onSaveCloudKey: @escaping @MainActor (String, CloudAPI) async throws -> Void = { _, _ in },
+        onSpeechKeyReady: @escaping @MainActor (_ account: String) -> Void = { _ in },
         onResolveCloudKeyStatus: @escaping @MainActor (CloudAPI) async -> APIKeyStatus = { _ in APIKeyStatus(source: .none) },
         onMeasureDiskUsage: @escaping @MainActor () async -> Int,
         onPruneSessions: @escaping @MainActor (_ cutoff: Date) async throws -> Int,
@@ -42,6 +45,7 @@ public struct SettingsActions {
         self.onClearLinearKey = onClearLinearKey
         self.onResolveKeyStatus = onResolveKeyStatus
         self.onSaveCloudKey = onSaveCloudKey
+        self.onSpeechKeyReady = onSpeechKeyReady
         self.onResolveCloudKeyStatus = onResolveCloudKeyStatus
         self.onMeasureDiskUsage = onMeasureDiskUsage
         self.onPruneSessions = onPruneSessions
@@ -807,14 +811,19 @@ private struct VoiceSettings: View {
             if let api = settings.transcriptionProvider.cloudAPI {
                 CloudKeySettings(
                     api: api, caption: "Audio is sent only when you end a session and deleted right after.",
+                    // Already stored by then; this is what the window shows.
                     onKeySaved: { settings.useSpeechServiceForWriting(keyAccount: api.keyAccount) },
                     revision: $keyRevision, actions: actions, keychain: actions.keychain
                 )
                 .id(api.keyAccount)
+                if let note = settings.speechKeyNote {
+                    RowDivider()
+                    CaptionRow(note)
+                }
                 if let provider = settings.suggestedWritingProvider {
                     RowDivider()
                     SettingsButton("Use \(provider.label) for ticket summaries too", .ghost) { settings.chooseWritingProvider(provider) }
-                        .help("Uses the same key. \(provider.privacyCaption)")
+                        .help("Uses the same key. \(privacyCaption(of: provider))")
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 8)
                 }
@@ -831,11 +840,21 @@ private struct VoiceSettings: View {
             }
             RowDivider()
             polishRow
+            if settings.writingProvider.seesScreenshots {
+                RowDivider()
+                SettingsRow(title: "Include annotated screenshots") {
+                    Toggle("Include annotated screenshots", isOn: $settings.sendScreenshotsToCloudLLM)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+                .help("Only those of highlights checked for export.")
+            }
             if let api = settings.writingProvider.cloudAPI {
                 RowDivider()
                 CloudKeySettings(
                     api: api,
-                    caption: settings.writingProvider.privacyCaption,
+                    caption: privacyCaption(of: settings.writingProvider),
                     // OpenAI and Groq use the key that speech may already have.
                     showsSavedKeyAsReady: settings.writingProvider != .anthropic,
                     revision: $keyRevision, actions: actions, keychain: actions.keychain
@@ -847,9 +866,16 @@ private struct VoiceSettings: View {
             guard let api = provider.cloudAPI else { return }
             Task {
                 let status = await actions.keychain.status(of: api.keyAccount) { await actions.onResolveCloudKeyStatus(api) }
-                if status.source == .saved { settings.useSpeechServiceForWriting(keyAccount: api.keyAccount) }
+                guard status.source == .saved else { return }
+                // The window may be gone by now, and then only the first of these has an effect.
+                actions.onSpeechKeyReady(api.keyAccount)
+                settings.useSpeechServiceForWriting(keyAccount: api.keyAccount)
             }
         }
+    }
+
+    private func privacyCaption(of provider: WritingProvider) -> String {
+        provider.privacyCaption(includingScreenshots: settings.sendScreenshotsToCloudLLM)
     }
 
     @ViewBuilder

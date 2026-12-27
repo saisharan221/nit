@@ -50,7 +50,7 @@ public final class SessionController: ObservableObject {
     public let permissions = PermissionsManager()
 
     private let store: SessionStore
-    private let settingsStore: SettingsStore
+    let settingsStore: SettingsStore
     private let environment: SessionEnvironment
     private let capturer = ScreenCapturer()
     private let tracker = EventTracker()
@@ -71,9 +71,13 @@ public final class SessionController: ObservableObject {
     private var liveSessionID: String?
     /// Who reads what is said in the live session. Changing the setting never sends a recording made before elsewhere.
     private var sessionProvider = TranscriptionProvider.local
-    /// Who writes up each session recorded since Pinpoint opened, or nobody else than this Mac. Fixed when it starts, for
-    /// the same reason.
-    private var writingProviders: [String: WritingProvider] = [:]
+    private struct WritingConsent {
+        let provider: WritingProvider
+        let sendsScreenshots: Bool
+    }
+    /// Who writes up each session recorded since Pinpoint opened, or nobody else than this Mac, and whether they see its
+    /// screenshots. Fixed when it starts, for the same reason.
+    private var writingConsents: [String: WritingConsent] = [:]
     /// Nothing new is written about these.
     private var deletingSessionIDs: Set<String> = []
     private let keychain = KeychainAccounts()
@@ -323,7 +327,10 @@ public final class SessionController: ObservableObject {
             let status = LiveSessionStatus(startedAt: session.startedAt)
             liveSessionID = session.id
             sessionProvider = settings.transcriptionProvider
-            writingProviders[session.id] = settings.structureTicketsOnDevice ? settings.writingProvider : .appleOnDevice
+            writingConsents[session.id] = WritingConsent(
+                provider: settings.structureTicketsOnDevice ? settings.writingProvider : .appleOnDevice,
+                sendsScreenshots: settings.sendScreenshotsToCloudLLM
+            )
             liveSession = status
             sessionGeneration += 1
             userMutedInSession = false
@@ -845,7 +852,7 @@ public final class SessionController: ObservableObject {
             pinShortcut: shortcuts.pinIssue.displayString,
             actions: reviewActions(for: id),
             polisher: environment.polisher,
-            writer: synthesizer(settings.writingProvider),
+            writer: synthesizer(settings.writingProvider, sendsScreenshots: settings.sendScreenshotsToCloudLLM),
             isTranscribing: transcribingSessionIDs.contains(id),
             notice: transcriptionNotices[id]
         )
@@ -857,18 +864,20 @@ public final class SessionController: ObservableObject {
         guard !isQuitting, !transcribingSessionIDs.contains(id), !deletingSessionIDs.contains(id),
               settings.structureTicketsOnDevice, let model = review.model, model.session.id == id
         else { return }
-        model.polishSpokenHighlights(with: automaticProvider(for: id, settings).flatMap(synthesizer))
+        model.polishSpokenHighlights(with: automaticWriter(for: id, settings))
     }
 
     /// A cloud service gets a session on its own only if the user wanted that when recording it and still does. Nil
-    /// leaves it to this Mac.
-    private func automaticProvider(for id: String, _ settings: PinpointSettings) -> WritingProvider? {
-        settings.structureTicketsOnDevice ? writingProviders[id].flatMap { $0 == settings.writingProvider ? $0 : nil } : nil
+    /// leaves it to this Mac. The same goes for its screenshots, without which it gets only text.
+    private func automaticWriter(for id: String, _ settings: PinpointSettings) -> CloudTicketSynthesizer? {
+        guard settings.structureTicketsOnDevice, let consent = writingConsents[id], consent.provider == settings.writingProvider
+        else { return nil }
+        return synthesizer(consent.provider, sendsScreenshots: consent.sendsScreenshots && settings.sendScreenshotsToCloudLLM)
     }
 
     /// Nil for Apple's model.
-    private func synthesizer(_ provider: WritingProvider) -> CloudTicketSynthesizer? {
-        CloudTicketSynthesizer(provider, readKey: cloudKey, session: environment.cloudSession)
+    private func synthesizer(_ provider: WritingProvider, sendsScreenshots: Bool) -> CloudTicketSynthesizer? {
+        CloudTicketSynthesizer(provider, sendsScreenshots: sendsScreenshots, readKey: cloudKey, session: environment.cloudSession)
     }
 
     func reviewActions(for id: String) -> SessionReviewActions {
@@ -1104,9 +1113,8 @@ public final class SessionController: ObservableObject {
                 onResolveKeyStatus: { [keys] in
                     await Task.detached { keys.linearAPIKeyStatus() }.value
                 },
-                onSaveCloudKey: { [keys] key, api in
-                    try await Task.detached { try keys.saveKey(key, account: api.keyAccount) }.value
-                },
+                onSaveCloudKey: { [weak self] in try await self?.saveCloudKey($0, for: $1) },
+                onSpeechKeyReady: { [weak self] in self?.useSpeechServiceForWriting(keyAccount: $0) },
                 onResolveCloudKeyStatus: { [keys] api in
                     await Task.detached { keys.status(account: api.keyAccount) }.value
                 },
@@ -1127,6 +1135,21 @@ public final class SessionController: ObservableObject {
         )
     }
 
+    /// Finishes even if the Settings window is closed meanwhile. A blank key deletes the saved one.
+    func saveCloudKey(_ key: String, for api: CloudAPI) async throws {
+        try await Task.detached { [keys] in try keys.saveKey(key, account: api.keyAccount) }.value
+        if KeychainHelper.trimmed(key) != nil { useSpeechServiceForWriting(keyAccount: api.keyAccount) }
+    }
+
+    /// Starts from what is stored now, since the user may have changed their mind while the key was saved.
+    private func useSpeechServiceForWriting(keyAccount account: String) {
+        let stored = settingsStore.load()
+        var settings = stored
+        settings.useSpeechServiceForWriting(keyAccount: account)
+        guard settings != stored else { return }
+        do { try applySettings(settings) } catch { report(error) }
+    }
+
     /// A shortcut macOS refuses is never saved: the previous ones stay, everything else is kept, and this throws.
     func applySettings(_ settings: PinpointSettings) throws {
         var settings = settings
@@ -1138,10 +1161,10 @@ public final class SessionController: ObservableObject {
         settings.hasCompletedOnboarding = settings.hasCompletedOnboarding || settingsStore.load().hasCompletedOnboarding
         try settingsStore.save(settings)
         if let model = review.model {
-            model.writer = synthesizer(settings.writingProvider)
-            if automaticProvider(for: model.session.id, settings) == nil, model.cancelAutomaticSynthesis() {
-                polishReview(of: model.session.id)
-            }
+            let isAutomaticOver = automaticWriter(for: model.session.id, settings) == nil && model.cancelAutomaticSynthesis()
+            // Stops what the user asked another service for, too.
+            model.writer = synthesizer(settings.writingProvider, sendsScreenshots: settings.sendScreenshotsToCloudLLM)
+            if isAutomaticOver { polishReview(of: model.session.id) }
         }
         whisperModel.select(settings.whisperModel)
         if settings.transcriptionProvider != .local { whisperModel.unload() }
