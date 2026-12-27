@@ -19,7 +19,7 @@ LOCAL_SIGN_HASH=""
 if [[ -z "${DEVELOPER_ID:-}" ]]; then
     LOCAL_SIGN_HASH="$(security find-identity -v -p codesigning | IDENTITY="$LOCAL_SIGN_IDENTITY" awk '
         length($2) == 40 && $2 ~ /^[0-9A-Fa-f]+$/ &&
-            ($2 == ENVIRON["IDENTITY"] || index($0, "\"" ENVIRON["IDENTITY"] "\"")) { print $2 }
+            (tolower($2) == tolower(ENVIRON["IDENTITY"]) || index(tolower($0), "\"" tolower(ENVIRON["IDENTITY"]) "\"")) { print $2 }
     ' | sort -u)"
     if [[ "$LOCAL_SIGN_HASH" == *$'\n'* ]]; then
         echo "Several code-signing certificates are called \"$LOCAL_SIGN_IDENTITY\":" >&2

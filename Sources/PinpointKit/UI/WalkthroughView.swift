@@ -12,6 +12,9 @@ struct WalkthroughView: View {
         let entries = TimelineEntry.entries(of: model.session, highlights: model.session.pins)
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                if let title = model.session.title {
+                    Text(title).font(.system(size: 20, weight: .semibold)).textSelection(.enabled)
+                }
                 if let player {
                     PlayerView(player: player)
                         .containerRelativeFrame(.vertical) { height, _ in min(max(height * 0.55, 230), 560) }

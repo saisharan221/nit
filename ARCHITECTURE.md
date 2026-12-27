@@ -106,6 +106,7 @@ scripts/
   - Everything is redacted before the model sees it and again before it is used, including labelled values such as `Password: …`. Nothing leaves the Mac.
   - `SessionReviewModel.polishQueue` decides whether a result still counts: editing or deleting a highlight, or the speech it came from, takes it out and stops the model. So does copying or shipping it: both export the session exactly as it was when the user clicked (`QASession.asReviewed`). Closing, switching sessions and quitting empty the queue and cancel the model.
   - Polished text stays generated text. It keeps its links to the transcript (`sourceSegmentIDs`, `expectedSourceSegmentIDs`, `titleSourceSegmentIDs`), so deleting that speech clears it too.
+  - **Session titles:** the same pass names the session in 3 to 7 words (`QASession.title`), with or without highlights, from what was said and the names of the apps used. No title is better than a made-up one: it is dropped after 6 s, or when it uses words or numbers nobody said. Editing or deleting any line of the transcript, or deleting a highlight, clears a generated title, stops one on its way, and refreshes the menubar, `latest.json` and MCP. It covers the whole walkthrough, so a partial export leaves it out (`QASession.exportedTitle`).
   - `Generable` is implemented by hand: the `@Generable` macro plugin ships only with Xcode.
 
 ## 6. Web Bridge (Console Errors, Failed Requests, React Components)
@@ -127,7 +128,7 @@ scripts/
 ## 8. AI App Integration (Zero-Daemon MCP + 1-Click Copy + CLI)
 - **Primary unlock:** Every finished session writes `bundle.md` inside its folder and atomically updates `~/.pinpoint/latest.json`, the single authoritative pointer. `latest.md` is a best-effort copy for humans; `--latest` and MCP always read the bundle `latest.json` points at, so they can never disagree.
 - **Built-in stdio MCP mode (`Pinpoint --mcp`):** Handled in `main.swift` BEFORE launching AppKit/SwiftUI so it starts in `< 20ms` with zero Dock icon or GUI window. Exposes 3 read-only tools over JSON-RPC 2.0 stdio:
-  1. `pinpoint_list_sessions` (limit: Int = 10) — recent QA sessions with ID, timestamps, pin count, summary titles.
+  1. `pinpoint_list_sessions` (limit: Int = 10) — recent QA sessions with ID, title, timestamps, pin count, highlight titles.
   2. `pinpoint_get_latest_session` (includeImages: Bool = true) — returns the full agent-ready Markdown brief + absolute paths + optional MCP `image` content blocks (annotated PNGs downscaled <= 1280px JPEG/PNG base64 so models see every pin visually without blowing context).
   3. `pinpoint_get_session` (sessionId: String, includeImages: Bool = true) — fetches a specific session by ID.
 - **Built-in CLI mode:** `Pinpoint --latest` prints the latest session's `bundle.md` to stdout; `Pinpoint --list` prints recent sessions as JSON.

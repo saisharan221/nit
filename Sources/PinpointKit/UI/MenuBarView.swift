@@ -297,9 +297,9 @@ private struct RecentSessionRow: View {
             Button(action: onReview) {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(session.pinTitles.first ?? session.narrationPreview ?? "Walkthrough")
+                        Text(session.displayTitle)
                             .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(session.pinTitles.isEmpty ? PinpointTheme.inkSecondary : PinpointTheme.ink)
+                            .foregroundStyle(session.title == nil && session.pinTitles.isEmpty ? PinpointTheme.inkSecondary : PinpointTheme.ink)
                             .lineLimit(1)
                         Text(PinpointTheme.relativeDate(session.startedAt))
                             .font(.system(size: 11))

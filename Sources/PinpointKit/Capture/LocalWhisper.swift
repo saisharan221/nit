@@ -513,13 +513,30 @@ enum WhisperTextFilter {
     static func clean(_ text: String, hadSpeech: Bool) -> String {
         // [BLANK_AUDIO], [ Silence ], (music), *coughs*, ♪ …
         let withoutTags = text
-            .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+"#, with: " ", options: .regularExpression)
-        let cleaned = join([withoutTags])
+            .replacingOccurrences(of: #"\([^)]*\)|\*[^*]*\*|[♪♫]+"#, with: " ", options: .regularExpression)
+        let cleaned = removingBrackets(from: withoutTags)
         guard !cleaned.isEmpty else { return "" }
         if !hadSpeech, silencePhrases.contains(letters(cleaned)) { return "" }
         if letters(cleaned) == letters(WhisperRunner.vocabulary) { return "" }
         return cleaned
     }
+
+    /// Without `[tags]`, including one cut off at either end like `[BLANK_AUDIO`. Empty when no word or number is left.
+    /// Keeps `[REDACTED]`, so it also works on speech that was saved.
+    static func removingBrackets(from text: String) -> String {
+        let spoken = brackets.reduce(text) { $0.replacingOccurrences(of: $1, with: " ", options: .regularExpression) }
+        return hasWords(spoken) ? join([spoken]) : ""
+    }
+
+    static func hasWords(_ text: String) -> Bool { text.contains { $0.isLetter || $0.isNumber } }
+
+    /// A cut-off tag is a few words at most. Anything longer is speech, which only loses the bracket.
+    private static let brackets = [
+        #"\[(?!REDACTED\])[^\[\]]*\]"#,
+        #"\[\s*(?:[\w'-]+\s+){0,2}[\w'-]*[.…]*\s*$"#,
+        #"^\s*(?:[\w'-]+\s+){0,2}[\w'-]*\s*\]"#,
+        #"\[(?!REDACTED\])|(?<!\[REDACTED)\]"#,
+    ]
 
     static func join(_ parts: [String]) -> String {
         parts.joined(separator: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")

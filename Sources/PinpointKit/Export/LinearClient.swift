@@ -63,7 +63,7 @@ public struct LinearClient: LinearShipping {
             let key = "pinpoint-session-\(session.id)-\(Self.keyPart(pinIDs[0]))"
             try await onProgress(.submitting(pinIDs: pinIDs, key: key, grouped: true))
             let issue = try await createIssue(
-                title: Self.groupedTitle(for: pins),
+                title: session.exportedTitle ?? Self.groupedTitle(for: pins),
                 description: Self.marked(
                     Self.groupedDescription(of: session, pins: pins, sections: sections, video: video, assetURLs: assetURLs),
                     key: key
@@ -419,7 +419,9 @@ public struct LinearClient: LinearShipping {
     }
 
     static func walkthroughTitle(of session: QASession) -> String {
-        let opening = session.transcriptSegments.prefix(3).map(\.text).joined(separator: " ")
+        if let title = session.exportedTitle { return title }
+        let opening = session.transcriptSegments.map { WhisperTextFilter.removingBrackets(from: $0.text) }
+            .filter { !$0.isEmpty }.prefix(3).joined(separator: " ")
         let title = VoiceFeedbackStructurer.structure(opening).title
         return title.isEmpty ? "QA walkthrough" : "Walkthrough: \(title)"
     }

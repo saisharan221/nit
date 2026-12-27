@@ -84,6 +84,15 @@ public enum SecretRedactor {
         redactTokens(sanitizingEmbeddedURLs(in: text))
     }
 
+    /// Also hides what follows a label like `Password: …`, which `redact` leaves alone since testers write that in notes.
+    /// For generated text and titles, where a wrong guess costs one word and a missed one shows a password.
+    static func redactLabelled(_ text: String) -> String {
+        redact(text).replacingOccurrences(of: labelledSecret, with: "$1\(placeholder)", options: .regularExpression)
+    }
+
+    private static let labelledSecret =
+        #"(?i)\b([\w-]*(?:password|passwd|passcode|passphrase|secret|api[ _-]?key|token)\s*:\s*)(?!\[REDACTED\])(?:"[^"]*"|“[^”]*”|\S+)"#
+
     /// `[REDACTED]` is the only bracketed run allowed, so an earlier pass's output is matched whole.
     private static let embeddedURL = try! NSRegularExpression(
         pattern: #"(?i)\b[a-z][a-z0-9+.-]*://(?:\[REDACTED\]|[^\s<>"'`\[\]])+"#
@@ -165,6 +174,7 @@ public enum SecretRedactor {
 extension QASession {
     func redacted() -> QASession {
         var session = self
+        session.title = title.map(SecretRedactor.redactLabelled)
         session.pins = pins.map { $0.redacted() }
         session.recentEvents = recentEvents.map { $0.redacted() }
         session.keyframes = keyframes.map { $0.redacted() }

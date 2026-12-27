@@ -15,6 +15,7 @@ public enum MarkdownExporter {
         let header = [
             "# Pinpoint QA Session `\(session.id)`",
             "",
+            session.exportedTitle.map { "- **Title:** \($0)" },
             "- **Started:** \(format(session.startedAt, "yyyy-MM-dd HH:mm:ss xxx"))",
             "- **Duration:** \(duration)",
             "- **Highlights:** \(pins.count)\(isPartial ? " selected of \(session.pins.count)" : "")",

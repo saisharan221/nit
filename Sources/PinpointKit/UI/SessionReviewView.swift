@@ -7,6 +7,7 @@ public struct SessionReviewActions {
     public var onUpdatePin: @MainActor (PinItem) async throws -> Void
     public var onDeletePin: @MainActor (PinItem.ID) async throws -> Void
     public var onUpdateTranscript: @MainActor ([TranscriptSegment]) async throws -> Void
+    public var onUpdateGeneratedTitle: @MainActor (String?) async throws -> Void
     public var onBeginCopy: @MainActor () -> Int
     public var onCopyBrief: @MainActor (_ reviewed: QASession, _ copyGeneration: Int) async throws -> Bool
     public var onCopyPin: @MainActor (_ reviewed: QASession, PinItem.ID, _ copyGeneration: Int) async throws -> Bool
@@ -22,6 +23,8 @@ public struct SessionReviewActions {
     /// - Parameters:
     ///   - onUpdatePin: Called about 0.4s after the last keystroke, and before copy, ship and close.
     ///   - onUpdateTranscript: The same for the whole transcript, after a line was edited or removed.
+    ///   - onUpdateGeneratedTitle: The same for the session's title once it is generated, or cleared because what it was
+    ///     made from is gone.
     ///   - onBeginCopy: Called the moment a copy is requested. Returns its generation, which outdates earlier copies.
     ///   - onCopyBrief: Copies the walkthrough, or just the selected pins if only some are. Pending edits are already saved when this runs. Returns false,
     ///     leaving the clipboard alone, if a newer copy was requested meanwhile.
@@ -34,6 +37,7 @@ public struct SessionReviewActions {
         onUpdatePin: @escaping @MainActor (PinItem) async throws -> Void,
         onDeletePin: @escaping @MainActor (PinItem.ID) async throws -> Void,
         onUpdateTranscript: @escaping @MainActor ([TranscriptSegment]) async throws -> Void = { _ in },
+        onUpdateGeneratedTitle: @escaping @MainActor (String?) async throws -> Void = { _ in },
         onBeginCopy: @escaping @MainActor () -> Int,
         onCopyBrief: @escaping @MainActor (_ reviewed: QASession, _ copyGeneration: Int) async throws -> Bool,
         onCopyPin: @escaping @MainActor (
@@ -49,6 +53,7 @@ public struct SessionReviewActions {
         self.onUpdatePin = onUpdatePin
         self.onDeletePin = onDeletePin
         self.onUpdateTranscript = onUpdateTranscript
+        self.onUpdateGeneratedTitle = onUpdateGeneratedTitle
         self.onBeginCopy = onBeginCopy
         self.onCopyBrief = onCopyBrief
         self.onCopyPin = onCopyPin
@@ -81,6 +86,7 @@ public final class SessionReviewModel: ObservableObject {
     /// Pins edited since their own last successful save.
     private(set) var unsavedPinIDs: Set<PinItem.ID> = []
     private var hasUnsavedTranscript = false
+    private var savedTitle: String?
     /// `bundle.md` may be behind what is saved, so the next save, copy, ship or close regenerates it.
     private(set) var needsBundleExport = false
     private var debounce: Task<Void, Never>?
@@ -103,6 +109,8 @@ public final class SessionReviewModel: ObservableObject {
     private var polishing: Task<Void, Never>?
     /// The rewrite under way for a request, so taking that request out also stops the model.
     private var rewrites: [PolishRequest.ID: Task<StructuredTicketResult?, Never>] = [:]
+    /// Naming the session. Cancelled when what was said changes, and then its result no longer counts.
+    private var titling: Task<Void, Never>?
 
     public init(
         session: QASession,
@@ -115,6 +123,7 @@ public final class SessionReviewModel: ObservableObject {
         self.polisher = polisher
         canPolish = polisher?.availability.isAvailable ?? false
         self.session = session
+        savedTitle = session.title
         self.directory = directory
         self.totalBytes = totalBytes
         self.groupIssues = groupIssues
@@ -194,7 +203,9 @@ public final class SessionReviewModel: ObservableObject {
         var rechecked = original
         rechecked.isSelectedForExport = pin.isSelectedForExport
         if pin != rechecked { withdrawPolish(of: [id]) }
+        let titleSource = session.titleSource
         session.pins[index] = pin
+        if session.titleSource != titleSource { dropGeneratedTitle() }
         unsavedPinIDs.insert(id)
         scheduleSave()
     }
@@ -243,6 +254,7 @@ public final class SessionReviewModel: ObservableObject {
 
     /// Also rewrites the pins made from what changed, which are then unsaved too.
     private func setTranscript(_ segments: [TranscriptSegment]) {
+        dropGeneratedTitle()
         let changed = session.setTranscript(segments)
         withdrawPolish(of: changed)
         unsavedPinIDs.formUnion(changed)
@@ -252,9 +264,10 @@ public final class SessionReviewModel: ObservableObject {
 
     // MARK: Polish
 
-    /// Polishes every highlight that is still exactly as it was dictated, one after the other.
+    /// Names the session, and polishes every highlight that is still exactly as it was dictated, one after the other.
     func polishSpokenHighlights() {
         guard canPolish else { return }
+        generateTitle()
         polishQueue += session.pins
             .filter { $0.isUntouchedSpeech && !unsavedPinIDs.contains($0.id) && !isPolishing($0.id) }
             .map { PolishRequest(pinID: $0.id, isManual: false) }
@@ -271,8 +284,33 @@ public final class SessionReviewModel: ObservableObject {
 
     func isPolishing(_ id: PinItem.ID) -> Bool { polishQueue.contains { $0.pinID == id } }
 
+    /// Only for a session without a title. Copying and shipping don't wait for it: they export the title as it was when
+    /// the user clicked.
+    private func generateTitle() {
+        guard titling == nil, session.title == nil, let polisher else { return }
+        let input = SessionTitleInput(session)
+        titling = Task {
+            let title = try? await polisher.summarizeSessionTitle(for: input)
+            // Nothing is awaited from here until the title is in place, so no edit can slip in between.
+            guard !Task.isCancelled else { return }
+            titling = nil
+            guard let title else { return }
+            session.title = title
+            session.isAutoGeneratedTitle = true
+            await saveEdits()
+        }
+    }
+
+    private func dropGeneratedTitle() {
+        titling?.cancel()
+        titling = nil
+        session.clearGeneratedTitle()
+    }
+
     /// Stops right away. A result still on its way is dropped.
     func cancelPolishing() {
+        titling?.cancel()
+        titling = nil
         polishing?.cancel()
         polishing = nil
         rewrites.values.forEach { $0.cancel() }
@@ -329,7 +367,7 @@ public final class SessionReviewModel: ObservableObject {
 
     private func scheduleSave() {
         debounce?.cancel()
-        guard !unsavedPinIDs.isEmpty || hasUnsavedTranscript else { return }
+        guard !unsavedPinIDs.isEmpty || hasUnsavedTranscript || hasUnsavedTitle else { return }
         debounce = Task {
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled else { return }
@@ -356,6 +394,7 @@ public final class SessionReviewModel: ObservableObject {
                 self.needsBundleExport = true
                 if self.session.transcriptSegments == segments { self.hasUnsavedTranscript = false }
             }
+            try await self.saveTitleIfNeeded()
             try await self.exportBundleIfNeeded()
         }.value
         if !isSaved {
@@ -367,7 +406,11 @@ public final class SessionReviewModel: ObservableObject {
         return isSaved
     }
 
-    var hasUnsavedEdits: Bool { !unsavedPinIDs.isEmpty || hasUnsavedTranscript || needsBundleExport }
+    private var hasUnsavedTitle: Bool { session.title != savedTitle }
+
+    var hasUnsavedEdits: Bool {
+        !unsavedPinIDs.isEmpty || hasUnsavedTranscript || hasUnsavedTitle || needsBundleExport
+    }
 
     /// Saves until nothing is left to save, including what is typed or still being deleted meanwhile. Returns false,
     /// with the edits still here, when any of that failed.
@@ -377,6 +420,15 @@ public final class SessionReviewModel: ObservableObject {
             guard await saveEdits() else { return false }
         } while hasUnsavedEdits
         return failures == failedWrites
+    }
+
+    /// After the transcript, whose own save clears a title made from what it no longer says.
+    private func saveTitleIfNeeded() async throws {
+        guard hasUnsavedTitle else { return }
+        let title = session.title
+        try await actions.onUpdateGeneratedTitle(title)
+        needsBundleExport = true
+        savedTitle = title
     }
 
     private func exportBundleIfNeeded() async throws {
@@ -408,6 +460,8 @@ public final class SessionReviewModel: ObservableObject {
     func delete(_ id: PinItem.ID) -> Task<Bool, Never>? {
         guard let index = session.pins.firstIndex(where: { $0.id == id }) else { return nil }
         withdrawPolish(of: [id])
+        // Stays gone even if the deletion fails: by then, more of what it was made from may be gone too.
+        dropGeneratedTitle()
         let pin = session.pins.remove(at: index)
         let wasUnsaved = unsavedPinIDs.remove(id) != nil
         if selectedPinID == id {
@@ -422,6 +476,7 @@ public final class SessionReviewModel: ObservableObject {
                 throw error
             }
             self.needsBundleExport = true
+            try await self.saveTitleIfNeeded()
             try await self.exportBundleIfNeeded()
         }
     }

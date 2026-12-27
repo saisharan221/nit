@@ -61,12 +61,34 @@ public struct StructuredTicketResult: Equatable, Sendable {
     }
 }
 
-/// Turns what was said about a highlight into a ticket.
+/// What was said during a whole session, and in which apps. Redacted like `TicketInput`.
+public struct SessionTitleInput: Equatable, Sendable {
+    public var speech: String
+    /// Most used first.
+    public var appNames: [String]
+
+    public init(speech: String, appNames: [String] = []) {
+        self.speech = speech
+        self.appNames = appNames
+    }
+
+    init(_ session: QASession) {
+        self.init(speech: session.titleSource, appNames: session.appNames)
+    }
+}
+
+/// Turns what was said about a highlight into a ticket, and what was said in a session into its title.
 public protocol TicketPolishing: Sendable {
     /// Must return right away; the UI asks on the main thread.
     var availability: OnDeviceAvailability { get }
     /// Throws when there is nothing better than what the highlight already says. Stops early when cancelled.
     func polish(_ ticket: TicketInput) async throws -> StructuredTicketResult
+    /// A few words on what the session is about, or nil when nothing said gives it a good name.
+    func summarizeSessionTitle(for input: SessionTitleInput) async throws -> String?
+}
+
+extension TicketPolishing {
+    public func summarizeSessionTitle(for input: SessionTitleInput) async throws -> String? { nil }
 }
 
 /// Polishes with Apple's on-device model: no network, no key, no download. Secrets are redacted on the way in and on
@@ -87,61 +109,76 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
     static let contextLimit = 300
 
     private let timeout: Duration
+    private let titleTimeout: Duration
     private let checkAvailability: @Sendable () -> OnDeviceAvailability
     private let generate: @Sendable (_ prompt: String) async throws -> Draft
+    private let generateTitle: @Sendable (_ prompt: String) async throws -> String
 
     public init() {
-        self.init(timeout: .seconds(8), availability: Self.systemAvailability, generate: Self.generateWithSystemModel)
+        self.init(
+            timeout: .seconds(8), titleTimeout: .seconds(6), availability: Self.systemAvailability,
+            generate: Self.generateWithSystemModel, generateTitle: Self.generateTitleWithSystemModel
+        )
     }
 
     init(
-        timeout: Duration,
+        timeout: Duration = .seconds(8),
+        titleTimeout: Duration = .seconds(6),
         availability: @escaping @Sendable () -> OnDeviceAvailability,
-        generate: @escaping @Sendable (_ prompt: String) async throws -> Draft
+        generate: @escaping @Sendable (_ prompt: String) async throws -> Draft = { _ in throw Failure.unavailable },
+        generateTitle: @escaping @Sendable (_ prompt: String) async throws -> String = { _ in throw Failure.unavailable }
     ) {
         self.timeout = timeout
+        self.titleTimeout = titleTimeout
         checkAvailability = availability
         self.generate = generate
+        self.generateTitle = generateTitle
     }
 
     public var availability: OnDeviceAvailability { checkAvailability() }
 
     public func polish(_ ticket: TicketInput) async throws -> StructuredTicketResult {
         guard availability.isAvailable else { throw Failure.unavailable }
-        let speech = Self.scrub(ticket.note).trimmingCharacters(in: .whitespacesAndNewlines)
+        let speech = SecretRedactor.redactLabelled(ticket.note).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !speech.isEmpty else { throw Failure.nothingSaid }
         let prompt = Self.prompt(speech: speech, ticket: ticket)
+        return try Self.result(from: await Self.answer(within: timeout) { [generate] in try await generate(prompt) }, speech: speech)
+    }
 
-        let work = Task { [generate] in
-            do { return Result<Draft, any Error>.success(try await generate(prompt)) } catch { return .failure(error) }
+    public func summarizeSessionTitle(for input: SessionTitleInput) async throws -> String? {
+        guard availability.isAvailable else { throw Failure.unavailable }
+        let speech = String(Self.singleLine(input.speech).prefix(Self.speechLimit))
+        guard WhisperTextFilter.hasWords(speech) else { return nil }
+        let apps = Self.singleLine(input.appNames.prefix(3).joined(separator: ", ")).prefix(100)
+        let prompt = (apps.isEmpty ? "" : "Apps they used, most used first: \(apps)\n\n") + "What the tester said:\n\(speech)"
+        let draft = try await Self.answer(within: titleTimeout) { [generateTitle] in try await generateTitle(prompt) }
+        return Self.sessionTitle(from: draft, speech: speech, apps: String(apps))
+    }
+
+    /// Stops the model on timeout and on cancellation, not just the wait for it.
+    private static func answer<Answer: Sendable>(
+        within timeout: Duration, _ generate: @escaping @Sendable () async throws -> Answer
+    ) async throws -> Answer {
+        let work = Task {
+            do { return Result<Answer, any Error>.success(try await generate()) } catch { return .failure(error) }
         }
-        // Stops the model on timeout and on cancellation, not just the wait for it.
         defer { work.cancel() }
         let outcome = await work.value(within: timeout)
         try Task.checkCancellation()
         guard let outcome else { throw Failure.timedOut }
-        return try Self.result(from: outcome.get(), speech: speech)
+        return try outcome.get()
     }
 
-    // MARK: Secrets
-
-    /// `SecretRedactor` leaves `Password: …` alone, since testers write that in notes. Here a wrong guess costs one
-    /// word, and a missed one hands the model a password.
-    private static func scrub(_ text: String) -> String {
-        SecretRedactor.redact(text).replacingOccurrences(
-            of: labelledSecret, with: "$1\(SecretRedactor.placeholder)", options: .regularExpression
-        )
+    private static func singleLine(_ text: String) -> String {
+        SecretRedactor.redactLabelled(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
-
-    private static let labelledSecret =
-        #"(?i)\b([\w-]*(?:password|passwd|passcode|passphrase|secret|api[ _-]?key|token)\s*:\s*)(?!\[REDACTED\])(?:"[^"]*"|“[^”]*”|\S+)"#
 
     // MARK: Prompt
 
     /// Everything is redacted before it is cut, so a cut can't hide part of a secret from the redactor.
     static func prompt(speech: String, ticket: TicketInput) -> String {
         func line(_ label: String, _ text: String?, limit: Int) -> String? {
-            let clean = scrub(text ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let clean = singleLine(text ?? "")
             return clean.isEmpty ? nil : "\(label): \(clean.prefix(limit))"
         }
         let context = [
@@ -161,13 +198,33 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
         Drop filler, hesitation and small talk. Be plain and direct.
         """
 
+    static let titleInstructions = """
+        You name a recorded walkthrough of an app, so the tester can find it again in a list.
+        Say which part of the app it is about and what is wrong or wanted, in 3 to 7 words, like a headline.
+        Start with the app's name, unless it is a web browser. Use the tester's own words.
+        Never add a topic, cause or error they did not mention.
+        """
+
     // MARK: Result
+
+    /// Nil unless it is a short, concrete name made from what was said. Left with nothing but small talk, the model makes
+    /// up a topic.
+    private static func sessionTitle(from draft: String, speech: String, apps: String) -> String? {
+        let edges = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'“”‘’`*.,;:!"))
+        let title = singleLine(draft).trimmingCharacters(in: edges)
+        let words = title.split(separator: " ").filter { WhisperTextFilter.hasWords(String($0)) }
+        guard (3...7).contains(words.count), !title.contains(SecretRedactor.placeholder), !contradicts(title, speech),
+              isAbout(title, speech, apps: apps),
+              title.range(of: #"(?i)\b(?:not sure why|just testing|all ?right)\b"#, options: .regularExpression) == nil
+        else { return nil }
+        return title
+    }
 
     private static func result(from draft: Draft, speech: String) throws -> StructuredTicketResult {
         // Scrubbed before they are tidied or cut.
-        let title = VoiceFeedbackStructurer.title(from: scrub(draft.title))
-        var note = VoiceFeedbackStructurer.structure(scrub(draft.observed)).note
-        var expected = VoiceFeedbackStructurer.structure(scrub(draft.expectedBehavior)).note
+        let title = VoiceFeedbackStructurer.title(from: SecretRedactor.redactLabelled(draft.title))
+        var note = VoiceFeedbackStructurer.structure(SecretRedactor.redactLabelled(draft.observed)).note
+        var expected = VoiceFeedbackStructurer.structure(SecretRedactor.redactLabelled(draft.expectedBehavior)).note
         guard !title.isEmpty, !note.isEmpty, !contradicts(title, speech), !contradicts(note, speech) else {
             throw Failure.unusable
         }
@@ -185,14 +242,25 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
     /// The model likes to turn "it's cut off" into "it should be fully visible". An expectation only counts when the
     /// tester voiced one, mostly in the same words.
     private static func isWish(_ expected: String, statedIn speech: String) -> Bool {
-        guard speech.range(of: wish, options: .regularExpression) != nil else { return false }
-        // Compared by how they start, so "remembers" matches "remember".
-        func stems(_ text: String) -> [Substring] {
-            text.lowercased().split { !$0.isLetter && !$0.isNumber }.filter { $0.count >= 4 }.map { $0.prefix(4) }
-        }
+        speech.range(of: wish, options: .regularExpression) != nil
+            && isMostlySaid(expected.replacing(/(?i)\bshould/, with: ""), in: speech)
+    }
+
+    /// Compares longer words by how they start, so "remembers" matches "remember".
+    private static func isMostlySaid(_ text: String, in speech: String) -> Bool {
         let said = Set(stems(speech))
-        let words = stems(expected).filter { $0 != "shou" }
+        let words = stems(text)
         return words.count { said.contains($0) } * 4 >= words.count * 3
+    }
+
+    private static func stems(_ text: String) -> [Substring] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }.filter { $0.count >= 4 }.map { $0.prefix(4) }
+    }
+
+    /// Whether `title` has something from `speech` in it, and little that is neither from there nor an app's name.
+    private static func isAbout(_ title: String, _ speech: String, apps: String) -> Bool {
+        let topic = title.replacing(/(?i)\b(?:issue|problem)s?\b/, with: "")
+        return !Set(stems(topic)).isDisjoint(with: stems(speech)) && isMostlySaid(topic, in: "\(speech) \(apps)")
     }
 
     private static let wish =
@@ -249,16 +317,35 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
     @Sendable private static func generateWithSystemModel(_ prompt: String) async throws -> Draft {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
-            let session = LanguageModelSession(instructions: instructions)
-            return try await session.respond(
-                to: prompt,
-                generating: GeneratedTicket.self,
-                options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 600)
-            ).content.draft
+            return try await respond(to: prompt, as: GeneratedTicket.self, instructions: instructions, maxTokens: 600).draft
         }
         #endif
         throw Failure.unavailable
     }
+
+    @Sendable private static func generateTitleWithSystemModel(_ prompt: String) async throws -> String {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            return try await respond(
+                to: prompt, as: SessionTitleDraft.self, instructions: titleInstructions, maxTokens: 60
+            ).title
+        }
+        #endif
+        throw Failure.unavailable
+    }
+
+    #if canImport(FoundationModels)
+    @available(macOS 26.0, *)
+    private static func respond<Content: Generable>(
+        to prompt: String, as type: Content.Type, instructions: String, maxTokens: Int
+    ) async throws -> Content {
+        try await LanguageModelSession(instructions: instructions).respond(
+            to: prompt,
+            generating: type,
+            options: GenerationOptions(sampling: .greedy, maximumResponseTokens: maxTokens)
+        ).content
+    }
+    #endif
 }
 
 #if canImport(FoundationModels)
@@ -326,5 +413,24 @@ private struct GeneratedTicket: Generable {
             "kind": draft.kind,
         ])
     }
+}
+
+@available(macOS 26.0, *)
+private struct SessionTitleDraft: Generable {
+    let title: String
+
+    static var generationSchema: GenerationSchema {
+        GenerationSchema(type: Self.self, description: "The name of a recorded walkthrough", properties: [
+            .init(
+                name: "title",
+                description: "3 to 7 concrete words. No quotes, no full stop, no filler like \"Not sure why\" or \"Just testing\"",
+                type: String.self
+            ),
+        ])
+    }
+
+    init(_ content: GeneratedContent) throws { title = try content.value(forProperty: "title") }
+
+    var generatedContent: GeneratedContent { GeneratedContent(properties: ["title": title]) }
 }
 #endif
