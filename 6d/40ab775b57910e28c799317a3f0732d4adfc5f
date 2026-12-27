@@ -1,0 +1,19 @@
+Tests/NitTests/GitHubTests.swift
+  s_ca87a8a31f6c0d::t_bf8cc792f466d6 1-907
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "6d40ab775b57910e28c799317a3f0732d4adfc5f",
+  "prompts": {},
+  "sessions": {
+    "s_ca87a8a31f6c0d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "1f5a7558-4d92-4b63-ad51-b344d34d79f3",
+        "model": "unknown"
+      },
+      "human_author": "saisharan221 <saisharan221@gmail.com>"
+    }
+  }
+}
