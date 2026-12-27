@@ -2,7 +2,7 @@ import Foundation
 
 /// An AI app that can read Pinpoint sessions over MCP.
 public enum AgentApp: String, CaseIterable, Identifiable, Sendable {
-    case claudeDesktop, claudeCode, cursor, codex, windsurf, vsCode, geminiCLI
+    case claudeDesktop, claudeCode, codex, cursor, antigravity, vsCode
 
     public var id: String { rawValue }
 
@@ -10,11 +10,10 @@ public enum AgentApp: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .claudeDesktop: "Claude Desktop"
         case .claudeCode: "Claude Code"
-        case .cursor: "Cursor"
         case .codex: "Codex"
-        case .windsurf: "Windsurf"
+        case .cursor: "Cursor"
+        case .antigravity: "Antigravity"
         case .vsCode: "VS Code"
-        case .geminiCLI: "Gemini CLI"
         }
     }
 
@@ -23,11 +22,10 @@ public enum AgentApp: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .claudeDesktop: "Library/Application Support/Claude/claude_desktop_config.json"
         case .claudeCode: ".claude.json"
-        case .cursor: ".cursor/mcp.json"
         case .codex: ".codex/config.toml"
-        case .windsurf: ".codeium/windsurf/mcp_config.json"
+        case .cursor: ".cursor/mcp.json"
+        case .antigravity: ".gemini/antigravity/mcp_config.json"
         case .vsCode: "Library/Application Support/Code/User/mcp.json"
-        case .geminiCLI: ".gemini/settings.json"
         }
     }
 
@@ -36,22 +34,21 @@ public enum AgentApp: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .claudeDesktop: ["Library/Application Support/Claude"]
         case .claudeCode: [".claude.json", ".claude"]
-        case .cursor: [".cursor"]
         case .codex: [".codex"]
-        case .windsurf: [".codeium/windsurf"]
+        case .cursor: [".cursor"]
+        case .antigravity: [".gemini/antigravity"]
         case .vsCode: ["Library/Application Support/Code"]
-        case .geminiCLI: [".gemini"]
         }
     }
 
     fileprivate var bundleName: String? {
         switch self {
         case .claudeDesktop: "Claude.app"
-        case .cursor: "Cursor.app"
+        case .claudeCode: nil
         case .codex: "Codex.app"
-        case .windsurf: "Windsurf.app"
+        case .cursor: "Cursor.app"
+        case .antigravity: "Antigravity.app"
         case .vsCode: "Visual Studio Code.app"
-        case .claudeCode, .geminiCLI: nil
         }
     }
 
@@ -141,7 +138,8 @@ public struct AgentConnector: Sendable {
     public func status(of app: AgentApp) -> AgentConnectionStatus {
         let isInstalled = app.traces.contains { Self.exists(homeURL.appending(path: $0)) } || bundleURL(for: app) != nil
         guard isInstalled else { return .notInstalled }
-        guard let text = try? Self.read(configURL(for: app)), let entry = try? app.entry(in: text) else { return .available }
+        guard let url = safeURL(configURL(for: app)), let text = try? Self.read(url), let entry = try? app.entry(in: text)
+        else { return .available }
         guard isOwn(entry) else { return .conflict }
         return entry == server ? .connected : .needsUpdate
     }
@@ -169,7 +167,7 @@ public struct AgentConnector: Sendable {
     /// Apps rewrite these files while running, so the edit starts over, ownership check included, if the file changed
     /// underneath it.
     private func update(_ app: AgentApp, _ change: ConfigChange) throws {
-        let url = configURL(for: app).resolvingSymlinksInPath()
+        guard let url = safeURL(configURL(for: app)) else { throw unreadable(app) }
         for _ in 0..<3 {
             let original = try? Data(contentsOf: url)
             if original == nil, Self.exists(url) { throw unreadable(app) }
@@ -221,23 +219,28 @@ public struct AgentConnector: Sendable {
         """
 
     private var skillFolders: [URL] {
-        [".agents", ".claude"].map { homeURL.appending(path: $0) }.filter(Self.exists)
-            .map { $0.appending(path: "skills/\(Self.serverName)") }
+        [
+            (needs: ".agents", skills: ".agents/skills"),
+            (needs: ".claude", skills: ".claude/skills"),
+            (needs: ".gemini/antigravity/skills", skills: ".gemini/antigravity/skills"),
+        ]
+        .filter { Self.exists(homeURL.appending(path: $0.needs)) }
+        .map { homeURL.appending(path: "\($0.skills)/\(Self.serverName)") }
     }
 
-    /// Skips a skill of the same name that someone else wrote.
+    /// Skips a skill of the same name that someone else wrote, and folders that lead out of the home folder.
     func installSkill() throws {
         for folder in skillFolders {
-            let url = folder.appending(path: "SKILL.md")
+            guard let url = safeURL(folder.appending(path: "SKILL.md")) else { continue }
             if Self.exists(url), !Self.isManaged(url) { continue }
-            try Self.write(Data(Self.skill.utf8), to: url.resolvingSymlinksInPath(), permissions: 0o644)
+            try Self.write(Data(Self.skill.utf8), to: url, permissions: 0o644)
         }
     }
 
     func removeSkill() throws {
         for folder in skillFolders {
             let url = folder.appending(path: "SKILL.md")
-            guard Self.isManaged(url) else { continue }
+            guard let target = safeURL(url), Self.isManaged(target) else { continue }
             do { try FileManager.default.removeItem(at: url) } catch {
                 throw AgentConnectorError.writeFailed(path: url.path(percentEncoded: false))
             }
@@ -251,6 +254,32 @@ public struct AgentConnector: Sendable {
     }
 
     // MARK: Files
+
+    /// Where `url` really is once symlinks are followed. Nil unless that is a regular file inside the home folder, or
+    /// a place in it where one can be created. Dotfile setups and Antigravity link to files elsewhere in the home
+    /// folder; anything further away isn't Pinpoint's to edit, and opening a pipe would hang.
+    private func safeURL(_ url: URL) -> URL? {
+        var existing = url
+        var missing: [String] = []
+        var info = stat()
+        while lstat(existing.path(percentEncoded: false), &info) != 0 {
+            guard existing.pathComponents.count > 1 else { return nil }
+            missing.insert(existing.lastPathComponent, at: 0)
+            existing = existing.deletingLastPathComponent()
+        }
+        guard let home = Self.canonicalPath(homeURL), let path = Self.canonicalPath(existing),
+              path == home || path.hasPrefix(home + "/"),
+              lstat(path, &info) == 0, info.st_mode & S_IFMT == (missing.isEmpty ? S_IFREG : S_IFDIR)
+        else { return nil }
+        return missing.reduce(URL(filePath: path)) { $0.appending(path: $1) }
+    }
+
+    /// Nil when a symlink on the way leads nowhere.
+    private static func canonicalPath(_ url: URL) -> String? {
+        guard let path = realpath(url.path(percentEncoded: false), nil) else { return nil }
+        defer { free(path) }
+        return String(cString: path)
+    }
 
     private static func exists(_ url: URL) -> Bool {
         FileManager.default.fileExists(atPath: url.path(percentEncoded: false))

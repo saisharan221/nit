@@ -108,7 +108,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     @Test(arguments: ["", "\n", "{}", "{ }", "{\"mcpServers\":{}}", "{\"a\":1}", "{\n  \"mcpServers\": {\n  }\n}\n"])
     func handlesEmptyAndCompactFiles(_ text: String) throws {
         try withHome { home in
-            for app in [AgentApp.claudeCode, .cursor, .windsurf, .geminiCLI] {
+            for app in [AgentApp.claudeCode, .cursor, .antigravity] {
                 try home.write(text, to: app)
                 try home.connector().connect(app)
                 #expect(home.connector().status(of: app) == .connected)
@@ -185,13 +185,149 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
         }
     }
 
-    @Test func listsClaudeDesktopFirstAndDetectsTheRest() throws {
+    @Test func listsAppsInOrderAndDetectsThem() throws {
         try withHome { home in
-            #expect(AgentApp.allCases.first == .claudeDesktop)
+            #expect(AgentApp.allCases.map(\.name) == [
+                "Claude Desktop", "Claude Code", "Codex", "Cursor", "Antigravity", "VS Code",
+            ])
             #expect(AgentApp.allCases.allSatisfy { home.connector().status(of: $0) == .notInstalled })
             try home.makeFolder(".cursor")
             #expect(home.connector().status(of: .cursor) == .available)
-            #expect(home.connector().status(of: .windsurf) == .notInstalled)
+            #expect(home.connector().status(of: .antigravity) == .notInstalled)
+            // Gemini CLI alone shares the parent folder.
+            try home.makeFolder(".gemini")
+            #expect(home.connector().status(of: .antigravity) == .notInstalled)
+            try home.makeFolder(".gemini/antigravity")
+            #expect(home.connector().status(of: .antigravity) == .available)
+        }
+    }
+
+    @Test func detectsAntigravityFromItsAppAlone() throws {
+        try withHome { home in
+            try home.makeFolder("Apps/Antigravity.app")
+            let connector = AgentConnector(
+                homeURL: home.url,
+                executablePath: Home.executable,
+                applicationDirectories: [home.url.appending(path: "Apps")]
+            )
+            #expect(connector.status(of: .antigravity) == .available)
+            try connector.connect(.antigravity)
+            #expect(connector.status(of: .antigravity) == .connected)
+            #expect(home.exists(".gemini/antigravity/mcp_config.json"))
+        }
+    }
+}
+
+/// Antigravity keeps its settings and skills in `~/.gemini/config` and links to them from its own folder.
+@Suite struct AgentSymlinkTests {
+    private static let config = ".gemini/config/mcp_config.json"
+    private static let skill = ".gemini/config/skills/pinpoint/SKILL.md"
+    private static let existing = #"{"mcpServers": {"paper": {"command": "npx", "args": ["paper"]}}}"#
+
+    private func link(_ path: String, to target: URL, in home: Home) throws {
+        try FileManager.default.createSymbolicLink(at: home.url.appending(path: path), withDestinationURL: target)
+    }
+
+    private func isLink(_ path: String, in home: Home) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: home.url.appending(path: path).path)) != nil
+    }
+
+    @Test func editsAntigravityThroughLinksInsideHome() throws {
+        try withHome { home in
+            try home.makeFolder(".gemini/antigravity")
+            try home.makeFolder(".gemini/config/skills")
+            try Data(Self.existing.utf8).write(to: home.url.appending(path: Self.config))
+            try link(".gemini/antigravity/mcp_config.json", to: home.url.appending(path: Self.config), in: home)
+            try link(".gemini/antigravity/skills", to: home.url.appending(path: ".gemini/config/skills"), in: home)
+
+            let connector = home.connector()
+            #expect(connector.status(of: .antigravity) == .available)
+            try connector.connect(.antigravity)
+            #expect(connector.status(of: .antigravity) == .connected)
+            let servers = try #require(home.json(.antigravity)["mcpServers"] as? [String: [String: Any]])
+            #expect(servers["pinpoint"]?["command"] as? String == Home.executable)
+            #expect(servers["pinpoint"]?["args"] as? [String] == ["--mcp"])
+            #expect(servers["paper"]?["command"] as? String == "npx")
+            #expect(try home.text(Self.config).contains("pinpoint"))
+            #expect(try home.text(Self.skill) == AgentConnector.skill)
+
+            try connector.disconnect(.antigravity)
+            #expect(try home.text(Self.config) == Self.existing)
+            #expect(!home.exists(".gemini/config/skills/pinpoint"))
+            #expect(home.exists(".gemini/config/skills"))
+            #expect(isLink(".gemini/antigravity/mcp_config.json", in: home))
+            #expect(isLink(".gemini/antigravity/skills", in: home))
+        }
+    }
+
+    @Test func leavesFilesOutsideHomeAlone() throws {
+        try withHome { home in
+            try withHome { elsewhere in
+                let target = elsewhere.url.appending(path: "mcp_config.json")
+                let connected = #"{"mcpServers": {"pinpoint": {"command": "\#(Home.executable)", "args": ["--mcp"]}}}"#
+                try home.makeFolder(".gemini/antigravity")
+                try link(".gemini/antigravity/mcp_config.json", to: target, in: home)
+                for text in [Self.existing, connected] {
+                    try Data(text.utf8).write(to: target)
+                    #expect(home.connector().status(of: .antigravity) == .available)
+                    guard case .unreadableConfig = connectError(home, .antigravity) else {
+                        Issue.record("expected unreadableConfig")
+                        return
+                    }
+                    #expect(throws: AgentConnectorError.self) { try home.connector().disconnect(.antigravity) }
+                    #expect(try elsewhere.text("mcp_config.json") == text)
+                }
+            }
+        }
+    }
+
+    /// A sibling whose name starts like the home folder's isn't inside it, and neither is a linked parent folder.
+    @Test func leavesLinkedFoldersOutsideHomeAlone() throws {
+        try withHome { home in
+            let sibling = URL(filePath: home.url.path(percentEncoded: false) + "-backup")
+            defer { try? FileManager.default.removeItem(at: sibling) }
+            try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+            try home.makeFolder(".gemini")
+            try link(".gemini/antigravity", to: sibling, in: home)
+            guard case .unreadableConfig = connectError(home, .antigravity) else {
+                Issue.record("expected unreadableConfig")
+                return
+            }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: sibling.path).isEmpty)
+        }
+    }
+
+    @Test func connectsWithoutTheSkillWhenItsFolderIsOutsideHome() throws {
+        try withHome { home in
+            try withHome { elsewhere in
+                try home.makeFolder(".gemini/antigravity")
+                try link(".gemini/antigravity/skills", to: elsewhere.url, in: home)
+                try home.connector().connect(.antigravity)
+                #expect(home.connector().status(of: .antigravity) == .connected)
+                #expect(try FileManager.default.contentsOfDirectory(atPath: elsewhere.url.path).isEmpty)
+            }
+        }
+    }
+
+    /// Opening a pipe would hang, so this also proves none of them is opened.
+    @Test(arguments: ["pipe", "folder", "nowhere"])
+    func leavesAnythingButARegularFileAlone(_ kind: String) throws {
+        try withHome { home in
+            try home.makeFolder(".gemini/antigravity")
+            let target = home.url.appending(path: "target")
+            switch kind {
+            case "pipe": #expect(mkfifo(target.path, 0o600) == 0)
+            case "folder": try home.makeFolder("target")
+            default: break
+            }
+            try link(".gemini/antigravity/mcp_config.json", to: target, in: home)
+            #expect(home.connector().status(of: .antigravity) == .available)
+            guard case .unreadableConfig = connectError(home, .antigravity) else {
+                Issue.record("expected unreadableConfig")
+                return
+            }
+            #expect(isLink(".gemini/antigravity/mcp_config.json", in: home))
+            #expect(home.exists("target") == (kind != "nowhere"))
         }
     }
 }
@@ -305,8 +441,8 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
         (.vsCode, #"{"servers": {"pinpoint": {"type": "http", "url": "https://pinpoint.example.com/mcp"}}}"#),
         // Pinpoint's own command doesn't make up for a remote transport, or for other arguments.
         (.cursor, #"{"mcpServers": {"pinpoint": {"url": "https://a.example.com", \#(mixed)}}}"#),
-        (.windsurf, #"{"mcpServers": {"pinpoint": {"serverUrl": "https://a.example.com", \#(mixed)}}}"#),
-        (.geminiCLI, #"{"mcpServers": {"pinpoint": {"httpUrl": "https://a.example.com", \#(mixed)}}}"#),
+        (.antigravity, #"{"mcpServers": {"pinpoint": {"serverUrl": "https://a.example.com", \#(mixed)}}}"#),
+        (.antigravity, #"{"mcpServers": {"pinpoint": {"httpUrl": "https://a.example.com", \#(mixed)}}}"#),
         (.vsCode, #"{"servers": {"pinpoint": {"type": "sse", \#(mixed)}}}"#),
         (.codex, "[mcp_servers.pinpoint]\ncommand = \"\(Home.executable)\"\nargs = [\"--mcp\"]\nurl = \"https://a.example.com\"\n"),
         (.cursor, #"{"mcpServers": {"pinpoint": {"command": "/opt/Pinpoint", "args": ["--serve"]}}}"#),

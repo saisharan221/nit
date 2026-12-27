@@ -111,7 +111,7 @@ scripts/
   3. `pinpoint_get_session` (sessionId: String, includeImages: Bool = true) — fetches a specific session by ID.
 - **Built-in CLI mode:** `Pinpoint --latest` prints the latest session's `bundle.md` to stdout; `Pinpoint --list` prints recent sessions as JSON.
 - **`Copy N Pins`** in the Review window (and **Copy Brief** in the menubar) copies the clean Markdown brief of every checked pin (with absolute image paths) straight to the clipboard for pasting into any AI chat. **Copy Pin** copies only the open one.
-- **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Cursor, Codex, Windsurf, VS Code or Gemini CLI. It changes only the `pinpoint` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. A config it can't read is never written, and a `pinpoint` entry some other server owns is never changed or removed.
+- **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Codex, Cursor, Antigravity or VS Code. It changes only the `pinpoint` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. Symlinks are followed only to regular files inside the home folder (Antigravity links to `~/.gemini/config`). A config it can't read is never written, and a `pinpoint` entry some other server owns is never changed or removed.
 
 ## 7. Linear Ticket Strategy
 - Team key is empty by default: a workspace with one team is picked automatically, otherwise shipping asks for a team key and lists the choices.
