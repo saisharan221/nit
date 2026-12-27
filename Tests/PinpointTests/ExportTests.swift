@@ -1287,6 +1287,27 @@ extension [LinearStub.Call] {
         }
     }
 
+    /// One of the two turns out to be filed already, so the other goes alone.
+    @Test func whatIsLeftAfterARetryDoesNotTellTheWholeStory() async throws {
+        try await withWalkthrough(["First", "Second"]) { _, session, directory in
+            var session = session
+            session.summary = "Both are broken."
+            session.pins[0].linearSubmissionKey = "filed-before"
+            let (urlSession, calls) = LinearStub.session { call, prior in
+                call.isOperation("issues")
+                    ? (200, #"{"data":{"issues":{"nodes":[{"id":"i","identifier":"VID-9","url":"https://linear.app/VID-9","title":"First","comments":{"nodes":[{"id":"c"}]}}]}}}"#)
+                    : LinearStub.happyPath(call, prior)
+            }
+            let results = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: true
+            )
+            #expect(results.map(\.identifier) == ["VID-9", "VID-1"])
+            let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
+            #expect(description.contains("Second") && !description.contains("Both are broken") && !description.contains("recording.mp4"))
+            #expect(!calls().operations("commentCreate").contains { ($0.input["body"] as? String)?.contains("choppy") == true })
+        }
+    }
+
     @Test func separateIssuesAndPartialSelectionsLeaveTheRecordingOut() async throws {
         try await withWalkthrough(["First", "Second"]) { _, session, directory in
             var partial = session

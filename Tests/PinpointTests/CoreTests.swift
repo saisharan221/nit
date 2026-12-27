@@ -78,6 +78,34 @@ import Testing
         #expect(SecretRedactor.redactLabelled([String]()) == [])
     }
 
+    @Test(arguments: [
+        ("Open /cb?code=sample-code-123, then wait.", "Open /cb, then wait."), ("(app.test/cb?tab=1&code=abc#top)", "(app.test/cb?tab=1#top)"),
+        ("See ?code=abc", "See "), ("/cb?next=%2Flogin%3Fcode%3Dabc", "/cb?next=%2Flogin"), ("Is it? a=b", "Is it? a=b"),
+        ("/find?q=café&page=2", "/find?q=café&page=2"), ("https://a.test/cb?code= sample-code-123 fails", "https://a.test/cb [REDACTED] fails"),
+        ("The key sk-ant- abc123def456 leaks", "The key [REDACTED] leaks"),
+    ])
+    func hidesParametersOfRelativeAddresses(input: String, expected: String) {
+        #expect(SecretRedactor.redactLabelled(input) == expected)
+        #expect(SecretRedactor.redactLabelled(expected) == expected)
+    }
+
+    @Test(arguments: [
+        (["At https://example.com/cb?code=", "sample-code-123 it fails."], ["At https://example.com/cb", "[REDACTED] it fails."]),
+        (["At /cb?tab=2&code=sample-", "code-123, it fails."], ["At /cb?tab=2", "[REDACTED], it fails."]),
+        (["At /cb?code=", "sample-", "code-123 it fails."], ["At /cb", "[REDACTED]", "[REDACTED] it fails."]),
+        (["The key is sk-ant-abc", "def123456789 here."], ["The key is [REDACTED]", "[REDACTED] here."]),
+        (["Send Bearer", "abc123def456 along."], ["Send Bearer", "[REDACTED] along."]),
+        (["It says password=", "hunter2 there."], ["It says password=", "[REDACTED] there."]),
+        // Whole, and followed by an ordinary word.
+        (["At /cb?code=abc", "and it fails."], ["At /cb", "and it fails."]), (["At /find?q=", "shoes."], ["At /find?q=", "shoes."]),
+        (["The key is sk-ant-abcdefghijkl", "which leaks."], ["The key is [REDACTED]", "which leaks."]),
+        (["Nothing", "", "to hide."], ["Nothing", "", "to hide."]),
+    ])
+    func hidesSecretsCutInTwo(texts: [String], expected: [String]) {
+        #expect(SecretRedactor.redactLabelled(texts) == expected)
+        #expect(SecretRedactor.redactLabelled(expected) == expected)
+    }
+
     @Test func detectsSensitiveFields() {
         #expect(SecretRedactor.isSensitiveField(role: "AXTextField", subrole: "AXSecureTextField", title: nil))
         #expect(SecretRedactor.isSensitiveField(role: "AXTextField", subrole: nil, title: "New Password"))

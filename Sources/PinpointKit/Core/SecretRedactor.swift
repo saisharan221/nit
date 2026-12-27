@@ -81,28 +81,42 @@ public enum SecretRedactor {
     /// Sanitizes URLs embedded anywhere in the text, then replaces recognizable secrets with `[REDACTED]`.
     /// Idempotent, and always call it before truncating so a cut can't hide part of a secret.
     public static func redact(_ text: String) -> String {
-        redactTokens(sanitizingEmbeddedURLs(in: text))
+        // First, since the address that gives such a value away loses its parameter next.
+        var texts = [text]
+        hide(detachedValue, in: &texts, onlyAcrossTexts: false)
+        return redactTokens(sanitizingEmbeddedURLs(in: texts[0]))
     }
 
-    /// Also hides what follows a label like `Password: …`, which `redact` leaves alone since testers write that in notes.
+    /// Also cleans addresses without a scheme, like `/cb?code=…`, and hides what follows a label like `Password: …`, which `redact` leaves alone since testers write that in notes.
     /// For titles, speech, what other apps call their windows, and everything that is exported: there a wrong guess costs
     /// one word and a missed one shows a password.
     static func redactLabelled(_ text: String) -> String {
-        redact(text).replacingOccurrences(of: labelledSecret, with: "$1\(placeholder)", options: .regularExpression)
+        sanitizingRelativeURLs(in: redact(text)).replacingOccurrences(of: labelledSecret, with: "$1\(placeholder)", options: .regularExpression)
     }
 
     /// For texts that follow each other, like the segments of a transcript: also hides a secret whose label or first
     /// words are in an earlier one. Returns one text for each.
     static func redactLabelled(_ texts: [String]) -> [String] {
-        var texts = texts.map(redact)
+        var texts = texts
+        // Before anything is taken out that shows where the rest of a secret is.
+        for pattern in [detachedValue, assignedSecret, bearerToken] { hide(pattern, in: &texts) }
+        hideBrokenSecrets(in: &texts)
+        texts = texts.map(redact)
+        hide(secretAcrossTexts, in: &texts)
+        return texts.map(redactLabelled)
+    }
+
+    /// Hides the second group of every match, which may run from one text into the next.
+    private static func hide(_ pattern: NSRegularExpression, in texts: inout [String], onlyAcrossTexts: Bool = true) {
         var ranges: [NSRange] = []
         for text in texts {
             ranges.append(NSRange(location: ranges.last.map { $0.upperBound + 1 } ?? 0, length: text.utf16.count))
         }
         let joined = texts.joined(separator: "\n")
-        for match in secretAcrossTexts.matches(in: joined, range: NSRange(joined.startIndex..., in: joined)).reversed() {
-            // One within a single text is found again below, however long its quote is.
-            guard !ranges.contains(where: { NSIntersectionRange($0, match.range) == match.range }) else { continue }
+        for match in pattern.matches(in: joined, range: NSRange(joined.startIndex..., in: joined)).reversed() {
+            // One within a single text is found again there, however long its quote is.
+            if onlyAcrossTexts, ranges.contains(where: { NSIntersectionRange($0, match.range) == match.range }) { continue }
+            if pattern === detachedValue, !isSensitiveParameter((joined as NSString).substring(with: match.range(at: 1))) { continue }
             for index in texts.indices {
                 let part = NSIntersectionRange(ranges[index], match.range(at: 2))
                 guard part.length > 0 else { continue }
@@ -110,8 +124,88 @@ public enum SecretRedactor {
                 texts[index] = (texts[index] as NSString).replacingCharacters(in: local, with: placeholder)
             }
         }
-        return texts.map(redactLabelled)
     }
+
+    /// Hides secrets that were cut in two, like `sk-ant-abc` and `def123`, along with the rest of an address's parameter.
+    private static func hideBrokenSecrets(in texts: inout [String]) {
+        var hidden = texts.map { _ in IndexSet() }
+        // The unbroken characters that the texts so far end in, and where each part of them is.
+        var tail = ""
+        var parts: [(text: Int, range: NSRange)] = []
+        for (index, text) in texts.enumerated() {
+            let words = word.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range)
+            guard let first = words.first, let last = words.last else { continue }
+            let head = (text as NSString).substring(with: first)
+            var start = 0
+            let secrets = tail.isEmpty ? [] : brokenSecrets(in: tail, continuedBy: head)
+            for part in parts + [(index, first)] {
+                for secret in secrets {
+                    let shared = NSIntersectionRange(secret, NSRange(location: start, length: part.range.length))
+                    guard shared.length > 0 else { continue }
+                    let location = shared.location - start + part.range.location
+                    hidden[part.text].insert(integersIn: location..<location + shared.length)
+                }
+                start += part.range.length
+            }
+            if words.count > 1 { (tail, parts) = ("", []) }
+            tail += (text as NSString).substring(with: last)
+            parts.append((index, last))
+        }
+        for index in texts.indices {
+            for range in hidden[index].rangeView.reversed() {
+                texts[index] = (texts[index] as NSString).replacingCharacters(in: NSRange(range), with: placeholder)
+            }
+        }
+    }
+
+    /// Where `tail + head` holds a secret that neither holds all of.
+    private static func brokenSecrets(in tail: String, continuedBy head: String) -> [NSRange] {
+        var head = head
+        while let last = head.last, trailingPunctuation.contains(last) { head.removeLast() }
+        let joined = tail + head
+        let whole = NSRange(location: 0, length: joined.utf16.count)
+        let cut = tail.utf16.count
+        // A secret that could end where the text does is only taken to go on if it looks unfinished, or the rest random.
+        let goesOn = "-_%=+/~".contains(tail.last ?? " ")
+            || looksRandom(head) && !trailingPunctuation.contains(tail.last ?? " ")
+        var secrets: [NSRange] = []
+        for match in parameter.matches(in: joined, range: whole) where match.range.location < cut && match.range.upperBound > cut {
+            let value = match.range(at: 2)
+            guard isSensitiveParameter((joined as NSString).substring(with: match.range(at: 1))), value.location >= cut || goesOn
+            else { continue }
+            // The start goes with the rest of the parameter when the address is cleaned.
+            let location = max(cut, value.location)
+            secrets.append(NSRange(location: location, length: value.upperBound - location))
+        }
+        for rule in rules {
+            for match in rule.regex.matches(in: joined, range: whole) where match.range.location < cut && match.range.upperBound > cut {
+                let isWholeBefore = rule.regex.matches(in: tail, range: NSRange(location: 0, length: cut))
+                    .contains { $0.range.upperBound == cut }
+                guard !isWholeBefore || goesOn else { continue }
+                // After the label, if the rule has one.
+                let location = match.numberOfRanges > 2 ? match.range(at: 2).upperBound : match.range.location
+                secrets.append(NSRange(location: location, length: match.range.upperBound - location))
+            }
+        }
+        return secrets
+    }
+
+    private static func looksRandom(_ text: String) -> Bool {
+        text.count >= 20 || text.contains(where: \.isNumber) || text.contains(/[a-z][A-Z]/)
+    }
+
+    private static let word = try! NSRegularExpression(pattern: #"\S+"#)
+    /// A parameter of an address, which may itself be inside another one's encoded value.
+    private static let parameterName = #"(?i)(?:[?&#;]|%3F|%26|%23)([^\s=&?#;%]+)(?:=|%3D)"#
+    private static let parameter = try! NSRegularExpression(pattern: parameterName + #"([^\s&#]*)"#)
+    /// A parameter whose value comes after a space or line break.
+    private static let detachedValue = try! NSRegularExpression(pattern: parameterName + #"\s+(?!\[REDACTED\])(\S+)"#)
+    private static let assignedSecret = try! NSRegularExpression(
+        pattern: #"(?i)\b([\w-]*(?:token|secret|password|passwd|api[_-]?key|signature)"?\s*=\s*"?)(?!\[REDACTED\])([^\s"&]+)"#
+    )
+    private static let bearerToken = try! NSRegularExpression(
+        pattern: #"(?i)\b(bearer\s+)((?=\S*\d|\S{20})[A-Za-z0-9._~+/=-]+)"#
+    )
 
     private static let labelledSecret = labelledSecretPattern(quoteLength: "*")
     /// A quote that is never closed must not take the rest of the transcript with it.
@@ -143,6 +237,27 @@ public enum SecretRedactor {
                 range = range.lowerBound..<result.index(before: range.upperBound)
             }
             result.replaceSubrange(range, with: strippingSecrets(fromURL: String(result[range]), depth: 0))
+        }
+        return result
+    }
+
+    /// Starts only where a word does, so a long one is read once.
+    private static let relativeURL = try! NSRegularExpression(
+        pattern: #"(?<![^\s<>"'`\[\]])[^\s<>"'`\[\]?#]*+[?#](?:\[REDACTED\]|[^\s<>"'`\[\]])++"#
+    )
+
+    /// Handles what `sanitizingEmbeddedURLs` doesn't take for an address: `/cb?code=…`, `app.test/cb?code=…`, `?code=…`.
+    private static func sanitizingRelativeURLs(in text: String) -> String {
+        var result = text
+        for match in relativeURL.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range, in: result) else { continue }
+            var url = result[range]
+            while let last = url.last, trailingPunctuation.contains(last) { url.removeLast() }
+            guard url.contains("="), !url.contains("://"), let start = url.firstIndex(where: { $0 == "?" || $0 == "#" }) else { continue }
+            let anchor = url[start...].firstIndex(of: "#") ?? url.endIndex
+            let query = strippingPairs(String(url[start..<anchor].dropFirst()), depth: 0).map { "?" + $0 } ?? ""
+            let fragment = sanitizeFragment(String(url[anchor...].dropFirst()), depth: 0).map { $0.isEmpty ? "" : "#" + $0 } ?? ""
+            result.replaceSubrange(url.startIndex..<url.endIndex, with: url[..<start] + query + fragment)
         }
         return result
     }
@@ -179,6 +294,11 @@ public enum SecretRedactor {
         Rule(#"\bxox[abeprs]-[A-Za-z0-9-]{8,}"#),
         Rule(#"\bAKIA[A-Z0-9]{16}\b"#),
         Rule(#"\bAIza[A-Za-z0-9_-]{35}"#),
+        // One of those with a space in it.
+        Rule(
+            #"\b(?:sk-ant-|gsk_|lin_(?:api|oauth)_|(?:gh[pousr]|github_pat)_|xox[abeprs]-)"#
+                + #"(?:[A-Za-z0-9_-]{0,11}\s+(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{4,}|\s+[A-Za-z0-9_-]{8,})"#
+        ),
         // `password=…` and `"password": "…"`. A bare `Password: …` is left alone since testers write that in notes.
         Rule(
             #"(?i)\b([\w-]*(?:token|secret|password|passwd|api[_-]?key|signature))("?\s*=\s*"?|"\s*:\s*")(?!\[REDACTED\])[^\s"&]+"#,
@@ -225,6 +345,9 @@ extension PinItem {
         pin.title = SecretRedactor.redactLabelled(title)
         pin.note = SecretRedactor.redact(note)
         pin.expectedBehavior = SecretRedactor.redact(expectedBehavior)
+        pin.ownText.title?.text = SecretRedactor.redactLabelled(ownText.title?.text ?? "")
+        pin.ownText.note = ownText.note.map(SecretRedactor.redact)
+        pin.ownText.expectedBehavior?.text = SecretRedactor.redact(ownText.expectedBehavior?.text ?? "")
         pin.rawVoiceTranscript = rawVoiceTranscript.map(SecretRedactor.redactLabelled)
         pin.appName = SecretRedactor.redactLabelled(appName)
         pin.windowTitle = windowTitle.map(SecretRedactor.redactLabelled)

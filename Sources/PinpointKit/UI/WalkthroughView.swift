@@ -16,7 +16,7 @@ struct WalkthroughView: View {
                     Text(title).font(.system(size: 20, weight: .semibold)).textSelection(.enabled)
                 }
                 if let summary = model.session.summary { SummaryBlock(model: model, summary: summary) }
-                if let notice = model.rewriteNotice { Note(notice) }
+                if let notice = model.rewriteNotice, model.noticePinID == nil { Note(notice) }
                 if let player {
                     PlayerView(player: player)
                         .containerRelativeFrame(.vertical) { height, _ in min(max(height * 0.55, 230), 560) }
@@ -36,7 +36,9 @@ struct WalkthroughView: View {
                 if !model.session.exportsWalkthrough {
                     Text(model.selectedCount == 0
                         ? "Every highlight is unchecked, so nothing is copied or shipped."
-                        : "Only the checked highlights are copied and shipped, without the walkthrough.")
+                        : model.session.pins.contains { $0.isSelectedForExport && $0.drawsOnWholeSession }
+                            ? "Only the checked highlights are copied and shipped, without the walkthrough. Their text goes back to what you said about each one."
+                            : "Only the checked highlights are copied and shipped, without the walkthrough.")
                         .font(.system(size: 12))
                         .foregroundStyle(PinpointTheme.inkSecondary)
                 }

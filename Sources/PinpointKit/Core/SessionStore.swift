@@ -247,13 +247,15 @@ public actor SessionStore {
     }
 
     /// Removes a pin and its PNGs. Other pins keep their indexes. Its "before" keyframe loses its protection unless
-    /// another pin uses it, and the keyframe cap applies again. A generated session title and summary go too.
+    /// another pin uses it, and the keyframe cap applies again. Whatever else may repeat what the pin said goes too: a
+    /// generated session title and summary, and what a rewrite of the whole session wrote about the other pins.
     @discardableResult
     public func removePin(id: UUID, sessionID: String) throws -> QASession {
         var session = try loadSession(id: sessionID)
         guard let removed = session.pins.first(where: { $0.id == id }) else { return session }
         session.pins.removeAll { $0.id == id }
         session.clearGeneratedText()
+        _ = session.restoreOwnText()
         let referenced = Set(session.pins.compactMap(\.beforeKeyframePath))
         for index in session.keyframes.indices {
             session.keyframes[index].isPinned = referenced.contains(session.keyframes[index].relativePath)

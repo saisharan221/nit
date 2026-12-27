@@ -5,13 +5,27 @@ import Testing
 /// Apple's model, standing in when the cloud fails.
 private struct FakePolisher: TicketPolishing {
     var availability = OnDeviceAvailability.available
+    /// Holds back every answer until opened.
+    var gate: Gate?
 
     func polish(_ ticket: TicketInput) async throws -> StructuredTicketResult {
+        await gate?.wait()
         guard availability.isAvailable else { throw CancellationError() }
         return StructuredTicketResult(title: "By Apple", note: "Apple’s note.")
     }
 
     func summarizeSessionTitle(for input: SessionTitleInput) async throws -> String? { "Named by Apple’s model" }
+}
+
+private final class Gate: Sendable {
+    private let opened = Log<Bool>()
+    private let arrivals = Log<Bool>()
+    var isReached: Bool { !arrivals.values.isEmpty }
+    func open() { opened.append(true) }
+    func wait() async {
+        arrivals.append(true)
+        for _ in 0..<2000 where opened.values.isEmpty { try? await Task.sleep(for: .milliseconds(2)) }
+    }
 }
 
 private let unavailable = FakePolisher(availability: .unavailable(reason: "No"))
@@ -27,11 +41,14 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
 private final class HeldKey: @unchecked Sendable {
     private let released = DispatchSemaphore(value: 0)
     private let asks = Log<String>()
+    private let answers = Log<String>()
     var isAsked: Bool { !asks.values.isEmpty }
+    var hasAnswered: Bool { !answers.values.isEmpty }
 
     func read(_ key: String) -> KeychainRead {
         asks.append(key)
         _ = released.wait(timeout: .now() + 5)
+        answers.append(key)
         return .found(key)
     }
 
@@ -55,8 +72,9 @@ private func anthropic(_ text: String, stop: String = "end_turn") -> String {
     json(["type": "message", "content": [["type": "text", "text": text]], "stop_reason": stop])
 }
 
-private func chat(_ text: String, finish: String = "stop") -> String {
-    json(["choices": [["message": ["role": "assistant", "content": text], "finish_reason": finish]]])
+private func chat(_ text: String, finish: String = "stop", refusal: String? = nil) -> String {
+    let message: [String: Any] = ["role": "assistant", "content": text, "refusal": refusal ?? NSNull()]
+    return json(["choices": [["message": message, "finish_reason": finish]]])
 }
 
 private func newKey() -> String { "sk-ant-\(UUID().uuidString)" }
@@ -77,7 +95,13 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
 // MARK: - Request and answer
 
 @Suite struct CloudTicketSynthesizerTests {
-    private let input = WholeSessionSynthesisInput(spoken(["Export does nothing."]))
+    private let input = WholeSessionSynthesisInput(spoken(["Export does nothing."], pins: [
+        PinItem(index: 1, appName: "Notes"), PinItem(index: 2, appName: "Notes"),
+    ]))
+
+    private func synthesis(from text: String, speech: String = "Export", highlights: Set<Int> = [1, 2]) -> SessionSynthesis? {
+        CloudTicketSynthesizer.synthesis(from: text, speech: speech, highlightIndexes: highlights)
+    }
 
     private func synthesizer(_ provider: WritingProvider, key: String?) throws -> CloudTicketSynthesizer {
         let service = CloudTicketSynthesizer(
@@ -128,7 +152,9 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         (401, #"{"error":{"message":"bad key"}}"#), (429, "{}"), (500, "oops"), (200, #"{"type":"error","error":{"message":"overloaded"}}"#),
         (200, "{}"), (200, anthropic("{}")), (200, anthropic("I can’t help with that.")), (200, anthropic(#"{"sessionTitle":"#)),
         (200, anthropic(written(), stop: "max_tokens")), (200, anthropic(written(), stop: "refusal")),
-        (200, chat(written(), finish: "length")),
+        (200, chat(written(), finish: "length")), (200, chat(written(), refusal: "I can’t help with that.")),
+        (200, anthropic("[\(written())]")), (200, anthropic(written() + "\nI hope this helps!")),
+        (200, anthropic(written(title: "", summary: " ", highlights: [["index": 9, "title": "Ghost", "observed": "Not there."]]))),
     ])
     func refusesAnythingElseWithoutQuotingIt(status: Int, answer: String) async throws {
         let key = newKey()
@@ -154,10 +180,48 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         await #expect(throws: PinpointError.writingFailed("Anthropic couldn’t be reached.")) { try await offline.synthesize(input) }
     }
 
-    @Test(arguments: ["```json\n%@\n```", "```\n%@\n```", "Here you go: %@"])
+    @Test(arguments: ["```json\n%@\n```", "```\n%@\n```", " %@\n"])
     func stripsCodeFences(wrapper: String) {
         let text = wrapper.replacingOccurrences(of: "%@", with: written())
-        #expect(CloudTicketSynthesizer.synthesis(from: text, speech: "Export")?.highlights.count == 2)
+        #expect(synthesis(from: text)?.highlights.count == 2)
+    }
+
+    @Test(arguments: [
+        "%@\nI hope this helps!", "Here you go: %@", "[%@]", "```json\n[%@]\n```", "```json\n%@\n```\nAnything else?",
+        "```json\n%@", "%@ %@",
+    ])
+    func refusesAnythingAroundTheJSON(wrapper: String) {
+        #expect(synthesis(from: wrapper.replacingOccurrences(of: "%@", with: written())) == nil)
+    }
+
+    @Test func refusesARefusalThatStillHasContent() async throws {
+        let key = newKey()
+        StubbedServer.answer(key) { _ in (200, chat(written(), refusal: "I can’t help with that.")) }
+        let service = try synthesizer(.openai, key: key)
+        await #expect(throws: PinpointError.self) { try await service.synthesize(input) }
+        StubbedServer.answer(key) { _ in (200, chat(written())) }
+        #expect(try await service.synthesize(input).highlights.count == 2)
+    }
+
+    @Test func leavesOutUnknownAndRepeatedHighlights() throws {
+        func entry(_ index: Int, _ observed: String) -> [String: Any] { ["index": index, "title": "T", "observed": observed] }
+        let text = written(highlights: [entry(1, "One."), entry(2, "Two."), entry(2, "Two again."), entry(7, "Ghost.")])
+        #expect(synthesis(from: text)?.highlights.keys.sorted() == [1])
+        #expect(synthesis(from: written(title: "", summary: "", highlights: [entry(7, "Ghost.")])) == nil)
+        #expect(synthesis(from: written(title: "", summary: "", highlights: [entry(2, "Two."), entry(2, "Again.")])) == nil)
+    }
+
+    @Test func scrubsAddressesFromTheAnswer() throws {
+        let secret = "sample-code-123"
+        let result = try #require(synthesis(from: written(
+            title: "Login at /cb?code=\(secret) fails", summary: "Opening https://example.com/cb?code=\n\(secret) fails.",
+            highlights: [[
+                "index": 1, "title": "Opens https://example.com/cb?code=", "observed": "\(secret) is shown at /cb?code=\(secret).",
+                "expectedBehavior": "/cb?code=\(secret) is hidden.",
+            ]]
+        )))
+        #expect(!String(describing: result).contains("sample") && !String(describing: result).contains("code="))
+        #expect(result.title == "Login at /cb fails" && result.highlights[1]?.expectedBehavior == "/cb is hidden.")
     }
 
     @Test func scrubsSecretsAndUnspokenBrowsersFromTheAnswer() throws {
@@ -166,14 +230,14 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
             ["index": 1, "title": "Broken in Chrome", "observed": "The key \(secret) shows.", "expectedBehavior": "Works in Strawberry."],
             ["index": 2, "title": "Slow", "observed": "Slow in Strawberry."],
         ])
-        let result = try #require(CloudTicketSynthesizer.synthesis(from: text, speech: "The key shows."))
+        let result = try #require(synthesis(from: text, speech: "The key shows."))
         #expect(result.title == nil && result.summary == nil && result.highlights[2] == nil)
         let first = try #require(result.highlights[1])
         #expect(first.note == "The key [REDACTED] shows." && !first.title.contains("Chrome") && !first.title.contains(secret))
         #expect(first.expectedBehavior.isEmpty)
 
-        #expect(CloudTicketSynthesizer.synthesis(from: written(summary: "Broken in Strawberry."), speech: "Export")?.summary == nil)
-        let named = CloudTicketSynthesizer.synthesis(from: written(summary: "Broken in Safari."), speech: "It breaks in Safari.")
+        #expect(synthesis(from: written(summary: "Broken in Strawberry."))?.summary == nil)
+        let named = synthesis(from: written(summary: "Broken in Safari."), speech: "It breaks in Safari.")
         #expect(named?.summary == "Broken in Safari.")
     }
 }
@@ -201,6 +265,36 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         session.pins = [pin]
         let input = WholeSessionSynthesisInput(session)
         for secret in ["hunter2", "sk-ant"] { #expect(!input.prompt.contains(secret) && !input.speech.contains(secret)) }
+    }
+
+    @Test(arguments: [
+        ["Opened /cb?code=sample-code-123 there."], ["It is https://example.com/cb?code=", "sample-code-123 and it fails."],
+        ["It is /cb?code=sample-", "code-123 and it fails."], ["It is /cb?co", "de=sample-code-123 there."],
+    ])
+    func hidesWhatAnAddressCarries(sentences: [String]) {
+        var session = spoken(sentences)
+        var pin = dictatedPin(sentences.joined(separator: " "), from: session.transcriptSegments.map(\.id))
+        pin.index = 1
+        // Speech whose segments are gone is only known as a whole.
+        var loose = dictatedPin(sentences.joined(separator: " "))
+        loose.index = 2
+        session.pins = sentences.contains { $0.hasSuffix("-") || $0.hasSuffix("?co") } ? [pin] : [pin, loose]
+        let input = WholeSessionSynthesisInput(session)
+        for text in [input.prompt, input.speech] {
+            #expect(!text.contains("sample") && !text.contains("code-123") && text.contains("/cb"), "\(text)")
+        }
+    }
+
+    @Test func alwaysHoldsTheHighlightAskedAbout() {
+        let pins = (1...25).map { PinItem(index: $0, note: "Typed \($0). " + String(repeating: "word ", count: 190), appName: "Notes") }
+        var session = spoken([String(repeating: "speech ", count: 3_000)], pins: pins)
+        for index in 0..<24 { session.pins[index].rawVoiceTranscript = pins[index].note }
+        #expect(!WholeSessionSynthesisInput(session).prompt.contains("Typed 25."))
+        let input = WholeSessionSynthesisInput(session, includingNoteOf: pins[24].id)
+        #expect(input.prompt.contains("Highlight #25 at") && input.prompt.contains("Said: Typed 25."))
+        #expect(input.prompt.contains("Highlight #1 at") && input.prompt.contains("Transcript:\n[00:00] speech"))
+        #expect(input.prompt.count <= WholeSessionSynthesisInput.characterLimit)
+        #expect(input.highlightIndexes.contains(25) && !input.highlightIndexes.contains(24))
     }
 
     @Test func isCutOnlyAfterRedacting() {
@@ -293,6 +387,25 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         #expect(session().asReviewed(partial).summary == nil)
     }
 
+    @Test func isLeftOutOnceAHighlightWasShippedAlone() throws {
+        var shipped = session()
+        shipped.pins[0].linearIssueIdentifier = "VID-1"
+        shipped.title = "Generated"
+        shipped.isAutoGeneratedTitle = true
+        let rest = LinearClient.unshipped(shipped, pinIDs: shipped.pins.map(\.id))
+        #expect(rest.pins.map(\.index) == [2] && rest.summary == nil && rest.transcriptSegments.isEmpty && rest.exportedTitle == nil)
+        #expect(!LinearTicket.description(of: rest, pins: rest.pins, video: .none, assetURLs: [:]).contains("Export"))
+        #expect(LinearTicket.context(of: rest, pins: rest.pins, trails: [[]], isWhole: true, assetURLs: [:]) == nil)
+
+        let whole = session()
+        #expect(LinearClient.unshipped(whole, pinIDs: whole.pins.map(\.id)).summary != nil)
+        var bare = whole
+        bare.pins = []
+        #expect(LinearClient.unshipped(bare, pinIDs: []) == bare)
+        shipped.pins[1].linearIssueIdentifier = "VID-2"
+        #expect(LinearClient.unshipped(shipped, pinIDs: []).transcriptSegments.isEmpty)
+    }
+
     @Test func reachesAgentsThroughMCP() async throws {
         try await withController(SessionEnvironment()) { _, store, _ in
             let id = try await store.createSession().id
@@ -318,11 +431,13 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
     /// A finished session on disk with a highlight for each of the first two sentences, and its review.
     private func withReview(
         answer: String = anthropic(written()), status: Int = 200, polisher: FakePolisher = FakePolisher(), held: HeldKey? = nil,
+        heldAnswer: HeldKey? = nil,
         _ body: @MainActor (SessionReviewModel, SessionController, SessionStore) async throws -> Void
     ) async throws {
         let key = newKey()
         StubbedServer.answer(key) { [requests] in
             requests.append($0)
+            _ = heldAnswer?.read("")
             return (status, answer)
         }
         var environment = SessionEnvironment(polisher: polisher)
@@ -388,7 +503,7 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
             for session in [model.session, try await store.loadSession(id: model.session.id)] {
                 #expect(session.summary == nil && session.title == nil && !session.isAutoGeneratedSummary)
                 #expect(session.pins.map(\.note) == ["Export does nothing.", "Replies are slow."])
-                #expect(session.pins.allSatisfy { $0.expectedBehavior.isEmpty && $0.contextSegmentIDs.isEmpty })
+                #expect(session.pins.allSatisfy { $0.expectedBehavior.isEmpty && !$0.drawsOnWholeSession })
             }
         }
     }
@@ -521,5 +636,364 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
             #expect(requests.values.count == (chosen == .anthropic ? 2 : 1) && model.session.summary != nil)
             await controller.prepareToQuit()
         }
+    }
+
+    // MARK: What never leaves this Mac
+
+    @Test(arguments: ["edit", "remove", "copy", "copy one", "ship", "delete highlight", "delete session", "switch"], [true, false])
+    func nothingIsSentOnceCancelledDuringTheKeychainRead(action: String, isWholeSession: Bool) async throws {
+        let held = HeldKey()
+        try await withReview(held: held) { model, controller, _ in
+            let pins = model.session.pins
+            if isWholeSession { model.rewriteAll() } else { model.polish(pins[0].id) }
+            await waitUntil { held.isAsked }
+            let line = model.session.transcriptSegments[2].id
+            switch action {
+            case "edit": model.transcriptBinding(line).wrappedValue = "Never mind."
+            case "remove": model.removeTranscriptSegment(line)
+            case "copy": model.copyBrief()
+            // Not even for a highlight other than the one copied.
+            case "copy one": model.copyPin(pins[1].id)
+            case "ship": model.shipToLinear()
+            case "delete highlight": model.delete(pins[1].id)
+            case "delete session": controller.deleteSession(model.session.id)
+            default: controller.openReview("another")
+            }
+            // Before anything else had a chance to run.
+            #expect(!model.isRewriting)
+            held.release()
+            await waitUntil { held.hasAnswered }
+            await settle()
+            #expect(held.hasAnswered && requests.values.isEmpty)
+            #expect(model.session.pins.first?.note == pins[0].note && model.rewriteNotice == nil)
+        }
+    }
+
+    @Test func removingALineOutdatesARewriteOfAnotherHighlight() async throws {
+        let held = HeldKey()
+        let answer = anthropic(written(highlights: [["index": 1, "title": "That is all", "observed": "That is all, they said."]]))
+        try await withReview(answer: answer, heldAnswer: held) { model, _, store in
+            let first = model.session.pins[0]
+            model.polish(first.id)
+            await waitUntil { held.isAsked }
+            model.removeTranscriptSegment(model.session.transcriptSegments[2].id)
+            held.release()
+            await waitUntil { held.hasAnswered }
+            await settle()
+            #expect(await model.finishEditing())
+            for session in [model.session, try await store.loadSession(id: model.session.id)] {
+                #expect(session.pins[0].note == first.note && session.pins[0].title == first.title)
+                #expect(!String(describing: session).contains("That is all"))
+            }
+        }
+    }
+
+    /// Recorded with one setting and ended with another: a service gets the session only if both ask for it.
+    @Test(arguments: [
+        (true, true, WritingProvider.anthropic, 1), (false, true, .appleOnDevice, 0), (false, true, .anthropic, 0),
+        (true, false, .anthropic, 0), (true, true, .appleOnDevice, 0), (true, true, .groq, 0),
+    ])
+    func uploadsOnlyWithConsentThenAndNow(before: Bool, after: Bool, provider: WritingProvider, uploads: Int) async throws {
+        let key = newKey()
+        StubbedServer.answer(key) { [requests] in
+            requests.append($0)
+            return (200, anthropic(written()))
+        }
+        var environment = SessionEnvironment(hasScreenRecording: true, polisher: FakePolisher())
+        environment.cloudKey = { _ in .found(key) }
+        environment.cloudSession = StubbedServer.session
+        let configure = { (settings: inout PinpointSettings) in
+            settings.structureTicketsOnDevice = before
+            settings.writingProvider = .anthropic
+        }
+        try await withController(environment, configure: configure) { controller, store, _ in
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            let id = try #require(await store.listSessions().first?.id)
+            let segment = TranscriptSegment(offsetSeconds: 0, text: "Export does nothing.")
+            try await store.addTranscriptSegment(segment, sessionID: id)
+            try await store.addPin(dictatedPin(segment.text, from: [segment.id]), annotatedPNG: nil, croppedPNG: nil, sessionID: id)
+            controller.cutOffCapture()
+            var settings = PinpointSettings()
+            settings.hotKeys = controller.shortcuts
+            settings.webBridgeEnabled = false
+            settings.structureTicketsOnDevice = after
+            settings.writingProvider = provider
+            try controller.applySettings(settings)
+            await controller.finishSession()
+            let model = SessionReviewModel(
+                session: try await store.loadSession(id: id), directory: store.directory(for: id), totalBytes: 0, groupIssues: false,
+                actions: controller.reviewActions(for: id), polisher: FakePolisher()
+            )
+            controller.review.model = model
+            controller.polishReview(of: id)
+            #expect(model.isRewriting == after)
+            await waitUntil { !model.isRewriting }
+            await settle()
+            #expect(requests.values.count == uploads)
+            await controller.prepareToQuit()
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func optingOutStopsAnAutomaticUploadStillWaitingForTheKey(switchesToApple: Bool) async throws {
+        let held = HeldKey()
+        try await withReview(held: held) { model, controller, _ in
+            model.polishSpokenHighlights(with: model.writer)
+            await waitUntil { held.isAsked }
+            var settings = PinpointSettings()
+            settings.hotKeys = controller.shortcuts
+            settings.webBridgeEnabled = false
+            settings.structureTicketsOnDevice = switchesToApple
+            settings.writingProvider = switchesToApple ? .appleOnDevice : .anthropic
+            try controller.applySettings(settings)
+            #expect(model.isRewriting == switchesToApple)
+            held.release()
+            await waitUntil { held.hasAnswered && !model.isRewriting }
+            await settle()
+            #expect(requests.values.isEmpty)
+            #expect(model.session.pins[0].title == (switchesToApple ? "By Apple" : "Export does nothing"))
+        }
+    }
+
+    // MARK: Whose words they are
+
+    @Test func aManualCorrectionOutlivesTheTranscript() async throws {
+        try await withReview { model, _, store in
+            model.rewriteAll()
+            await waitUntil { !model.isRewriting }
+            let id = model.session.pins[0].id
+            model.binding(id, \.note, default: "").wrappedValue = "Manual correction"
+            #expect(model.session.pins[0].expectedBehavior == "It downloads a CSV.")
+            model.removeTranscriptSegment(model.session.transcriptSegments[1].id)
+            #expect(await model.finishEditing())
+            for session in [model.session, try await store.loadSession(id: model.session.id)] {
+                #expect(session.pins[0].note == "Manual correction" && session.pins[0].title == "Manual correction")
+                // Still the service's, which may have drawn on the removed line.
+                #expect(session.pins[0].expectedBehavior.isEmpty)
+            }
+        }
+    }
+
+    @Test func aRewrittenTypedNoteComesBackWithTheTranscript() async throws {
+        try await withReview { model, _, store in
+            let id = model.session.pins[0].id
+            model.binding(id, \.note, default: "").wrappedValue = "Typed by hand"
+            model.binding(id, \.expectedBehavior, default: "").wrappedValue = "Typed wish"
+            for _ in 1...2 {
+                model.polish(id)
+                await waitUntil { !model.isRewriting }
+                #expect(model.session.pins[0].note == "Clicking Export has no effect.")
+            }
+            #expect(requests.values.count == 2 && requests.values.allSatisfy { $0.text.contains("Typed by hand") })
+            model.removeTranscriptSegment(model.session.transcriptSegments[2].id)
+            #expect(await model.finishEditing())
+            for session in [model.session, try await store.loadSession(id: model.session.id)] {
+                #expect(session.pins[0].note == "Typed by hand" && session.pins[0].title == "Typed by hand")
+                #expect(session.pins[0].expectedBehavior == "Typed wish")
+            }
+        }
+    }
+
+    /// What the service wrote about highlight 1 repeats what was only said about highlight 2.
+    @Test(arguments: ["uncheck", "delete"], [true, false])
+    func aHighlightLeftOutLeavesNoTraceInTheOthers(how: String, whilePending: Bool) async throws {
+        let held = HeldKey()
+        let answer = anthropic(written(title: "Replies are slow", summary: "Replies are slow.", highlights: [
+            ["index": 1, "title": "Export and slow replies", "observed": "Export fails since replies are slow.",
+             "expectedBehavior": "Replies are fast."],
+            ["index": 2, "title": "Slow replies", "observed": "Replies are slow."],
+        ]))
+        try await withReview(answer: answer, heldAnswer: held) { model, _, store in
+            let (first, second) = (model.session.pins[0].id, model.session.pins[1].id)
+            @MainActor func leaveOut() {
+                if how == "delete" { model.delete(second) } else { model.binding(second, \.isSelectedForExport, default: true).wrappedValue = false }
+            }
+            model.rewriteAll()
+            await waitUntil { held.isAsked }
+            if whilePending { leaveOut() }
+            held.release()
+            await waitUntil { held.hasAnswered && !model.isRewriting }
+            await settle()
+            if !whilePending {
+                #expect(model.session.pins[0].note == "Export fails since replies are slow.")
+                leaveOut()
+            }
+            if how == "delete" { #expect(model.session.summary == nil && model.session.title == nil) }
+            #expect(await model.finishEditing())
+
+            let stored = try await store.loadSession(id: model.session.id)
+            // Without what was said about highlight 2, which the transcript keeps when the highlight is deleted.
+            var exports: [String] = []
+            for session in [model.session, stored, stored.asReviewed(model.session)] {
+                let pending = LinearClient.unshipped(session, pinIDs: [first])
+                exports.append(MarkdownExporter.renderSession(session.withoutTranscript, sessionDirectory: model.directory))
+                exports.append(MarkdownExporter.renderPin(session.pins[0], sessionDirectory: model.directory))
+                exports.append(LinearTicket.description(of: pending, pins: pending.pins, video: .none, assetURLs: [:]))
+                exports.append(LinearTicket.context(
+                    of: pending.withoutTranscript, pins: pending.pins, trails: [[]], isWhole: true, assetURLs: [:]
+                ) ?? "")
+                exports.append(LinearClient.groupedTitle(for: pending.pins))
+            }
+            if how == "delete" { try await store.updateSession(model.session.id) { $0.transcriptSegments = [] } }
+            for tool in ["get_session\",\"arguments\":{\"sessionId\":\"\(model.session.id)\"}", "list_sessions\",\"arguments\":{}"] {
+                let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"pinpoint_\(tool)}}"
+                exports.append(try #require(await MCPServer.handleRequestLine(request, store: store)))
+            }
+            for text in exports {
+                #expect(!text.lowercased().contains("replies") && !text.contains("slow"), "\(text)")
+            }
+            #expect(exports[0].contains("Export does nothing.") && exports.suffix(2).allSatisfy { $0.contains("Export does nothing") })
+        }
+    }
+
+    @Test func aCopiedHighlightIsInItsOwnWords() async throws {
+        try await withReview { model, _, _ in
+            model.rewriteAll()
+            await waitUntil { !model.isRewriting }
+            let text = MarkdownExporter.renderPin(model.session.pins[0], sessionDirectory: model.directory)
+            #expect(text.contains("**Note / Observed:** Export does nothing.") && !text.contains("CSV"))
+            #expect(MarkdownExporter.renderSession(model.session, sessionDirectory: model.directory).contains("It downloads a CSV."))
+        }
+    }
+
+    /// The first version kept no copy of what it rewrote, only what it was made from.
+    @Test func textRewrittenByTheFirstVersionStillGoesBack() throws {
+        var session = spoken(["Export does nothing.", "Replies are slow."])
+        let ids = session.transcriptSegments.map(\.id)
+        var pin = dictatedPin("Export does nothing.", from: [ids[0]])
+        (pin.title, pin.note, pin.expectedBehavior) = ("Slow", "Replies are slow.", "Fast replies.")
+        (pin.titleSourceSegmentIDs, pin.expectedSourceSegmentIDs) = (ids, ids)
+        session.pins = [pin]
+        var object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as? [String: Any])
+        var pins = try #require(object["pins"] as? [[String: Any]])
+        pins[0]["ownText"] = nil
+        pins[0]["contextSegmentIDs"] = ids.map(\.uuidString)
+        object["pins"] = pins
+        let own = try JSONDecoder().decode(QASession.self, from: JSONSerialization.data(withJSONObject: object)).pins[0].inOwnText()
+        #expect(own.note == "Export does nothing." && own.title == "Export does nothing" && own.expectedBehavior.isEmpty)
+    }
+
+    // MARK: When the service lets go
+
+    @Test func aFailedRewriteOfOneHighlightSaysWhoDidIt() async throws {
+        try await withReview { model, _, _ in
+            model.writer = CloudTicketSynthesizer(.openai, readKey: { _ in .missing }, session: StubbedServer.session)
+            let id = model.session.pins[0].id
+            model.polish(id)
+            await waitUntil { !model.isRewriting }
+            #expect(model.rewriteNotice == "OpenAI needs an API key. Add it in Settings. Rewritten on this Mac instead.")
+            #expect(model.noticePinID == id && model.session.pins[0].title == "By Apple" && model.failedPolishID == nil)
+        }
+    }
+
+    @Test func aFailedRewriteOfAllIsOnlyAnnouncedOnceApplesIsDone() async throws {
+        let gate = Gate()
+        try await withReview(answer: "{}", status: 500, polisher: FakePolisher(gate: gate)) { model, _, _ in
+            model.rewriteAll()
+            await waitUntil { gate.isReached }
+            await settle()
+            #expect(model.isRewriting && model.rewriteNotice == nil)
+            gate.open()
+            await waitUntil { model.rewriteNotice != nil }
+            #expect(!model.isRewriting && model.session.pins.map(\.title) == ["By Apple", "By Apple"])
+            #expect(model.rewriteNotice?.hasSuffix("Rewritten on this Mac instead.") == true && model.noticePinID == nil)
+        }
+    }
+
+    @Test func appleWritesWhatTheServiceLeftOut() async throws {
+        let answer = anthropic(written(highlights: [["index": 1, "title": "Export", "observed": "Export fails."]]))
+        try await withReview(answer: answer) { model, _, _ in
+            model.rewriteAll()
+            await waitUntil { model.rewriteNotice != nil }
+            #expect(model.session.pins.map(\.title) == ["Export", "By Apple"] && model.session.title == "Vidcode export and replies")
+            #expect(model.rewriteNotice == "Anthropic left out a highlight. Rewritten on this Mac instead.")
+        }
+    }
+
+    @Test func aPromptIsOnlyMadeForAServiceAndOffTheMainThread() async throws {
+        let made = Log<Bool>()
+        try await withReview { model, _, _ in
+            let writer = model.writer
+            await WholeSessionSynthesisInput.$onMake.withValue({ made.append(Thread.isMainThread) }) {
+                model.writer = nil
+                model.polish(model.session.pins[0].id)
+                await waitUntil { !model.isRewriting }
+                model.rewriteAll()
+                await waitUntil { !model.isRewriting }
+                #expect(model.session.pins[0].title == "By Apple" && made.values.isEmpty)
+                model.writer = writer
+                model.polish(model.session.pins[0].id)
+                await waitUntil { !model.isRewriting }
+                model.rewriteAll()
+                await waitUntil { !model.isRewriting }
+            }
+            #expect(made.values == [false, false])
+        }
+    }
+}
+
+extension QASession {
+    fileprivate var withoutTranscript: QASession {
+        var session = self
+        session.transcriptSegments = []
+        return session
+    }
+}
+
+// MARK: - Keys
+
+@MainActor
+@Suite struct KeychainAccountsTests {
+    @Test func changesHappenInOrderAndNoStatusIsOutdated() async throws {
+        let accounts = KeychainAccounts()
+        let (first, gate) = (Gate(), Gate())
+        var stored: String?
+        var running = 0
+        var overlapped = false
+        func write(_ key: String?, after gate: Gate? = nil) async {
+            running += 1
+            overlapped = overlapped || running > 1
+            await gate?.wait()
+            await Task.yield()
+            stored = key
+            running -= 1
+        }
+        func read() async -> APIKeyStatus { APIKeyStatus(stored.map(KeychainRead.found) ?? .missing) }
+
+        // Reads the empty Keychain, and is held up until after the changes below were asked for.
+        let early = Task {
+            await accounts.status(of: "a") {
+                let status = await read()
+                await first.wait()
+                return status
+            }
+        }
+        await waitUntil { first.isReached }
+        let save = Task { try await accounts.change("a") { await write("sk-first-key-0123456789", after: gate) } }
+        await waitUntil { gate.isReached }
+        let clear = Task { try await accounts.change("a") { await write(nil) } }
+        await Task.yield()
+        let failing = Task { try await accounts.change("a") { throw PinpointError.storageFailed("No") } }
+        await Task.yield()
+        let last = Task { try await accounts.change("a") { await write("sk-second-key-9876") } }
+        await Task.yield()
+        #expect(accounts.isChanging("a") && !accounts.isChanging("b"))
+        // Another account doesn't wait for this one.
+        try await accounts.change("b") {}
+        let during = Task { await accounts.status(of: "a", read) }
+        first.open()
+        await settle()
+        #expect(stored == nil)
+        gate.open()
+
+        let expected = APIKeyStatus(.found("sk-second-key-9876") as KeychainRead)
+        #expect(await early.value == expected)
+        #expect(await during.value == expected)
+        try await save.value
+        try await clear.value
+        await #expect(throws: PinpointError.self) { try await failing.value }
+        try await last.value
+        #expect(stored == "sk-second-key-9876" && !overlapped && !accounts.isChanging("a"))
     }
 }

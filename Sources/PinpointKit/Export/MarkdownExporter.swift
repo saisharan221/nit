@@ -7,9 +7,10 @@ public enum MarkdownExporter {
         sessionDirectory: URL,
         selectedOnly: Bool = true
     ) -> String {
+        let tellsStory = !selectedOnly || session.exportsWalkthrough
+        let session = tellsStory ? session : session.withoutWalkthrough()
         let pins = selectedOnly ? session.pins.filter(\.isSelectedForExport) : session.pins
         let isPartial = pins.count < session.pins.count
-        let tellsStory = !selectedOnly || session.exportsWalkthrough
         let duration = formatDuration(session.durationSeconds) + (session.endedAt == nil ? " (still recording)" : "")
         let video = tellsStory ? recording(of: session, in: sessionDirectory) : nil
         let header = [
@@ -42,7 +43,7 @@ public enum MarkdownExporter {
             .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
     }
 
-    /// One pin on its own, with its full repro trail.
+    /// One pin on its own, in its own text and with its full repro trail.
     /// - Parameter assetURLOverrides: Hosted URLs keyed by the pin's relative asset path, e.g.
     ///   `["pins/pin-001-annotated.png": "https://uploads.linear.app/…"]`. Other assets keep their absolute local path.
     public static func renderPin(
@@ -51,7 +52,7 @@ public enum MarkdownExporter {
         assetURLOverrides: [String: String] = [:]
     ) -> String {
         renderPin(
-            pin, heading: "##", offset: pin.sessionOffsetSeconds, trails: [fullTrail(of: pin)],
+            pin.inOwnText(), heading: "##", offset: pin.sessionOffsetSeconds, trails: [fullTrail(of: pin)],
             sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides
         )
     }

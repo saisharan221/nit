@@ -10,6 +10,8 @@ public struct SettingsActions {
     public var onResolveKeyStatus: @MainActor () async -> APIKeyStatus
     var onSaveCloudKey: @MainActor (String, CloudAPI) async throws -> Void
     var onResolveCloudKeyStatus: @MainActor (CloudAPI) async -> APIKeyStatus
+    /// Outlives the window, so reopening it can't overtake a change still under way.
+    let keychain: KeychainAccounts
     public var onMeasureDiskUsage: @MainActor () async -> Int
     public var onPruneSessions: @MainActor (_ cutoff: Date) async throws -> Int
     public var onOpenDataFolder: @MainActor () -> Void
@@ -19,7 +21,9 @@ public struct SettingsActions {
     ///   - onRecordingShortcut: True while the user is pressing a new shortcut; global hotkeys must be off meanwhile.
     ///   - onSaveCloudKey: A blank key deletes the saved one.
     ///   - onPruneSessions: Returns how many sessions were deleted.
+    @MainActor
     init(
+        keychain: KeychainAccounts = KeychainAccounts(),
         onSaveSettings: @escaping @MainActor (PinpointSettings) throws -> Void,
         onRecordingShortcut: @escaping @MainActor (Bool) -> Void,
         onSaveLinearKey: @escaping @MainActor (String) async throws -> Void,
@@ -31,6 +35,7 @@ public struct SettingsActions {
         onPruneSessions: @escaping @MainActor (_ cutoff: Date) async throws -> Int,
         onOpenDataFolder: @escaping @MainActor () -> Void
     ) {
+        self.keychain = keychain
         self.onSaveSettings = onSaveSettings
         self.onRecordingShortcut = onRecordingShortcut
         self.onSaveLinearKey = onSaveLinearKey
@@ -41,6 +46,43 @@ public struct SettingsActions {
         self.onMeasureDiskUsage = onMeasureDiskUsage
         self.onPruneSessions = onPruneSessions
         self.onOpenDataFolder = onOpenDataFolder
+    }
+}
+
+/// Changes each Keychain entry one step at a time, in the order asked for, however many controls share it.
+@MainActor
+final class KeychainAccounts: ObservableObject {
+    /// How many changes to an account are waiting or under way.
+    @Published private var pending: [String: Int] = [:]
+    private var revisions: [String: Int] = [:]
+    private var lastChange: [String: Task<Void, Never>] = [:]
+
+    func isChanging(_ account: String) -> Bool { pending[account, default: 0] > 0 }
+
+    func change(_ account: String, _ work: @escaping @MainActor () async throws -> Void) async throws {
+        pending[account, default: 0] += 1
+        revisions[account, default: 0] += 1
+        let previous = lastChange[account]
+        let change = Task {
+            await previous?.value
+            try await work()
+        }
+        lastChange[account] = Task { _ = await change.result }
+        defer { pending[account, default: 0] -= 1 }
+        try await change.value
+    }
+
+    /// Reads again when the account changed meanwhile, so what this returns is never out of date.
+    func status(of account: String, _ read: @MainActor () async -> APIKeyStatus) async -> APIKeyStatus {
+        while true {
+            while let change = lastChange[account] {
+                await change.value
+                if change == lastChange[account] { break }
+            }
+            let revision = revisions[account]
+            let status = await read()
+            if revision == revisions[account] { return status }
+        }
     }
 }
 
@@ -194,7 +236,7 @@ public struct SettingsView: View {
         }
         .task {
             connections.refresh()
-            keyStatus = await actions.onResolveKeyStatus()
+            keyStatus = await actions.keychain.status(of: KeychainHelper.linearAccount, actions.onResolveKeyStatus)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
@@ -255,7 +297,7 @@ public struct SettingsView: View {
             WebBridgeSettings(settings: $settings)
             PermissionSettings(permissions: permissions)
             StorageSettings(settings: $settings, actions: actions)
-        case .linear: LinearSettings(settings: $settings, keyStatus: $keyStatus, actions: actions)
+        case .linear: LinearSettings(settings: $settings, keyStatus: $keyStatus, actions: actions, keychain: actions.keychain)
         }
     }
 }
@@ -399,6 +441,8 @@ private struct FieldChrome: ViewModifier {
 private struct APIKeyRow: View {
     let placeholder: String
     let status: APIKeyStatus?
+    /// A change is still being saved, and another one would race it.
+    let isChanging: Bool
     let onSave: (String) -> Void
     let onClear: () -> Void
     @Binding var key: String
@@ -417,15 +461,16 @@ private struct APIKeyRow: View {
                 .frame(width: 208)
             if trimmedKey.isEmpty, status?.source == .keychain {
                 SettingsButton("Clear", .ghost, action: onClear)
+                    .disabled(isChanging)
                     .help("Remove the key from your Keychain")
             } else {
-                SettingsButton("Save", .strong, action: save).disabled(trimmedKey.isEmpty)
+                SettingsButton("Save", .strong, action: save).disabled(trimmedKey.isEmpty || isChanging)
             }
         }
     }
 
     private func save() {
-        if !trimmedKey.isEmpty { onSave(trimmedKey) }
+        if !trimmedKey.isEmpty, !isChanging { onSave(trimmedKey) }
     }
 }
 
@@ -758,7 +803,7 @@ private struct VoiceSettings: View {
             if let api = settings.transcriptionProvider.cloudAPI {
                 CloudKeySettings(
                     api: api, caption: "Audio is sent only when you end a session and deleted right after.",
-                    revision: $keyRevision, actions: actions
+                    revision: $keyRevision, actions: actions, keychain: actions.keychain
                 )
                 .id(api.keyAccount)
             } else {
@@ -781,7 +826,7 @@ private struct VoiceSettings: View {
                     caption: "Sends only redacted transcript text, page details and recent steps — never audio or screenshots.",
                     // OpenAI and Groq use the key that speech may already have.
                     showsSavedKeyAsReady: settings.writingProvider != .anthropic,
-                    revision: $keyRevision, actions: actions
+                    revision: $keyRevision, actions: actions, keychain: actions.keychain
                 )
                 .id(api.keyAccount)
             }
@@ -901,6 +946,7 @@ private struct CloudKeySettings: View {
     var showsSavedKeyAsReady = false
     @Binding var revision: Int
     let actions: SettingsActions
+    @ObservedObject var keychain: KeychainAccounts
     @State private var isChangingKey = false
     @State private var key = ""
     @State private var status: APIKeyStatus?
@@ -914,7 +960,10 @@ private struct CloudKeySettings: View {
                     SettingsButton("Change", .ghost) { isChangingKey = true }
                 }
             } else {
-                APIKeyRow(placeholder: api.keyPlaceholder, status: status, onSave: save, onClear: { save("") }, key: $key)
+                APIKeyRow(
+                    placeholder: api.keyPlaceholder, status: status, isChanging: keychain.isChanging(api.keyAccount),
+                    onSave: save, onClear: { save("") }, key: $key
+                )
             }
             if let message = error ?? deniedMessage { InlineError(message: message).padding([.horizontal, .bottom], 12) }
             RowDivider()
@@ -926,7 +975,7 @@ private struct CloudKeySettings: View {
             }
             .padding(12)
         }
-        .task(id: revision) { status = await actions.onResolveCloudKeyStatus(api) }
+        .task(id: revision) { status = await keychain.status(of: api.keyAccount) { await actions.onResolveCloudKeyStatus(api) } }
     }
 
     private var deniedMessage: String? {
@@ -936,7 +985,7 @@ private struct CloudKeySettings: View {
     private func save(_ newKey: String) {
         Task {
             do {
-                try await actions.onSaveCloudKey(newKey, api)
+                try await keychain.change(api.keyAccount) { try await actions.onSaveCloudKey(newKey, api) }
                 key = ""
                 error = nil
                 isChangingKey = false
@@ -1105,6 +1154,7 @@ private struct LinearSettings: View {
     @Binding var settings: PinpointSettings
     @Binding var keyStatus: APIKeyStatus?
     let actions: SettingsActions
+    @ObservedObject var keychain: KeychainAccounts
 
     private enum Field { case team, state, label }
 
@@ -1122,6 +1172,7 @@ private struct LinearSettings: View {
                 APIKeyRow(
                     placeholder: "lin_api_…",
                     status: keyStatus,
+                    isChanging: keychain.isChanging(KeychainHelper.linearAccount),
                     onSave: { key in update { try await actions.onSaveLinearKey(key) } },
                     onClear: { update { try await actions.onClearLinearKey() } },
                     key: $key
@@ -1177,13 +1228,13 @@ private struct LinearSettings: View {
     private func update(_ change: @escaping @MainActor () async throws -> Void) {
         Task {
             do {
-                try await change()
+                try await keychain.change(KeychainHelper.linearAccount, change)
                 key = ""
                 error = nil
             } catch {
                 self.error = error.localizedDescription
             }
-            keyStatus = await actions.onResolveKeyStatus()
+            keyStatus = await keychain.status(of: KeychainHelper.linearAccount, actions.onResolveKeyStatus)
         }
     }
 

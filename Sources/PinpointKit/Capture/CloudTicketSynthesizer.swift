@@ -36,22 +36,27 @@ extension WritingProvider {
 /// Everything a cloud service is told about a session. Redacted, and without the name of the browser it happened in.
 struct WholeSessionSynthesisInput: Equatable, Sendable {
     static let characterLimit = 16_000
+    /// For tests: called whenever one is made.
+    @TaskLocal static var onMake: (@Sendable () -> Void)?
 
     /// What to send.
     let prompt: String
     /// Everything the tester said, for checking the answer against.
     let speech: String
+    /// The numbers of the highlights in `prompt`, the only ones an answer can be about.
+    let highlightIndexes: Set<Int>
 
-    /// - Parameter pinID: A highlight whose note goes along even though the user typed it, since they asked to have it
-    ///   rewritten.
+    /// - Parameter pinID: The highlight the user asked to have rewritten, which goes along whatever else has to be left
+    ///   out. So does its note, even though they typed it.
     init(_ session: QASession, includingNoteOf pinID: PinItem.ID? = nil) {
+        Self.onMake?()
         let texts = SecretRedactor.redactLabelled(session.transcriptSegments.map(\.text))
         let segments = zip(session.transcriptSegments, texts).map { (id: $0.id, offset: $0.offsetSeconds, text: Self.line($1)) }
         var said = segments.map(\.text)
         let highlights = session.pins.map { pin in
             // Taken from the redacted transcript, where a secret is hidden even if its label was said a line earlier.
             let quoted = segments.filter { pin.sourceSegmentIDs.contains($0.id) }.map(\.text).joined(separator: " ")
-            let own = pin.rawVoiceTranscript.map { quoted.isEmpty ? Self.line($0) : quoted } ?? (pin.id == pinID ? Self.line(pin.note) : "")
+            let own = pin.rawVoiceTranscript.map { quoted.isEmpty ? Self.line($0) : quoted } ?? (pin.id == pinID ? Self.line(pin.inOwnText().note) : "")
             said.append(own)
             func field(_ label: String, _ text: String?, limit: Int) -> String? {
                 let text = Self.line(text ?? "")
@@ -68,11 +73,21 @@ struct WholeSessionSynthesisInput: Equatable, Sendable {
         }
         speech = said.joined(separator: " ").trimmingCharacters(in: .whitespaces)
 
+        // Only whole highlights, the one asked about first.
+        var included: Set<Int> = []
+        var room = Self.characterLimit / 2
+        let target = session.pins.firstIndex { $0.id == pinID }
+        for position in [target].compactMap(\.self) + highlights.indices.filter({ $0 != target }) where highlights[position].count <= room {
+            included.insert(position)
+            room -= highlights[position].count + 2
+        }
+        highlightIndexes = Set(included.map { session.pins[$0].index })
+
         // Cut only now that everything is redacted, so half a secret can't slip through.
         let products = Self.line(session.productNames.prefix(5).joined(separator: ", ")).prefix(200)
         let context = [
             products.isEmpty ? nil : "Products being tested, most used first: \(products)",
-            highlights.isEmpty ? nil : "Highlights:\n\n" + highlights.joined(separator: "\n\n").prefix(Self.characterLimit / 2),
+            included.isEmpty ? nil : "Highlights:\n\n" + included.sorted().map { highlights[$0] }.joined(separator: "\n\n"),
         ].compactMap(\.self).map { $0 + "\n\n" }.joined()
         let transcript = segments.filter { !$0.text.isEmpty }.map { "[\(TimelineEntry.timestamp($0.offset))] \($0.text)" }
         prompt = String((context + "Transcript:\n" + transcript.joined(separator: "\n")).prefix(Self.characterLimit))
@@ -113,13 +128,25 @@ struct CloudTicketSynthesizer: Sendable {
         self.session = session
     }
 
+    /// Not on the caller's actor, since redacting a long session takes a while.
+    func synthesize(_ session: QASession, includingNoteOf pinID: PinItem.ID? = nil) async throws -> SessionSynthesis {
+        try Task.checkCancellation()
+        return try await synthesize(WholeSessionSynthesisInput(session, includingNoteOf: pinID))
+    }
+
+    /// Once cancelled, nothing is sent any more.
     func synthesize(_ input: WholeSessionSynthesisInput) async throws -> SessionSynthesis {
         guard WhisperTextFilter.hasWords(input.speech) else {
             throw PinpointError.writingFailed("Nothing was said that could be rewritten.")
         }
-        let request = try request(for: input.prompt, key: key())
+        try Task.checkCancellation()
+        let key = try key()
+        // The Keychain may have waited for the user for minutes.
+        try Task.checkCancellation()
+        let request = try request(for: input.prompt, key: key)
         let data: Data
         let response: URLResponse
+        try Task.checkCancellation()
         do {
             (data, response) = try await session.data(for: request)
         } catch {
@@ -129,7 +156,9 @@ struct CloudTicketSynthesizer: Sendable {
                 : "\(api.name) couldn’t be reached.")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200, let text = Self.text(in: data), let synthesis = Self.synthesis(from: text, speech: input.speech) else {
+        guard status == 200, let text = Self.text(in: data),
+              let synthesis = Self.synthesis(from: text, speech: input.speech, highlightIndexes: input.highlightIndexes)
+        else {
             throw PinpointError.writingFailed(api.explanation(of: status, for: "rewrite this session"))
         }
         return synthesis
@@ -199,7 +228,7 @@ struct CloudTicketSynthesizer: Sendable {
     private struct Response: Decodable {
         struct Block: Decodable { let type: String; let text: String? }
         struct Choice: Decodable {
-            struct Message: Decodable { let content: String? }
+            struct Message: Decodable { let content, refusal: String? }
             let message: Message
             let finish_reason: String?
         }
@@ -211,7 +240,7 @@ struct CloudTicketSynthesizer: Sendable {
         let error: Problem?
 
         var text: String? {
-            guard error == nil, ["end_turn", "stop"].contains(stop_reason ?? choices?.first?.finish_reason) else { return nil }
+            guard error == nil, choices?.first?.message.refusal?.isEmpty ?? true, ["end_turn", "stop"].contains(stop_reason ?? choices?.first?.finish_reason) else { return nil }
             return content?.filter { $0.type == "text" }.compactMap(\.text).joined() ?? choices?.first?.message.content
         }
     }
@@ -227,32 +256,40 @@ struct CloudTicketSynthesizer: Sendable {
 
     private static func text(in data: Data) -> String? { try? JSONDecoder().decode(Response.self, from: data).text }
 
-    /// Nil unless `text` is the JSON that was asked for, with something usable in it.
-    static func synthesis(from text: String, speech: String) -> SessionSynthesis? {
+    /// Nil unless `text` is the JSON that was asked for and nothing else, with something usable in it.
+    /// - Parameter highlightIndexes: The highlights it may be about. Anything on another one, or twice on the same, is
+    ///   left out.
+    static func synthesis(from text: String, speech: String, highlightIndexes: Set<Int>) -> SessionSynthesis? {
         // Some models wrap it in a code fence, whatever they are told.
-        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
-              let answer = try? JSONDecoder().decode(Answer.self, from: Data(text[start...end].utf8))
-        else { return nil }
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let json = text.wholeMatch(of: /```(?:json)?\s*(\{.*\})\s*```/.dotMatchesNewlines().ignoresCase())?.output.1 ?? text[...]
+        guard let answer = try? JSONDecoder().decode(Answer.self, from: Data(json.utf8)) else { return nil }
 
-        /// Redacted. Nil when it says nothing, or names a browser the tester didn't.
-        func clean(_ text: String?) -> String? {
-            let text = SecretRedactor.redactLabelled(text ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        /// Redacted, also where a secret runs from one text into the next.
+        func redacted(_ texts: String?...) -> [String] { SecretRedactor.redactLabelled(texts.map { $0 ?? "" }) }
+        /// Nil when it says nothing, or names a browser the tester didn't.
+        func clean(_ text: String) -> String? {
+            let text = SecretRedactor.redactLabelled(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
             return WhisperTextFilter.hasWords(text) && !AppContextNaming.namesUnspokenBrowser(text, speech: speech) ? text : nil
         }
-        func whole(_ text: String?) -> String? {
+        func whole(_ text: String) -> String? {
             clean(text).flatMap { $0.contains(SecretRedactor.placeholder) ? nil : $0 }
         }
 
-        var synthesis = SessionSynthesis(summary: whole(answer.summary))
-        synthesis.title = whole(answer.sessionTitle)
+        let session = redacted(answer.sessionTitle, answer.summary)
+        var synthesis = SessionSynthesis(summary: whole(session[1]))
+        synthesis.title = whole(session[0])
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \"“”.")) }
             .flatMap { $0.count <= 80 ? $0 : nil }
-        for highlight in answer.highlights ?? [] where synthesis.highlights[highlight.index] == nil {
-            guard let observed = clean(highlight.observed) else { continue }
-            synthesis.highlights[highlight.index] = StructuredTicketResult(
-                title: VoiceFeedbackStructurer.title(from: whole(highlight.title) ?? observed),
+        let answers = Dictionary(grouping: answer.highlights ?? [], by: \.index)
+        for (index, highlights) in answers where highlightIndexes.contains(index) && highlights.count == 1 {
+            let highlight = highlights[0]
+            let texts = redacted(highlight.title, highlight.observed, highlight.expectedBehavior)
+            guard let observed = clean(texts[1]) else { continue }
+            synthesis.highlights[index] = StructuredTicketResult(
+                title: VoiceFeedbackStructurer.title(from: whole(texts[0]) ?? observed),
                 note: observed,
-                expectedBehavior: clean(highlight.expectedBehavior) ?? "",
+                expectedBehavior: clean(texts[2]) ?? "",
                 type: highlight.kind == "ux_polish" ? .uxPolish : highlight.kind.flatMap(PinType.init(rawValue:))
             )
         }

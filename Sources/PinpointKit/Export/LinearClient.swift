@@ -29,7 +29,7 @@ public struct LinearClient: LinearShipping {
         defaultLabelName: String = "",
         onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void = { _ in }
     ) async throws -> [LinearIssueResult] {
-        let session = session.exportsWalkthrough ? session : session.withoutWalkthrough()
+        var session = session.exportsWalkthrough ? session : session.withoutWalkthrough()
         var pins = session.pins.filter(\.isSelectedForExport)
         guard !pins.isEmpty || session.canShipWalkthrough else { return [] }
         let authorization = try Self.authorization(for: apiKey)
@@ -46,6 +46,10 @@ public struct LinearClient: LinearShipping {
         let foundPinIDs = Set(found.flatMap(\.pinIDs))
         pins.removeAll { foundPinIDs.contains($0.id) }
         guard !pins.isEmpty else { return found.map(\.issue) }
+        if !found.isEmpty {
+            session = session.withoutWalkthrough()
+            pins = pins.map { $0.inOwnText() }
+        }
         var assetURLs = Self.uploadedURLs(session, pins)
         let video = grouped ? Self.recording(of: session, in: directory) : .none
         let missing = (pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] } + [video.path]).compactMap(\.self)
@@ -149,11 +153,10 @@ public struct LinearClient: LinearShipping {
     /// The session cut down to the requested pins that have no issue yet, so shipping twice never files duplicates.
     /// Shipping only some of the highlights leaves out the narration and recording, as every export does.
     static func unshipped(_ session: QASession, pinIDs: [PinItem.ID]) -> QASession {
-        let pins = session.pins.filter { pinIDs.contains($0.id) && $0.linearIssueIdentifier == nil }
-        // With every highlight filed already, what remains isn't a walkthrough that never had any.
-        let isStoryTold = session.exportsWalkthrough && session.pins.isEmpty == pins.isEmpty
+        let pending = Set(session.pins.filter { pinIDs.contains($0.id) && $0.linearIssueIdentifier == nil }.map(\.id))
+        let isStoryTold = session.exportsWalkthrough && pending == Set(session.pins.map(\.id))
         var session = isStoryTold ? session : session.withoutWalkthrough()
-        session.pins = pins
+        session.pins.removeAll { !pending.contains($0.id) }
         for index in session.pins.indices { session.pins[index].isSelectedForExport = true }
         return session
     }

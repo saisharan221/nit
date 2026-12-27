@@ -70,8 +70,12 @@ public final class SessionController: ObservableObject {
     private var liveSessionID: String?
     /// Who reads what is said in the live session. Changing the setting never sends a recording made before elsewhere.
     private var sessionProvider = TranscriptionProvider.local
-    /// Who writes up each session recorded since Pinpoint opened. Fixed when it starts, for the same reason.
+    /// Who writes up each session recorded since Pinpoint opened, or nobody else than this Mac. Fixed when it starts, for
+    /// the same reason.
     private var writingProviders: [String: WritingProvider] = [:]
+    /// Nothing new is written about these.
+    private var deletingSessionIDs: Set<String> = []
+    private let keychain = KeychainAccounts()
     /// When the live session was ended. From then on nothing more is captured; what was is still being saved.
     private(set) var captureEnd: Date?
     /// The session finalized last, for opening its review.
@@ -312,7 +316,7 @@ public final class SessionController: ObservableObject {
             let status = LiveSessionStatus(startedAt: session.startedAt)
             liveSessionID = session.id
             sessionProvider = settings.transcriptionProvider
-            writingProviders[session.id] = settings.writingProvider
+            writingProviders[session.id] = settings.structureTicketsOnDevice ? settings.writingProvider : .appleOnDevice
             liveSession = status
             sessionGeneration += 1
             userMutedInSession = false
@@ -813,6 +817,7 @@ public final class SessionController: ObservableObject {
     // MARK: Review
 
     public func openReview(_ id: String) {
+        if let model = review.model, model.session.id != id { model.cancelPolishing() }
         attempt { try await self.showReview(of: id) }
     }
 
@@ -841,10 +846,17 @@ public final class SessionController: ObservableObject {
 
     /// Tidies a session that just ended while its review is already open, once everything said in it is there.
     func polishReview(of id: String) {
-        guard !isQuitting, !transcribingSessionIDs.contains(id), settingsStore.load().structureTicketsOnDevice,
-              let model = review.model, model.session.id == id
+        let settings = settingsStore.load()
+        guard !isQuitting, !transcribingSessionIDs.contains(id), !deletingSessionIDs.contains(id),
+              settings.structureTicketsOnDevice, let model = review.model, model.session.id == id
         else { return }
-        model.polishSpokenHighlights(with: writingProviders[id].flatMap(synthesizer))
+        model.polishSpokenHighlights(with: automaticProvider(for: id, settings).flatMap(synthesizer))
+    }
+
+    /// A cloud service gets a session on its own only if the user wanted that when recording it and still does. Nil
+    /// leaves it to this Mac.
+    private func automaticProvider(for id: String, _ settings: PinpointSettings) -> WritingProvider? {
+        settings.structureTicketsOnDevice ? writingProviders[id].flatMap { $0 == settings.writingProvider ? $0 : nil } : nil
     }
 
     /// Nil for Apple's model.
@@ -984,8 +996,11 @@ public final class SessionController: ObservableObject {
     }
 
     public func deleteSession(_ id: String) {
+        deletingSessionIDs.insert(id)
+        if let model = review.model, model.session.id == id { model.cancelPolishing() }
         cancelTranscription(of: id)
         attempt {
+            defer { self.deletingSessionIDs.remove(id) }
             try await self.store.deleteSession(id: id)
             if self.review.model?.session.id == id { self.review.close() }
             await self.refreshRecentSessions()
@@ -1067,6 +1082,7 @@ public final class SessionController: ObservableObject {
             voiceModel: whisperModel,
             polisher: environment.polisher,
             actions: SettingsActions(
+                keychain: keychain,
                 onSaveSettings: { [weak self] in try self?.applySettings($0) },
                 onRecordingShortcut: { [weak self] isRecording in
                     self?.isRecordingShortcut = isRecording
@@ -1090,6 +1106,7 @@ public final class SessionController: ObservableObject {
                 onMeasureDiskUsage: { [store] in await store.totalDiskUsage() },
                 onPruneSessions: { [weak self] cutoff in
                     guard let self else { return 0 }
+                    if let model = review.model, model.session.startedAt < cutoff { model.cancelPolishing() }
                     let count = try await store.pruneSessions(olderThan: cutoff, activeSessionID: liveSessionID)
                     await refreshRecentSessions()
                     return count
@@ -1113,7 +1130,12 @@ public final class SessionController: ObservableObject {
         // The guide can be finished while Settings is open, too.
         settings.hasCompletedOnboarding = settings.hasCompletedOnboarding || settingsStore.load().hasCompletedOnboarding
         try settingsStore.save(settings)
-        review.model?.writer = synthesizer(settings.writingProvider)
+        if let model = review.model {
+            model.writer = synthesizer(settings.writingProvider)
+            if automaticProvider(for: model.session.id, settings) == nil, model.cancelAutomaticSynthesis() {
+                polishReview(of: model.session.id)
+            }
+        }
         whisperModel.select(settings.whisperModel)
         if settings.transcriptionProvider != .local { whisperModel.unload() }
         Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
