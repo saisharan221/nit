@@ -1,6 +1,6 @@
 import Foundation
 
-/// `UserDefaults`-backed settings. The Linear API key is never stored here; it belongs in the Keychain.
+/// `UserDefaults`-backed settings. API keys are never stored here; they belong in `CredentialsStore`.
 public struct SettingsStore {
     private static let key = "pinpoint.settings"
     private let defaults: UserDefaults

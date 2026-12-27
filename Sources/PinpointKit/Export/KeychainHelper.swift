@@ -3,14 +3,14 @@ import LocalAuthentication
 import Security
 
 public enum KeySource: String, Sendable {
-    /// `keychainDenied`: nothing usable was found, and macOS refused to look at the saved key.
-    case keychain, environment, keychainDenied, none
+    /// `denied`: a key is saved, but it can't be read.
+    case saved, environment, denied, none
 }
 
 /// Where the Linear key came from, or why there is none.
 public enum LinearKeyResolution: Equatable, Sendable {
     case found(key: String, source: KeySource)
-    /// A key is saved but macOS refused to hand it over. Never silently replaced by another credential.
+    /// A key is saved but can't be read. Never silently replaced by another credential.
     case denied
     case missing
 
@@ -21,13 +21,13 @@ public enum LinearKeyResolution: Equatable, Sendable {
     public var source: KeySource {
         switch self {
         case .found(_, let source): source
-        case .denied: .keychainDenied
+        case .denied: .denied
         case .missing: .none
         }
     }
 }
 
-/// What Settings shows about a key. A saved one is never read for this, so there is nothing of it to show.
+/// What Settings shows about a key. Of a saved one, only that it is there.
 public struct APIKeyStatus: Equatable, Sendable {
     public let source: KeySource
     /// For example "lin_api_••••••••1a2b". Only for a key from the environment.
@@ -45,95 +45,151 @@ public struct APIKeyStatus: Equatable, Sendable {
     }
 }
 
-/// What a Keychain read returned.
+/// What looking for a saved key returned.
 enum KeychainRead: Equatable {
     case found(String)
     case denied
     case missing
 }
 
-/// Stores API keys in the login Keychain. Linear's also falls back to the environment.
-public enum KeychainHelper {
-    public static let defaultService = "com.videntic.pinpoint"
-    public static let linearAccount = "LINEAR_API_KEY"
+/// The user's API keys. They live in `CredentialsStore`; one that an earlier version left in the Keychain moves there the
+/// first time it is needed. Linear's also falls back to the environment.
+struct KeychainHelper: Sendable {
+    static let linearAccount = "LINEAR_API_KEY"
 
-    // MARK: Status
+    var credentials = CredentialsStore()
+    var legacy = LegacyKeychain.login
 
-    /// Whether a key is saved, without reading it: asking for the key itself is what makes macOS show a prompt.
-    static func status(account: String, service: String = defaultService) -> APIKeyStatus {
-        let status = SecItemCopyMatching(statusQuery(account: account, service: service) as CFDictionary, nil)
-        if deniedStatuses.contains(status) { return APIKeyStatus(source: .keychainDenied) }
-        return APIKeyStatus(source: status == errSecSuccess ? .keychain : .none)
+    /// Whether a key is saved. Never shows a prompt.
+    func status(account: String) -> APIKeyStatus {
+        switch credentials.read(account) {
+        case .found: APIKeyStatus(source: .saved)
+        case .denied: APIKeyStatus(source: .denied)
+        case .missing: APIKeyStatus(source: legacy.status(account))
+        }
     }
 
-    static func statusQuery(account: String, service: String) -> [String: Any] {
+    /// Looks in the same order as `resolveLinearAPIKey`.
+    func linearAPIKeyStatus(environment: [String: String] = ProcessInfo.processInfo.environment) -> APIKeyStatus {
+        let saved = status(account: Self.linearAccount)
+        guard saved.source == .none, let key = Self.trimmed(environment[Self.linearAccount]) else { return saved }
+        return APIKeyStatus(source: .environment, maskedKey: APIKeyStatus.mask(key))
+    }
+
+    /// The Keychain can block on a prompt, once per key that is still in there; call off the main actor.
+    func readKey(account: String) -> KeychainRead {
+        let saved = credentials.read(account)
+        guard saved == .missing else { return saved }
+        let old = legacy.read(account)
+        if case .found(let key) = old { return migrate(key, account) }
+        // Someone else may have moved it between the two looks.
+        let moved = credentials.read(account)
+        return moved == .missing ? old : moved
+    }
+
+    /// macOS may have waited for the user for minutes, so a key saved or cleared meanwhile wins.
+    private func migrate(_ key: String, _ account: String) -> KeychainRead {
+        let moved = try? credentials.update { keys -> KeychainRead in
+            if let newer = keys[account].flatMap(Self.trimmed) { return .found(newer) }
+            guard legacy.status(account) != .none else { return .missing }
+            keys[account] = key
+            return .found(key)
+        } afterwards: {
+            try? legacy.delete(account)
+        }
+        return moved ?? .found(key)
+    }
+
+    /// Adds or replaces the key. A blank key deletes it.
+    func saveKey(_ key: String, account: String) throws {
+        guard let key = Self.trimmed(key) else { return try deleteKey(account: account) }
+        try credentials.update { $0[account] = key } afterwards: { try? legacy.delete(account) }
+    }
+
+    /// Succeeds when there is nothing to delete. Throws if one stays in the Keychain, since it would still be used.
+    func deleteKey(account: String) throws {
+        var leftover: (any Error)?
+        func deleteOld() { do { try legacy.delete(account) } catch { leftover = error } }
+        do {
+            try credentials.update { $0[account] = nil } afterwards: { deleteOld() }
+        } catch {
+            deleteOld()
+            throw error
+        }
+        if let leftover { throw leftover }
+    }
+
+    // MARK: Resolution
+
+    /// The saved key, then the `LINEAR_API_KEY` environment variable. One that can't be read stops there, so a different
+    /// account's key is never used behind the user's back. Call off the main actor.
+    func resolveLinearAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> LinearKeyResolution {
+        switch readKey(account: Self.linearAccount) {
+        case .found(let key): return .found(key: key, source: .saved)
+        case .denied: return .denied
+        case .missing: break
+        }
+        return Self.trimmed(environment[Self.linearAccount]).map { .found(key: $0, source: .environment) } ?? .missing
+    }
+
+    static func trimmed(_ key: String?) -> String? {
+        guard let key = key?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
+        return key
+    }
+}
+
+/// Where earlier versions kept the keys. Nothing is added here any more.
+struct LegacyKeychain: Sendable {
+    /// `.saved`, `.denied` or `.none`. Never shows a prompt.
+    var status: @Sendable (_ account: String) -> KeySource
+    var read: @Sendable (_ account: String) -> KeychainRead
+    /// Succeeds when there is nothing to delete.
+    var delete: @Sendable (_ account: String) throws -> Void
+
+    static let service = "com.videntic.pinpoint"
+    static let login = LegacyKeychain(
+        status: { account in
+            let status = SecItemCopyMatching(statusQuery(account: account) as CFDictionary, nil)
+            if deniedStatuses.contains(status) { return .denied }
+            return status == errSecSuccess ? .saved : .none
+        },
+        read: { account in
+            var query = itemQuery(account)
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if deniedStatuses.contains(status) { return .denied }
+            guard status == errSecSuccess, let data = result as? Data,
+                  let key = KeychainHelper.trimmed(String(data: data, encoding: .utf8))
+            else { return .missing }
+            return .found(key)
+        },
+        delete: { account in
+            var status = SecItemDelete(itemQuery(account) as CFDictionary)
+            if status == errSecInvalidOwnerEdit { status = deleteItemOfAnotherBuild(account) }
+            guard status != errSecSuccess, status != errSecItemNotFound else { return }
+            let reason = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
+            throw PinpointError.credentialsFailed("Couldn’t remove the old key from your Keychain: \(reason)")
+        }
+    )
+
+    static let deniedStatuses: Set = [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled]
+
+    /// Asks only for the item's attributes: asking for the key itself is what makes macOS show a prompt.
+    static func statusQuery(account: String) -> [String: Any] {
         let context = LAContext()
         context.interactionNotAllowed = true
-        return itemQuery(account, service).merging([
+        return itemQuery(account).merging([
             kSecReturnAttributes as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecUseAuthenticationContext as String: context,
         ]) { $1 }
     }
 
-    /// Looks in the same order as `resolveLinearAPIKey`.
-    static func linearAPIKeyStatus(
-        service: String = defaultService, environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> APIKeyStatus {
-        let saved = status(account: linearAccount, service: service)
-        guard saved.source == .none, let key = trimmed(environment[linearAccount]) else { return saved }
-        return APIKeyStatus(source: .environment, maskedKey: APIKeyStatus.mask(key))
-    }
-
-    // MARK: Keychain
-
-    /// Read once per resolution: a denied read may have just shown the user a prompt.
-    static func readLinearAPIKey(service: String = defaultService) -> KeychainRead {
-        readKey(account: linearAccount, service: service)
-    }
-
-    static func readKey(account: String, service: String = defaultService) -> KeychainRead {
-        var query = itemQuery(account, service)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if deniedStatuses.contains(status) { return .denied }
-        guard status == errSecSuccess, let data = result as? Data,
-              let key = trimmed(String(data: data, encoding: .utf8))
-        else { return .missing }
-        return .found(key)
-    }
-
-    static let deniedStatuses: Set = [errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled]
-
-    /// Adds or replaces the key. A blank key deletes it.
-    public static func saveLinearAPIKey(_ key: String, service: String = defaultService) throws {
-        try saveKey(key, account: linearAccount, service: service)
-    }
-
-    static func saveKey(_ key: String, account: String, service: String = defaultService) throws {
-        guard let key = trimmed(key) else { return try deleteKey(account: account, service: service) }
-        // An updated item would still trust only the build that first saved it, and prompt in this one.
-        try deleteKey(account: account, service: service)
-        let value = [kSecValueData as String: Data(key.utf8)]
-        try check(SecItemAdd(itemQuery(account, service).merging(value) { $1 } as CFDictionary, nil))
-    }
-
-    /// Succeeds when there is nothing to delete.
-    public static func deleteLinearAPIKey(service: String = defaultService) throws {
-        try deleteKey(account: linearAccount, service: service)
-    }
-
-    static func deleteKey(account: String, service: String = defaultService) throws {
-        var status = SecItemDelete(itemQuery(account, service) as CFDictionary)
-        if status == errSecInvalidOwnerEdit { status = deleteItemOfAnotherBuild(account, service) }
-        if status != errSecItemNotFound { try check(status) }
-    }
-
     /// `SecItemDelete` refuses items that another build saved. The older call deletes them, without a prompt.
-    private static func deleteItemOfAnotherBuild(_ account: String, _ service: String) -> OSStatus {
-        var query = itemQuery(account, service)
+    private static func deleteItemOfAnotherBuild(_ account: String) -> OSStatus {
+        var query = itemQuery(account)
         query[kSecReturnRef as String] = true
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
@@ -142,40 +198,12 @@ public enum KeychainHelper {
         return legacyItem.delete()
     }
 
-    private static func itemQuery(_ account: String, _ service: String) -> [String: Any] {
+    private static func itemQuery(_ account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-    }
-
-    private static func check(_ status: OSStatus) throws {
-        guard status != errSecSuccess else { return }
-        let reason = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
-        throw PinpointError.storageFailed("Keychain: \(reason)")
-    }
-
-    // MARK: Resolution
-
-    /// Keychain, then the `LINEAR_API_KEY` environment variable. A denied Keychain read stops there, so a different
-    /// account's key is never used behind the user's back. The Keychain can block on a prompt; call off the main actor.
-    public static func resolveLinearAPIKey() -> LinearKeyResolution {
-        resolve(keychain: { readLinearAPIKey() }, environment: ProcessInfo.processInfo.environment)
-    }
-
-    static func resolve(keychain: () -> KeychainRead, environment: [String: String]) -> LinearKeyResolution {
-        switch keychain() {
-        case .found(let key): return .found(key: key, source: .keychain)
-        case .denied: return .denied
-        case .missing: break
-        }
-        return trimmed(environment[linearAccount]).map { .found(key: $0, source: .environment) } ?? .missing
-    }
-
-    private static func trimmed(_ key: String?) -> String? {
-        guard let key = key?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
-        return key
     }
 }
 

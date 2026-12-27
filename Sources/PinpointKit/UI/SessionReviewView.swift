@@ -132,6 +132,7 @@ public final class SessionReviewModel: ObservableObject {
     /// A rewrite of the whole session under way. Whatever changes a highlight takes it out, as with `polishQueue`.
     private struct Synthesis {
         var pinIDs: Set<PinItem.ID>
+        let writer: CloudTicketSynthesizer
         let isManual: Bool
         var includesSessionText = true
     }
@@ -261,6 +262,7 @@ public final class SessionReviewModel: ObservableObject {
         let titleSource = session.titleSource
         session.pins[index] = pin
         if session.titleSource != titleSource { dropGeneratedText() }
+        if original.isSelectedForExport, !pin.isSelectedForExport, pin.annotatedImagePath != nil { restartSynthesis() }
         unsavedPinIDs.insert(id)
         scheduleSave()
     }
@@ -383,7 +385,7 @@ public final class SessionReviewModel: ObservableObject {
         guard synthesis == nil else { return }
         titling?.cancel()
         titling = nil
-        synthesis = Synthesis(pinIDs: Set(pins.map(\.id)), isManual: isManual)
+        synthesis = Synthesis(pinIDs: Set(pins.map(\.id)), writer: writer, isManual: isManual)
         synthesizing = Task { await synthesize(with: writer) }
     }
 
@@ -402,7 +404,7 @@ public final class SessionReviewModel: ObservableObject {
         guard !Task.isCancelled, synthesis != nil else { return }
         let revision = speechRevision
         let result: Result<SessionSynthesis, any Error>
-        do { result = .success(try await writer.synthesize(session)) } catch { result = .failure(error) }
+        do { result = .success(try await writer.synthesize(session, in: directory)) } catch { result = .failure(error) }
         // Nothing is awaited from here until the text is in place, so no edit can slip in between.
         guard !Task.isCancelled, let synthesis else { return }
         self.synthesis = nil
@@ -464,6 +466,13 @@ public final class SessionReviewModel: ObservableObject {
             if session.pins[index] != self.session.pins[index] { unsavedPinIDs.insert(session.pins[index].id) }
         }
         self.session = session
+    }
+
+    /// Asks again without the screenshot of a highlight that was just unchecked, which may not have been sent yet.
+    private func restartSynthesis() {
+        guard let synthesis, synthesis.writer.provider.seesScreenshots else { return }
+        synthesizing?.cancel()
+        synthesizing = Task { await synthesize(with: synthesis.writer) }
     }
 
     private func cancelSynthesis() {
@@ -578,13 +587,13 @@ public final class SessionReviewModel: ObservableObject {
         guard !Task.isCancelled, polishQueue.contains(request),
               let pin = session.pins.first(where: { $0.id == request.pinID })
         else { return }
-        let (session, revision) = (session, speechRevision)
+        let (session, directory, revision) = (session, directory, speechRevision)
         var isFromCloud = false
         var failure: String?
         let rewrite = Task { () -> StructuredTicketResult? in
             if let writer = request.writer {
                 do {
-                    if let written = try await writer.synthesize(session, includingNoteOf: pin.id).highlights[pin.index] {
+                    if let written = try await writer.synthesize(session, in: directory, includingNoteOf: pin.id).highlights[pin.index] {
                         isFromCloud = true
                         return written
                     }

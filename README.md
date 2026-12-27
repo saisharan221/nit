@@ -80,7 +80,7 @@ Your agent gets the full timestamped transcript, annotated Retina screenshots, p
 - **Per-highlight or whole walkthrough:** file one issue per highlight, or group the entire session into one ticket with its full timeline and screen recording (up to 45 MB).
 - **Safe to retry:** links every created issue back onto the highlight so shipping again never creates duplicates.
 
-Add your Linear key once in **Settings → Linear** (stored in macOS Keychain).
+Add your Linear key once in **Settings → Linear** (stored in `~/.pinpoint/credentials.json`, readable only by you).
 
 ## More
 
@@ -134,10 +134,10 @@ pinpoint --show <id>   # specific session as Markdown
 
 - **Featherweight native Swift:** ~12 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3 MB/min for 10 fps hardware H.265 video (toggleable in Settings).
 - **Offline speech by default:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs on the Apple Neural Engine (~218 MB one-time model download), once per session, and leaves memory after 5 idle minutes.
-- **Optional cloud speech:** Choose Groq or OpenAI in **Settings → Voice & Capture** and add your own API key, kept in the macOS Keychain. Audio is then sent when you end a session. Switching later never uploads something you recorded before. If the service fails, a downloaded Whisper model takes over.
+- **Optional cloud speech:** Choose Groq or OpenAI in **Settings → Voice & Capture** and add your own API key, kept in `~/.pinpoint/credentials.json` (`0600`, like `~/.ssh`). Audio is then sent when you end a session. Switching later never uploads something you recorded before. If the service fails, a downloaded Whisper model takes over.
 - **Your voice isn't kept:** The recording is deleted as soon as it is transcribed, or if that fails, you quit, or the app crashes (at the next launch).
 - **On-device rewrite:** On macOS 26 with Apple Intelligence, dictated highlights become clear tickets, and every session gets a short title, with Apple's local model. No API key, no download, nothing leaves your Mac.
-- **Optional cloud summaries:** Choose Anthropic, OpenAI or Groq under **Settings → Voice & Capture → Ticket summaries** to have the whole walkthrough written up at once, with a summary on top. It sends only redacted transcript text, page details and recent steps, never audio or screenshots. OpenAI and Groq use the key you may have added for speech. If the service fails, Apple's model takes over.
+- **Optional cloud summaries:** Choose Anthropic, OpenAI or Groq under **Settings → Voice & Capture → Ticket summaries** to have the whole walkthrough written up at once, with a summary on top. OpenAI and Anthropic also look at your annotated screenshots, so "this button here" becomes the button's real name. They get redacted transcript text, page details, recent steps and up to 6 annotated screenshots; Groq gets no screenshots, and none of them get audio. Adding an OpenAI or Groq key for speech turns this on too; pick **Apple Intelligence** to stay offline. If the service fails, Apple's model takes over.
 - **No cloud backend:** Everything lives in `~/.pinpoint/sessions/` until you choose to copy, pull via MCP, or ship to Linear.
 - **Automatic scrubbing:** Recognized tokens, keys, and OAuth redirect parameters are redacted from URLs and transcripts before saving. Raw keystrokes are never logged, and video/keyframes pause automatically during macOS Secure Input (password fields).
 - **You control what leaves your Mac:** Uncheck highlights or delete any line of your transcript in Review before exporting — removed speech is cleared from linked highlights too.

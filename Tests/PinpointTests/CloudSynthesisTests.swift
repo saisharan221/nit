@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
 @testable import PinpointKit
 
@@ -27,6 +29,8 @@ private final class Gate: Sendable {
         for _ in 0..<2000 where opened.values.isEmpty { try? await Task.sleep(for: .milliseconds(2)) }
     }
 }
+
+private let nowhere = URL(filePath: "/nonexistent/pinpoint-session")
 
 private let unavailable = FakePolisher(availability: .unavailable(reason: "No"))
 
@@ -124,7 +128,7 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         }
         let service = try synthesizer(provider, key: key)
         #expect(service.api.keyAccount == account)
-        let result = try await service.synthesize(input)
+        let result = try await service.synthesize(input, in: nowhere)
         #expect(result.title == "Vidcode export and replies" && result.highlights[1]?.type == .uxPolish)
 
         let request = try #require(requests.values.first)
@@ -161,7 +165,7 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         StubbedServer.answer(key) { _ in (status, answer.replacingOccurrences(of: "bad key", with: "bad key \(key)")) }
         let service = try synthesizer(.anthropic, key: key)
         do {
-            _ = try await service.synthesize(input)
+            _ = try await service.synthesize(input, in: nowhere)
             Issue.record("Accepted \(answer)")
         } catch {
             #expect(error is PinpointError && error.localizedDescription.contains("Anthropic"))
@@ -172,12 +176,12 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
     @Test func explainsAMissingKeyAndAnUnreachableService() async throws {
         let missing = try synthesizer(.anthropic, key: nil)
         await #expect(throws: PinpointError.writingFailed("Anthropic needs an API key. Add it in Settings.")) {
-            try await missing.synthesize(input)
+            try await missing.synthesize(input, in: nowhere)
         }
         let key = newKey()
         StubbedServer.answer(key) { _ in throw URLError(.notConnectedToInternet) }
         let offline = try synthesizer(.anthropic, key: key)
-        await #expect(throws: PinpointError.writingFailed("Anthropic couldn’t be reached.")) { try await offline.synthesize(input) }
+        await #expect(throws: PinpointError.writingFailed("Anthropic couldn’t be reached.")) { try await offline.synthesize(input, in: nowhere) }
     }
 
     @Test(arguments: ["```json\n%@\n```", "```\n%@\n```", " %@\n"])
@@ -198,9 +202,9 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         let key = newKey()
         StubbedServer.answer(key) { _ in (200, chat(written(), refusal: "I can’t help with that.")) }
         let service = try synthesizer(.openai, key: key)
-        await #expect(throws: PinpointError.self) { try await service.synthesize(input) }
+        await #expect(throws: PinpointError.self) { try await service.synthesize(input, in: nowhere) }
         StubbedServer.answer(key) { _ in (200, chat(written())) }
-        #expect(try await service.synthesize(input).highlights.count == 2)
+        #expect(try await service.synthesize(input, in: nowhere).highlights.count == 2)
     }
 
     @Test func leavesOutUnknownAndRepeatedHighlights() throws {
@@ -324,6 +328,206 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
     }
 }
 
+// MARK: - Screenshots
+
+/// A plain picture in one shade, to tell whose it is once it was sent.
+private func png(width: Int = 60, height: Int = 40, gray: Int) -> Data {
+    let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    )!
+    let shade = CGFloat(gray) / 255
+    context.setFillColor(CGColor(srgbRed: shade, green: shade, blue: shade, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let data = NSMutableData()
+    let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+    CGImageDestinationFinalize(destination)
+    return data as Data
+}
+
+private struct ShownImage: Equatable {
+    let width, height, gray: Int
+
+    init(jpeg: Data) throws {
+        try #require(jpeg.starts(with: [0xFF, 0xD8]))
+        let source = try #require(CGImageSourceCreateWithData(jpeg as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        let context = try #require(CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        // JPEG is off by a shade or two.
+        (width, height, gray) = (image.width, image.height, Int((Double(pixel[0]) / 10).rounded()) * 10)
+    }
+}
+
+/// For each request, the images sent, by the label right before each.
+private func shownImages(_ requests: [StubbedServer.Request]) throws -> [[String: ShownImage]] {
+    try requests.map { request in
+        let body = try #require(try JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        let message = try #require((body["messages"] as? [[String: Any]])?.last)
+        guard let parts = message["content"] as? [[String: Any]] else { return [:] }
+        var images: [String: ShownImage] = [:]
+        for (label, part) in zip(parts, parts.dropFirst()) {
+            var base64: String?
+            if part["type"] as? String == "image", let source = part["source"] as? [String: String] {
+                #expect(source["type"] == "base64" && source["media_type"] == "image/jpeg")
+                base64 = source["data"]
+            } else if part["type"] as? String == "image_url", let image = part["image_url"] as? [String: String] {
+                #expect(image["detail"] == "auto")
+                let url = try #require(image["url"])
+                try #require(url.hasPrefix("data:image/jpeg;base64,"))
+                base64 = String(url.dropFirst("data:image/jpeg;base64,".count))
+            }
+            guard let base64 else { continue }
+            images[try #require(label["text"] as? String)] = try ShownImage(jpeg: try #require(Data(base64Encoded: base64)))
+        }
+        return images
+    }
+}
+
+/// One at a time, since other tests measure time.
+@Suite(.serialized) struct ScreenshotTests {
+    /// A session folder with a screenshot of its own shade, ten times its number, for each highlight.
+    private func withScreenshots(
+        _ count: Int, width: Int = 60, height: Int = 40, _ body: (inout QASession, URL) async throws -> Void
+    ) async throws {
+        let parent = FileManager.default.temporaryDirectory.appending(path: "pinpoint.tests.\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let directory = parent.appending(path: "s")
+        try FileManager.default.createDirectory(at: directory.appending(path: "pins"), withIntermediateDirectories: true)
+        var session = spoken(["Export does nothing."], pins: try (1...count).map { index in
+            let path = "pins/\(index).png"
+            try png(width: width, height: height, gray: index * 10).write(to: directory.appending(path: path))
+            return PinItem(index: index, appName: "Notes", annotatedImagePath: path)
+        })
+        try await body(&session, directory)
+    }
+
+    /// The numbers and shades of the highlights shown, and the whole request.
+    private func send(
+        _ session: QASession, in directory: URL, about pinID: PinItem.ID? = nil, to provider: WritingProvider = .openai
+    ) async throws -> (images: [String: ShownImage], request: StubbedServer.Request) {
+        let key = newKey()
+        let requests = Log<StubbedServer.Request>()
+        StubbedServer.answer(key) {
+            requests.append($0)
+            return (200, provider == .anthropic ? anthropic(written()) : chat(written()))
+        }
+        let writer = CloudTicketSynthesizer(provider, readKey: { _ in .found(key) }, session: StubbedServer.session)
+        let service = try #require(writer)
+        _ = try await service.synthesize(session, in: directory, includingNoteOf: pinID)
+        #expect(requests.values.count == 1)
+        return (try #require(try shownImages(requests.values).first), try #require(requests.values.first))
+    }
+
+    private func label(_ index: Int) -> String { "Annotated screenshot for Highlight #\(index):" }
+
+    @Test(arguments: [WritingProvider.anthropic, .openai, .groq])
+    func onlyServicesThatSeeGetSmallCopies(provider: WritingProvider) async throws {
+        try await withScreenshots(2, width: 1600, height: 800) { session, directory in
+            let (images, request) = try await send(session, in: directory, to: provider)
+            let body = try #require(try JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+            let content = try #require((body["messages"] as? [[String: Any]])?.last?["content"])
+            let prompt = WholeSessionSynthesisInput(session).prompt
+            if provider == .groq {
+                #expect(images.isEmpty && content as? String == prompt && !request.text.contains("base64"))
+                #expect(provider.privacyCaption.hasSuffix("never audio or screenshots."))
+            } else {
+                let parts = try #require(content as? [[String: Any]])
+                #expect(parts.first as? [String: String] == ["type": "text", "text": prompt] && parts.count == 5)
+                #expect(images.keys.sorted() == [label(1), label(2)] && images[label(2)]?.gray == 20)
+                #expect(images.values.allSatisfy { $0.width == 1024 && $0.height == 512 })
+                #expect(provider.privacyCaption.contains("annotated screenshots — never audio."))
+            }
+        }
+    }
+
+    @Test func tallOnesShrinkAndSmallOnesStay() async throws {
+        try await withScreenshots(1, width: 500, height: 1280) { session, directory in
+            let image = try await send(session, in: directory).images[label(1)]
+            #expect(image?.width == 400 && image?.height == 1024)
+        }
+        try await withScreenshots(1) { session, directory in
+            let image = try await send(session, in: directory).images[label(1)]
+            #expect(image?.width == 60 && image?.height == 40)
+        }
+    }
+
+    @Test func showsTheFirstSixCheckedHighlights() async throws {
+        try await withScreenshots(9) { session, directory in
+            session.pins[1].isSelectedForExport = false
+            let images = try await send(session, in: directory).images
+            #expect(images.mapValues(\.gray) == Dictionary(uniqueKeysWithValues: [1, 3, 4, 5, 6, 7].map { (label($0), $0 * 10) }))
+        }
+    }
+
+    @Test(arguments: [0, 1, 8])
+    func aHighlightAskedAboutIsShownAlone(position: Int) async throws {
+        try await withScreenshots(9) { session, directory in
+            session.pins[1].isSelectedForExport = false
+            let images = try await send(session, in: directory, about: session.pins[position].id, to: .anthropic).images
+            #expect(images.mapValues(\.gray) == [label(position + 1): (position + 1) * 10])
+            // Without one of its own, no other stands in.
+            session.pins[position].annotatedImagePath = nil
+            let none = try await send(session, in: directory, about: session.pins[position].id).images
+            #expect(none.isEmpty)
+        }
+    }
+
+    @Test(arguments: ["missing", "broken", "outside", "another highlight’s", "folder", "traversal", "absolute", "pipe"])
+    func skipsWhatIsNotAPlainScreenshot(how: String) async throws {
+        try await withScreenshots(2) { session, directory in
+            let files = FileManager.default
+            let file = directory.appending(path: "pins/1.png")
+            let outside = directory.deletingLastPathComponent().appending(path: "outside.png")
+            try png(gray: 200).write(to: outside)
+            if how != "traversal", how != "absolute", how != "folder" { try files.removeItem(at: file) }
+            switch how {
+            case "broken": try Data("not an image".utf8).write(to: file)
+            case "outside": try files.createSymbolicLink(at: file, withDestinationURL: outside)
+            case "another highlight’s": try files.createSymbolicLink(atPath: file.path, withDestinationPath: "2.png")
+            case "folder":
+                try files.createSymbolicLink(atPath: directory.appending(path: "linked").path, withDestinationPath: "pins")
+                session.pins[0].annotatedImagePath = "linked/1.png"
+            case "traversal": session.pins[0].annotatedImagePath = "../outside.png"
+            case "absolute": session.pins[0].annotatedImagePath = outside.path
+            case "pipe": try #require(mkfifo(file.path, 0o600) == 0)
+            default: break
+            }
+            let images = try await send(session, in: directory).images
+            #expect(images.mapValues(\.gray) == [label(2): 20])
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func onceCancelledNoScreenshotIsEvenRead(isCancelled: Bool) async throws {
+        try await withScreenshots(2) { session, directory in
+            let (key, held) = (newKey(), HeldKey())
+            let (requests, loads) = (Log<Bool>(), Log<Bool>())
+            StubbedServer.answer(key) { _ in
+                requests.append(true)
+                return (200, chat(written()))
+            }
+            let writer = CloudTicketSynthesizer(.openai, readKey: { _ in held.read(key) }, session: StubbedServer.session)
+            let service = try #require(writer)
+            let work = WholeSessionSynthesisInput.Screenshot.$onLoad.withValue({ loads.append(Thread.isMainThread) }) {
+                Task { @MainActor [session] in try await service.synthesize(session, in: directory) }
+            }
+            await waitUntil { held.isAsked }
+            if isCancelled { work.cancel() }
+            held.release()
+            let result = await work.result
+            #expect(loads.values == (isCancelled ? [] : [false, false]))
+            #expect(requests.values.count == (isCancelled ? 0 : 1))
+            if isCancelled { #expect(throws: CancellationError.self) { _ = try result.get() } }
+        }
+    }
+}
+
 // MARK: - Settings and storage
 
 @Suite struct WritingProviderSettingsTests {
@@ -341,9 +545,45 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
         }
     }
 
+    @Test(arguments: [(TranscriptionProvider.openai, WritingProvider.openai), (.groq, .groq)])
+    func aSpeechKeyAlsoWritesTicketsUntilTheUserPicksApple(speech: TranscriptionProvider, writing: WritingProvider) throws {
+        let name = "pinpoint.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = SettingsStore(defaults: defaults)
+        let account = try #require(speech.cloudAPI?.keyAccount)
+
+        var settings = PinpointSettings()
+        settings.useSpeechServiceForWriting(keyAccount: account)
+        #expect(settings.writingProvider == .appleOnDevice)
+        settings.transcriptionProvider = speech
+        // The key of a service the user has moved on from.
+        settings.useSpeechServiceForWriting(keyAccount: "another-api-key")
+        #expect(settings.writingProvider == .appleOnDevice && settings.suggestedWritingProvider == writing)
+        settings.useSpeechServiceForWriting(keyAccount: account)
+        try store.save(settings)
+        settings = store.load()
+        #expect(settings.writingProvider == writing && settings.suggestedWritingProvider == nil)
+
+        settings.chooseWritingProvider(.appleOnDevice)
+        try store.save(settings)
+        settings = store.load()
+        for provider in [speech, .local, .openai, .groq] {
+            settings.transcriptionProvider = provider
+            settings.useSpeechServiceForWriting(keyAccount: provider.cloudAPI?.keyAccount ?? "")
+            #expect(settings.writingProvider == .appleOnDevice)
+        }
+        #expect(settings.suggestedWritingProvider == .groq)
+
+        // Anthropic is a choice, too.
+        settings.chooseWritingProvider(.anthropic)
+        settings.useSpeechServiceForWriting(keyAccount: "groq-api-key")
+        #expect(settings.writingProvider == .anthropic && !settings.keepsWritingOnDevice)
+    }
+
     @Test func isAppleUnlessChosenAndNeverHoldsAKey() throws {
         let old = try JSONDecoder().decode(PinpointSettings.self, from: Data(#"{"linearTeamKey":"VID"}"#.utf8))
-        #expect(old.writingProvider == .appleOnDevice)
+        #expect(old.writingProvider == .appleOnDevice && !old.keepsWritingOnDevice)
         var settings = PinpointSettings()
         settings.writingProvider = .anthropic
         let data = try JSONEncoder().encode(settings)
@@ -455,7 +695,7 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
     /// A finished session on disk with a highlight for each of the first two sentences, and its review.
     private func withReview(
         answer: String = anthropic(written()), status: Int = 200, polisher: FakePolisher = FakePolisher(), held: HeldKey? = nil,
-        heldAnswer: HeldKey? = nil,
+        heldAnswer: HeldKey? = nil, screenshots: [Data?] = [nil, nil],
         _ body: @MainActor (SessionReviewModel, SessionController, SessionStore) async throws -> Void
     ) async throws {
         let key = newKey()
@@ -475,7 +715,7 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
                 if offset < 2 {
                     var pin = dictatedPin(text, from: [segment.id])
                     if offset == 1 { pin.componentHint = "SecretBar" }
-                    try await store.addPin(pin, annotatedPNG: nil, croppedPNG: nil, sessionID: id)
+                    try await store.addPin(pin, annotatedPNG: screenshots[offset], croppedPNG: nil, sessionID: id)
                 }
             }
             let session = try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
@@ -661,6 +901,39 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
             await waitUntil { !model.isRewriting }
             #expect(requests.values.count == (chosen == .anthropic ? 2 : 1) && model.session.summary != nil)
             await controller.prepareToQuit()
+        }
+    }
+
+    // MARK: Screenshots
+
+    @Test func rewritingOneHighlightShowsOnlyItsOwnScreenshot() async throws {
+        try await withReview(screenshots: [png(gray: 40), png(gray: 80)]) { model, _, _ in
+            model.polish(model.session.pins[1].id)
+            await waitUntil { !model.isRewriting }
+            let alone = try shownImages(requests.values)
+            #expect(alone.map(\.keys.first) == ["Annotated screenshot for Highlight #2:"])
+            model.rewriteAll()
+            await waitUntil { !model.isRewriting }
+            let all = try shownImages(requests.values)
+            #expect(all.map(\.count) == [1, 2])
+        }
+    }
+
+    /// The highlight was still checked when the rewrite began, but nothing had been sent yet.
+    @Test func aHighlightUncheckedMeanwhileIsNotShown() async throws {
+        let held = HeldKey()
+        try await withReview(held: held, screenshots: [png(gray: 40), png(gray: 80)]) { model, _, _ in
+            model.rewriteAll()
+            await waitUntil { held.isAsked }
+            model.binding(model.session.pins[1].id, \.isSelectedForExport, default: true).wrappedValue = false
+            #expect(model.isRewriting)
+            held.release()
+            held.release()
+            await waitUntil { !model.isRewriting }
+            await settle()
+            let shown = try shownImages(requests.values)
+            #expect(shown.flatMap(\.keys) == ["Annotated screenshot for Highlight #1:"])
+            #expect(model.session.title == "Vidcode export and replies")
         }
     }
 
@@ -1067,9 +1340,9 @@ extension QASession {
             stored = key
             running -= 1
         }
-        func read() async -> APIKeyStatus { APIKeyStatus(source: stored == nil ? .none : .keychain, maskedKey: stored) }
+        func read() async -> APIKeyStatus { APIKeyStatus(source: stored == nil ? .none : .saved, maskedKey: stored) }
 
-        // Reads the empty Keychain, and is held up until after the changes below were asked for.
+        // Finds no key, and is held up until after the changes below were asked for.
         let early = Task {
             await accounts.status(of: "a") {
                 let status = await read()
@@ -1095,7 +1368,7 @@ extension QASession {
         #expect(stored == nil)
         gate.open()
 
-        let expected = APIKeyStatus(source: .keychain, maskedKey: "sk-second-key-9876")
+        let expected = APIKeyStatus(source: .saved, maskedKey: "sk-second-key-9876")
         #expect(await early.value == expected)
         #expect(await during.value == expected)
         try await save.value

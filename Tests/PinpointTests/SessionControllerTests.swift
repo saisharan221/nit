@@ -68,6 +68,8 @@ func withController(
     let store = SessionStore(baseURL: base)
     var environment = environment
     environment.pasteboard = pasteboard
+    // Never this Mac's Keychain.
+    environment.legacyKeychain = FakeKeychain().legacy
     try await body(SessionController(store: store, settingsStore: settingsStore, environment: environment), store, pasteboard)
 }
 

@@ -23,8 +23,9 @@ struct SessionEnvironment {
     }
     var polisher: any TicketPolishing = OnDeviceTicketStructurer()
     var whisper = WhisperModelManager.Backend.live
-    /// For speech and for writing. The Keychain can block on a prompt; call off the main actor.
-    var cloudKey: @Sendable (CloudAPI) -> KeychainRead = { KeychainHelper.readKey(account: $0.keyAccount) }
+    var legacyKeychain = LegacyKeychain.login
+    /// For speech and for writing. Nil reads the user's saved keys.
+    var cloudKey: (@Sendable (CloudAPI) -> KeychainRead)?
     var cloudSession = CloudSpeechClient.ephemeralSession
 }
 
@@ -76,6 +77,11 @@ public final class SessionController: ObservableObject {
     /// Nothing new is written about these.
     private var deletingSessionIDs: Set<String> = []
     private let keychain = KeychainAccounts()
+    private let keys: KeychainHelper
+    /// An old key in the Keychain can block on a prompt; call off the main actor.
+    private var cloudKey: @Sendable (CloudAPI) -> KeychainRead {
+        environment.cloudKey ?? { [keys] in keys.readKey(account: $0.keyAccount) }
+    }
     /// When the live session was ended. From then on nothing more is captured; what was is still being saved.
     private(set) var captureEnd: Date?
     /// The session finalized last, for opening its review.
@@ -129,6 +135,7 @@ public final class SessionController: ObservableObject {
         self.environment = environment
         self.store = store
         self.settingsStore = settingsStore
+        keys = KeychainHelper(credentials: CredentialsStore(baseURL: store.baseURL), legacy: environment.legacyKeychain)
         let settings = settingsStore.load()
         shortcuts = settings.hotKeys
         whisperModel = WhisperModelManager(
@@ -495,7 +502,7 @@ public final class SessionController: ObservableObject {
         return try await SessionTranscriber(
             provider: provider,
             models: whisperModel,
-            speechKey: environment.cloudKey,
+            speechKey: cloudKey,
             urlSession: environment.cloudSession,
             waitForQuiet: { [weak self] in try await self?.waitUntilNotRecording() }
         ).transcribe(clips)
@@ -861,7 +868,7 @@ public final class SessionController: ObservableObject {
 
     /// Nil for Apple's model.
     private func synthesizer(_ provider: WritingProvider) -> CloudTicketSynthesizer? {
-        CloudTicketSynthesizer(provider, readKey: environment.cloudKey, session: environment.cloudSession)
+        CloudTicketSynthesizer(provider, readKey: cloudKey, session: environment.cloudSession)
     }
 
     func reviewActions(for id: String) -> SessionReviewActions {
@@ -1016,8 +1023,8 @@ public final class SessionController: ObservableObject {
         guard !isShipping else { throw PinpointError.linearRequestFailed("Pins are already being shipped.") }
         isShipping = true
         defer { isShipping = false }
-        // The Keychain can block on a prompt.
-        let resolved = await Task.detached { KeychainHelper.resolveLinearAPIKey() }.value
+        // An old key in the Keychain can block on a prompt.
+        let resolved = await Task.detached { [keys] in keys.resolveLinearAPIKey() }.value
         guard let apiKey = resolved.key else {
             throw resolved == .denied ? PinpointError.linearAPIKeyDenied : PinpointError.linearAPIKeyMissing
         }
@@ -1088,20 +1095,20 @@ public final class SessionController: ObservableObject {
                     self?.isRecordingShortcut = isRecording
                     self?.applyHotKeys()
                 },
-                onSaveLinearKey: { key in
-                    try await Task.detached { try KeychainHelper.saveLinearAPIKey(key) }.value
+                onSaveLinearKey: { [keys] key in
+                    try await Task.detached { try keys.saveKey(key, account: KeychainHelper.linearAccount) }.value
                 },
-                onClearLinearKey: {
-                    try await Task.detached { try KeychainHelper.deleteLinearAPIKey() }.value
+                onClearLinearKey: { [keys] in
+                    try await Task.detached { try keys.deleteKey(account: KeychainHelper.linearAccount) }.value
                 },
-                onResolveKeyStatus: {
-                    await Task.detached { KeychainHelper.linearAPIKeyStatus() }.value
+                onResolveKeyStatus: { [keys] in
+                    await Task.detached { keys.linearAPIKeyStatus() }.value
                 },
-                onSaveCloudKey: { key, api in
-                    try await Task.detached { try KeychainHelper.saveKey(key, account: api.keyAccount) }.value
+                onSaveCloudKey: { [keys] key, api in
+                    try await Task.detached { try keys.saveKey(key, account: api.keyAccount) }.value
                 },
-                onResolveCloudKeyStatus: { api in
-                    await Task.detached { KeychainHelper.status(account: api.keyAccount) }.value
+                onResolveCloudKeyStatus: { [keys] api in
+                    await Task.detached { keys.status(account: api.keyAccount) }.value
                 },
                 onMeasureDiskUsage: { [store] in await store.totalDiskUsage() },
                 onPruneSessions: { [weak self] cutoff in

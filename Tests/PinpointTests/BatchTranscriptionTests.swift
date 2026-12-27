@@ -1262,17 +1262,17 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
         #expect(try JSONDecoder().decode(PinpointSettings.self, from: JSONEncoder().encode(settings)).transcriptionProvider == .openai)
     }
 
-    @Test func eachServiceHasItsOwnKeyInTheKeychain() throws {
+    @Test func eachServiceHasItsOwnKey() throws {
         #expect(TranscriptionProvider.allCases.map { $0.cloudAPI?.keyAccount } == [nil, "groq-api-key", "openai-api-key"])
-        let service = "com.videntic.pinpoint.tests.\(UUID().uuidString)"
-        defer { for account in ["groq-api-key", "openai-api-key"] { try? KeychainHelper.deleteKey(account: account, service: service) } }
-        try KeychainHelper.saveKey(" gsk_abcdefghijklmnop1a2b\n", account: "groq-api-key", service: service)
-        #expect(KeychainHelper.readKey(account: "groq-api-key", service: service) == .found("gsk_abcdefghijklmnop1a2b"))
-        #expect(KeychainHelper.readKey(account: "openai-api-key", service: service) == .missing)
-        #expect(KeychainHelper.readLinearAPIKey(service: service) == .missing)
-        #expect(KeychainHelper.status(account: "groq-api-key", service: service) == APIKeyStatus(source: .keychain))
-        // Saving nothing clears it.
-        try KeychainHelper.saveKey("", account: "groq-api-key", service: service)
-        #expect(KeychainHelper.readKey(account: "groq-api-key", service: service) == .missing)
+        try withKeys { keys, _ in
+            try keys.saveKey(" gsk_abcdefghijklmnop1a2b\n", account: "groq-api-key")
+            #expect(keys.readKey(account: "groq-api-key") == .found("gsk_abcdefghijklmnop1a2b"))
+            #expect(keys.readKey(account: "openai-api-key") == .missing)
+            #expect(keys.readKey(account: KeychainHelper.linearAccount) == .missing)
+            #expect(keys.status(account: "groq-api-key") == APIKeyStatus(source: .saved))
+            // Saving nothing clears it.
+            try keys.saveKey("", account: "groq-api-key")
+            #expect(keys.readKey(account: "groq-api-key") == .missing)
+        }
     }
 }

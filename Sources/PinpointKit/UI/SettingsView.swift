@@ -49,7 +49,7 @@ public struct SettingsActions {
     }
 }
 
-/// Changes each Keychain entry one step at a time, in the order asked for, however many controls share it.
+/// Changes each saved key one step at a time, in the order asked for, however many controls share it.
 @MainActor
 final class KeychainAccounts: ObservableObject {
     /// How many changes to an account are waiting or under way.
@@ -279,9 +279,9 @@ public struct SettingsView: View {
         case .linear:
             return switch keyStatus?.source {
             case nil: "Checking"
-            case .keychain: "Key saved"
+            case .saved: "Key saved"
             case .environment: "Key from environment"
-            case .keychainDenied: "Key locked"
+            case .denied: "Key unreadable"
             case .some(.none): "No key"
             }
         }
@@ -437,7 +437,7 @@ private struct FieldChrome: ViewModifier {
     }
 }
 
-/// Enter, replace or clear an API key. It goes straight to the Keychain and is never shown again.
+/// Enter, replace or clear an API key. It goes straight to `CredentialsStore` and is never shown again.
 private struct APIKeyRow: View {
     let placeholder: String
     let status: APIKeyStatus?
@@ -449,7 +449,7 @@ private struct APIKeyRow: View {
     @FocusState private var isFocused: Bool
 
     private var prompt: String {
-        status?.source == .keychain ? "Saved in Keychain" : status?.maskedKey ?? placeholder
+        status?.source == .saved ? "Key saved" : status?.maskedKey ?? placeholder
     }
 
     private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -463,10 +463,10 @@ private struct APIKeyRow: View {
                 .onSubmit(save)
                 .modifier(FieldChrome(isFocused: isFocused))
                 .frame(width: 208)
-            if trimmedKey.isEmpty, status?.source == .keychain {
+            if trimmedKey.isEmpty, status?.source == .saved {
                 SettingsButton("Clear", .ghost, action: onClear)
                     .disabled(isChanging)
-                    .help("Remove the key from your Keychain")
+                    .help("Remove the saved key")
             } else {
                 SettingsButton("Save", .strong, action: save).disabled(trimmedKey.isEmpty || isChanging)
             }
@@ -807,13 +807,14 @@ private struct VoiceSettings: View {
             if let api = settings.transcriptionProvider.cloudAPI {
                 CloudKeySettings(
                     api: api, caption: "Audio is sent only when you end a session and deleted right after.",
+                    onKeySaved: { settings.useSpeechServiceForWriting(keyAccount: api.keyAccount) },
                     revision: $keyRevision, actions: actions, keychain: actions.keychain
                 )
                 .id(api.keyAccount)
                 if let provider = settings.suggestedWritingProvider {
                     RowDivider()
-                    SettingsButton("Use \(provider.label) for ticket summaries too", .ghost) { settings.writingProvider = provider }
-                        .help("Uses the same key. Sends redacted text, never audio or screenshots.")
+                    SettingsButton("Use \(provider.label) for ticket summaries too", .ghost) { settings.chooseWritingProvider(provider) }
+                        .help("Uses the same key. \(provider.privacyCaption)")
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 8)
                 }
@@ -822,7 +823,7 @@ private struct VoiceSettings: View {
             }
             RowDivider()
             SettingsRow(title: "Ticket summaries") {
-                Picker("Ticket summaries", selection: $settings.writingProvider) {
+                Picker("Ticket summaries", selection: Binding { settings.writingProvider } set: { settings.chooseWritingProvider($0) }) {
                     ForEach(WritingProvider.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .labelsHidden()
@@ -834,12 +835,19 @@ private struct VoiceSettings: View {
                 RowDivider()
                 CloudKeySettings(
                     api: api,
-                    caption: "Sends only redacted transcript text, page details and recent steps — never audio or screenshots.",
+                    caption: settings.writingProvider.privacyCaption,
                     // OpenAI and Groq use the key that speech may already have.
                     showsSavedKeyAsReady: settings.writingProvider != .anthropic,
                     revision: $keyRevision, actions: actions, keychain: actions.keychain
                 )
                 .id(api.keyAccount)
+            }
+        }
+        .onChange(of: settings.transcriptionProvider) { _, provider in
+            guard let api = provider.cloudAPI else { return }
+            Task {
+                let status = await actions.keychain.status(of: api.keyAccount) { await actions.onResolveCloudKeyStatus(api) }
+                if status.source == .saved { settings.useSpeechServiceForWriting(keyAccount: api.keyAccount) }
             }
         }
     }
@@ -955,6 +963,7 @@ private struct CloudKeySettings: View {
     let caption: String
     /// Says that a key is there instead of asking for one, until the user wants to change it.
     var showsSavedKeyAsReady = false
+    var onKeySaved: @MainActor () -> Void = {}
     @Binding var revision: Int
     let actions: SettingsActions
     @ObservedObject var keychain: KeychainAccounts
@@ -965,7 +974,7 @@ private struct CloudKeySettings: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if showsSavedKeyAsReady, status?.source == .keychain, !isChangingKey {
+            if showsSavedKeyAsReady, status?.source == .saved, !isChangingKey {
                 SettingsRow(title: "API key") {
                     Note("Using your saved \(api.name) key")
                     SettingsButton("Change", .ghost) { isChangingKey = true }
@@ -990,7 +999,7 @@ private struct CloudKeySettings: View {
     }
 
     private var deniedMessage: String? {
-        status?.source == .keychainDenied ? "macOS didn’t let Pinpoint read this key from your Keychain." : nil
+        status?.source == .denied ? "Pinpoint couldn’t read this key. Save it again." : nil
     }
 
     private func save(_ newKey: String) {
@@ -1000,6 +1009,7 @@ private struct CloudKeySettings: View {
                 key = ""
                 error = nil
                 isChangingKey = false
+                if !newKey.isEmpty { onKeySaved() }
             } catch {
                 self.error = error.localizedDescription
             }
@@ -1233,7 +1243,7 @@ private struct LinearSettings: View {
     }
 
     private var deniedMessage: String? {
-        keyStatus?.source == .keychainDenied ? PinpointError.linearAPIKeyDenied.errorDescription : nil
+        keyStatus?.source == .denied ? PinpointError.linearAPIKeyDenied.errorDescription : nil
     }
 
     private func update(_ change: @escaping @MainActor () async throws -> Void) {

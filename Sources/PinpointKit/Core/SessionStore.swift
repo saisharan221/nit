@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Sole owner of `~/.pinpoint/`. Disk is the only source of truth: every mutation loads, changes and atomically
+/// Sole owner of `~/.pinpoint/`, except for the API keys in `CredentialsStore`. Disk is the only source of truth: every mutation loads, changes and atomically
 /// rewrites `session.json`, so a crash loses nothing and the separate `--mcp` process always reads current data.
 /// Every write is redacted here, so no caller can persist an unscrubbed note, title, transcript or URL.
 public actor SessionStore {
@@ -474,6 +474,22 @@ public actor SessionStore {
         guard isSafeRelativePath(relativePath) else { return nil }
         let candidate = directory.appendingPathComponent(relativePath)
         return isContained(candidate.path, in: directory) ? candidate : nil
+    }
+
+    /// What a model `relativePath` names, unless there is a symlink anywhere on the way: even one that stays inside the
+    /// session folder could pass off one highlight's screenshot as another's.
+    static func readAsset(relativePath: String, in directory: URL) -> Data? {
+        guard safeAssetURL(relativePath: relativePath, in: directory) != nil,
+              let parent = realPath(directory.deletingLastPathComponent().path)
+        else { return nil }
+        let path = "\(parent)/\(directory.lastPathComponent)/\(relativePath)"
+        // Without O_NONBLOCK, a planted pipe would hang this forever.
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return try? file.readToEnd()
     }
 
     /// Whether `path` is strictly inside `directory` once both are resolved through symlinks.

@@ -126,7 +126,7 @@ struct SessionTranscriber: Sendable {
         guard let api = provider.cloudAPI else { throw PinpointError.transcriptionFailed("No speech service is chosen.") }
         switch speechKey(api) {
         case .found(let key): return CloudSpeechClient(api: api, key: key, session: urlSession, partDuration: cloudPartDuration)
-        case .denied: throw PinpointError.transcriptionFailed("macOS didn’t let Pinpoint read your \(api.name) API key.")
+        case .denied: throw PinpointError.transcriptionFailed("Pinpoint couldn’t read your saved \(api.name) API key. Save it again in Settings.")
         case .missing: throw PinpointError.transcriptionFailed("\(api.name) needs an API key. Add it in Settings.")
         }
     }

@@ -133,6 +133,8 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     /// The same for a service that writes tickets.
     case writingFailed(String)
     case storageFailed(String)
+    /// Carries the whole explanation, without the key.
+    case credentialsFailed(String)
     /// A recording of the user's voice that should be gone is still in this folder.
     case audioNotDeleted(String)
     case webBridgeFailed(port: UInt16, reason: String)
@@ -154,7 +156,7 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
             "Pinpoint needs \(permission.label) permission. Enable it in System Settings → Privacy & Security."
         case .captureFailed(let reason): "Couldn't capture the screen: \(reason)"
         case .voiceUnavailable(let reason): "Dictation is unavailable: \(reason)"
-        case .transcriptionFailed(let reason), .writingFailed(let reason): reason
+        case .transcriptionFailed(let reason), .writingFailed(let reason), .credentialsFailed(let reason): reason
         case .audioNotDeleted(let folder):
             "A recording of your voice couldn't be deleted. Pinpoint tries again when it next opens, or delete it yourself in \(folder)"
         case .storageFailed(let reason): "Couldn't save or read session files: \(reason)"
@@ -162,7 +164,7 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
         case .sessionNotFound(let id): "No session found for “\(id)”."
         case .linearAPIKeyMissing: "Add a Linear API key in Settings first."
         case .linearAPIKeyDenied:
-            "macOS denied access to the Linear key in Keychain. Allow access, or save it again in Settings."
+            "Pinpoint couldn’t read your saved Linear key. Save it again in Settings."
         case .linearTeamNotFound(let key): "No Linear team with key “\(key)”."
         case .linearTeamKeyRequired(let keys):
             keys.isEmpty

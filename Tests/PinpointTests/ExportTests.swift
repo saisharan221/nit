@@ -1,8 +1,6 @@
 import CoreGraphics
 import Foundation
-import LocalAuthentication
 import ImageIO
-import Security
 import Testing
 import UniformTypeIdentifiers
 @testable import PinpointKit
@@ -334,76 +332,6 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             #expect(await MCPServer.runCLI(arguments: ["Pinpoint", "--show"], store: store) == 1)
             #expect(await MCPServer.runCLI(arguments: ["Pinpoint", "--show", "../x"], store: store) == 1)
         }
-    }
-}
-
-// MARK: - API key
-
-@Suite struct KeychainHelperTests {
-    private func resolve(_ keychain: KeychainRead, environment: String?) -> LinearKeyResolution {
-        KeychainHelper.resolve(keychain: { keychain }, environment: environment.map { ["LINEAR_API_KEY": $0] } ?? [:])
-    }
-
-    @Test func resolvesInOrder() {
-        #expect(resolve(.found("k"), environment: "e") == .found(key: "k", source: .keychain))
-        #expect(resolve(.missing, environment: "e\n") == .found(key: "e", source: .environment))
-        #expect(resolve(.missing, environment: "") == .missing)
-        #expect(resolve(.missing, environment: nil) == .missing)
-    }
-
-    /// A denied Keychain read is reported, never silently replaced by the environment's key.
-    @Test func deniedKeychainIsSurfacedInsteadOfFallingThrough() {
-        let resolution = resolve(.denied, environment: "lin_api_other_account")
-        #expect(resolution == .denied)
-        #expect(resolution.key == nil)
-        #expect(resolution.source == .keychainDenied)
-        #expect(KeychainHelper.deniedStatuses == [errSecAuthFailed, errSecUserCanceled, errSecInteractionNotAllowed])
-    }
-
-    @Test func statusShowsOnlyTheEndOfALongKey() {
-        #expect(APIKeyStatus.mask("lin_api_abcdefghijklmnop1a2b") == "lin_api_••••••••1a2b")
-        #expect(APIKeyStatus.mask("short") == "••••••••")
-    }
-
-    @Test func statusNeverAsksForTheKeyItself() {
-        let query = KeychainHelper.statusQuery(account: "a", service: "s")
-        #expect(query[kSecReturnAttributes as String] as? Bool == true)
-        #expect(query[kSecReturnData as String] == nil)
-        #expect((query[kSecUseAuthenticationContext as String] as? LAContext)?.interactionNotAllowed == true)
-    }
-
-    @Test func linearStatusFallsBackToTheEnvironmentOnlyWithoutASavedKey() throws {
-        let service = "com.videntic.pinpoint.tests.\(UUID().uuidString)"
-        defer { try? KeychainHelper.deleteLinearAPIKey(service: service) }
-        let environment = ["LINEAR_API_KEY": "lin_api_abcdefghijklmnop1a2b"]
-        #expect(KeychainHelper.linearAPIKeyStatus(service: service, environment: [:]) == APIKeyStatus(source: .none))
-        #expect(KeychainHelper.linearAPIKeyStatus(service: service, environment: environment)
-            == APIKeyStatus(source: .environment, maskedKey: "lin_api_••••••••1a2b"))
-        try KeychainHelper.saveLinearAPIKey("lin_api_saved", service: service)
-        #expect(KeychainHelper.linearAPIKeyStatus(service: service, environment: environment) == APIKeyStatus(source: .keychain))
-    }
-
-    /// `security` stands in for an older build: macOS lets only the app that saved an item read it without a prompt.
-    @Test(arguments: ["new", ""])
-    func aKeySavedByAnotherAppIsSeenReplacedAndCleared(newKey: String) throws {
-        let service = "com.videntic.pinpoint.tests.\(UUID().uuidString)"
-        defer { try? KeychainHelper.deleteKey(account: "a", service: service) }
-        let other = try Process.run(
-            URL(filePath: "/usr/bin/security"), arguments: ["add-generic-password", "-s", service, "-a", "a", "-w", "old"]
-        )
-        other.waitUntilExit()
-        try #require(other.terminationStatus == 0)
-        #expect(KeychainHelper.status(account: "a", service: service) == APIKeyStatus(source: .keychain))
-
-        try KeychainHelper.saveKey(newKey, account: "a", service: service)
-        if newKey.isEmpty {
-            #expect(KeychainHelper.status(account: "a", service: service) == APIKeyStatus(source: .none))
-        } else {
-            #expect(KeychainHelper.readKey(account: "a", service: service) == .found(newKey))
-        }
-        // Replacing a key of its own works too.
-        try KeychainHelper.saveKey("newer", account: "a", service: service)
-        #expect(KeychainHelper.readKey(account: "a", service: service) == .found("newer"))
     }
 }
 

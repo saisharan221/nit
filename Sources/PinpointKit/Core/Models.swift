@@ -936,6 +936,8 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
     public var transcriptionProvider = TranscriptionProvider.local
     /// What turns those words into tickets.
     public var writingProvider = WritingProvider.appleOnDevice
+    /// The user picked Apple for that themselves, so a key for speech doesn't change it.
+    public var keepsWritingOnDevice = false
     public var whisperModel = WhisperModelVariant.accurate
     /// The user removed the local model, so dictation must not download it again on its own.
     public var whisperModelRemoved = false
@@ -974,6 +976,8 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         transcriptionProvider = try values.decodeIfPresent(TranscriptionProvider.self, forKey: .transcriptionProvider)
             ?? defaults.transcriptionProvider
         writingProvider = try values.decodeIfPresent(WritingProvider.self, forKey: .writingProvider) ?? defaults.writingProvider
+        keepsWritingOnDevice = try values.decodeIfPresent(Bool.self, forKey: .keepsWritingOnDevice)
+            ?? defaults.keepsWritingOnDevice
         whisperModel = try values.decodeIfPresent(WhisperModelVariant.self, forKey: .whisperModel) ?? defaults.whisperModel
         whisperModelRemoved = try values.decodeIfPresent(Bool.self, forKey: .whisperModelRemoved)
             ?? defaults.whisperModelRemoved
@@ -992,6 +996,21 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         case .groq: .groq
         case .openai: .openai
         }
+    }
+
+    /// The user's own choice, which `useSpeechServiceForWriting` respects from then on.
+    mutating func chooseWritingProvider(_ provider: WritingProvider) {
+        writingProvider = provider
+        keepsWritingOnDevice = provider == .appleOnDevice
+    }
+
+    /// Has the service used for speech write the tickets too, now that its key is saved.
+    /// - Parameter account: Whose key that is. The user may have moved on to another service meanwhile.
+    mutating func useSpeechServiceForWriting(keyAccount account: String) {
+        guard !keepsWritingOnDevice, transcriptionProvider.cloudAPI?.keyAccount == account,
+              let provider = suggestedWritingProvider
+        else { return }
+        writingProvider = provider
     }
 }
 
@@ -1086,7 +1105,7 @@ public enum HotKeyAction: Sendable, CaseIterable {
     }
 }
 
-/// Who turns narration into words. The cloud ones need the user's own API key, kept in the Keychain.
+/// Who turns narration into words. The cloud ones need the user's own API key, kept in `CredentialsStore`.
 public enum TranscriptionProvider: String, Codable, CaseIterable, Sendable {
     case local, groq, openai
 

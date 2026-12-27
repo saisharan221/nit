@@ -5,7 +5,7 @@ struct CloudAPI: Equatable, Sendable {
     let name: String
     let endpoint: URL
     let model: String
-    /// Where the Keychain keeps the user's key.
+    /// What the user's key is saved under.
     let keyAccount: String
     let keyPage: URL
     let keyPlaceholder: String
