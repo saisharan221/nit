@@ -118,9 +118,9 @@ private func sections(_ pins: [PinItem], selectedOnly: Bool = true) -> [String] 
                 onUpdatePin: { try await store.updatePin($0, sessionID: id) },
                 onDeletePin: { _ in },
                 onBeginCopy: { 0 },
-                onCopyBrief: { _ in true },
-                onCopyPin: { _, _ in true },
-                onShipToLinear: { _, _ in QASession(id: id) },
+                onCopyBrief: { _, _ in true },
+                onCopyPin: { _, _, _ in true },
+                onShipToLinear: { _, _, _ in QASession(id: id) },
                 onOpenFolder: {},
                 onReexportBundle: {
                     try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
@@ -161,9 +161,9 @@ private final class CopyHost {
                 onUpdatePin: { [self] in saved.append($0.id) },
                 onDeletePin: { _ in },
                 onBeginCopy: { 0 },
-                onCopyBrief: { [self] _ in briefs += 1; return true },
-                onCopyPin: { [self] id, _ in self.pins.append(id); return true },
-                onShipToLinear: { _, _ in QASession(id: "s") },
+                onCopyBrief: { [self] _, _ in briefs += 1; return true },
+                onCopyPin: { [self] _, id, _ in self.pins.append(id); return true },
+                onShipToLinear: { _, _, _ in QASession(id: "s") },
                 onOpenFolder: {},
                 onReexportBundle: {}
             )
@@ -203,12 +203,12 @@ private final class CopyHost {
         let model = host.model(pins(3, selected: 1))
         let id = model.session.pins[2].id
         model.binding(id, \.note, default: "").wrappedValue = "Edited"
-        #expect(await model.copyPin(id))
+        #expect(await model.copyPin(id).value)
         #expect(host.saved == [id])
         #expect(host.pins == [id])
         #expect(host.briefs == 0)
 
-        #expect(await model.copyBrief())
+        #expect(await model.copyBrief().value)
         #expect(host.briefs == 1 && host.pins == [id])
     }
 }

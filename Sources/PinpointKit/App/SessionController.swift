@@ -730,12 +730,16 @@ public final class SessionController: ObservableObject {
                 }
             },
             onBeginCopy: { [weak self] in self?.beginCopy() ?? 0 },
-            onCopyBrief: { [weak self] in try await self?.writeBrief(of: id, copyGeneration: $0) ?? false },
-            onCopyPin: { [weak self] in try await self?.writePin($0, of: id, copyGeneration: $1) ?? false },
+            onCopyBrief: { [weak self] in
+                try await self?.writeBrief(of: id, reviewed: $0, copyGeneration: $1) ?? false
+            },
+            onCopyPin: { [weak self] in
+                try await self?.writePin($1, of: id, reviewed: $0, copyGeneration: $2) ?? false
+            },
             onCopyText: { [weak self] in try self?.copyToClipboard($0, copyGeneration: $1) ?? false },
-            onShipToLinear: { [weak self] pinIDs, grouped in
+            onShipToLinear: { [weak self] reviewed, pinIDs, grouped in
                 guard let self else { throw CancellationError() }
-                return try await ship(pinIDs, of: id, grouped: grouped)
+                return try await ship(pinIDs, of: id, reviewed: reviewed, grouped: grouped)
             },
             onOpenFolder: { [store] in _ = NSWorkspace.shared.open(store.directory(for: id)) },
             // The window calls this after every saved edit or deletion, which keeps `bundle.md` and `latest.md`
@@ -748,22 +752,28 @@ public final class SessionController: ObservableObject {
         )
     }
 
-    /// Returns whether the brief reached the clipboard; false too when a newer copy replaced this one. Unsaved edits in a
-    /// review of the same session go first.
-    public func copyBrief(_ id: String) async -> Bool {
+    /// Outdates earlier copies before returning. The value is whether the brief reached the clipboard; false too when a
+    /// newer copy replaced this one. Unsaved edits in a review of the same session go first.
+    @discardableResult
+    public func copyBrief(_ id: String) -> Task<Bool, Never> {
         if let model = review.model, model.session.id == id {
-            let copied = await model.copyBrief()
-            if !copied, let message = model.errorMessage { report(message) }
-            return copied
+            let copying = model.copyBrief()
+            return Task {
+                let copied = await copying.value
+                if !copied, let message = model.errorMessage { report(message) }
+                return copied
+            }
         }
         let copyGeneration = beginCopy()
-        do {
-            guard try await writeBrief(of: id, copyGeneration: copyGeneration) else { return false }
-            errorMessage = nil
-            return true
-        } catch {
-            report(error)
-            return false
+        return Task {
+            do {
+                guard try await writeBrief(of: id, copyGeneration: copyGeneration) else { return false }
+                errorMessage = nil
+                return true
+            } catch {
+                report(error)
+                return false
+            }
         }
     }
 
@@ -772,8 +782,12 @@ public final class SessionController: ObservableObject {
         return copyGeneration
     }
 
-    private func writeBrief(of id: String, copyGeneration: Int) async throws -> Bool {
-        let session = try await store.loadSession(id: id)
+    /// - Parameter reviewed: What the user saw when they asked. Nil copies the session as stored.
+    private func writeBrief(
+        of id: String, reviewed: QASession? = nil, copyGeneration: Int
+    ) async throws -> Bool {
+        let stored = try await store.loadSession(id: id)
+        let session = reviewed.map(stored.asReviewed) ?? stored
         guard session.pins.isEmpty || session.hasExportableContent else {
             throw PinpointError.nothingToExport("Every highlight is unchecked, so there is nothing to copy.")
         }
@@ -782,8 +796,11 @@ public final class SessionController: ObservableObject {
         return try copyToClipboard(markdown, copyGeneration: copyGeneration)
     }
 
-    private func writePin(_ pinID: PinItem.ID, of id: String, copyGeneration: Int) async throws -> Bool {
-        guard let pin = try await store.loadSession(id: id).pins.first(where: { $0.id == pinID }) else {
+    private func writePin(
+        _ pinID: PinItem.ID, of id: String, reviewed: QASession, copyGeneration: Int
+    ) async throws -> Bool {
+        let session = try await store.loadSession(id: id).asReviewed(reviewed)
+        guard let pin = session.pins.first(where: { $0.id == pinID }) else {
             throw PinpointError.storageFailed("this pin no longer exists.")
         }
         let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: store.directory(for: id)) + "\n"
@@ -810,7 +827,9 @@ public final class SessionController: ObservableObject {
 
     /// Every upload and every issue is saved the moment it lands, so a failure partway neither orphans uploads nor
     /// files duplicates on the next try.
-    private func ship(_ pinIDs: [PinItem.ID], of id: String, grouped: Bool) async throws -> QASession {
+    private func ship(
+        _ pinIDs: [PinItem.ID], of id: String, reviewed: QASession, grouped: Bool
+    ) async throws -> QASession {
         guard !isShipping else { throw PinpointError.linearRequestFailed("Pins are already being shipped.") }
         isShipping = true
         defer { isShipping = false }
@@ -821,8 +840,8 @@ public final class SessionController: ObservableObject {
         }
         let settings = settingsStore.load()
 
-        // Read from disk rather than trusting the window's copy.
-        let session = try await store.loadSession(id: id)
+        // Links and uploads come from disk rather than the window's copy, the words from what the user reviewed.
+        let session = try await store.loadSession(id: id).asReviewed(reviewed)
         let pending = LinearClient.unshipped(session, pinIDs: pinIDs)
         // Without pins, Linear would file the walkthrough itself: right only if that was asked for, and only once.
         guard !pending.pins.isEmpty || (pinIDs.isEmpty && session.canShipWalkthrough) else { return session }

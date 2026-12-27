@@ -98,7 +98,7 @@ private func withReview(
         let result = try await structurer {
             continuation.yield($0)
             return Draft(
-                title: "Login fails with sk-title12345678", observed: "It shows sk-note12345678.",
+                title: "Login fails with sk-title12345678", observed: "It leaks sk-note12345678.",
                 expectedBehavior: "It should hide sk-expected12345678.", kind: "bug"
             )
         }.polish(TicketInput(
@@ -136,6 +136,67 @@ private func withReview(
         let code = structurer { _ in Draft(title: "Save fails", observed: "Error 503.", expectedBehavior: "", kind: "bug") }
         await #expect(throws: (any Error).self) { try await code.polish(TicketInput(note: "Save shows an error")) }
         #expect(try await code.polish(TicketInput(note: "Save shows a 503")).note == "Error 503.")
+    }
+
+    @Test(arguments: ["Password", "passcode", "SECRET", "Client secret", "API key", "api_key", "Access token", "Token"])
+    func scrubsLabelledSecretsBeforeAndAfterTheModel(label: String) async throws {
+        let (prompts, continuation) = AsyncStream.makeStream(of: String.self)
+        let secret = "\(label): exampleOnly"
+        let result = try await structurer {
+            continuation.yield($0)
+            return Draft(title: "\(secret) fails", observed: "Fails with \(secret)", expectedBehavior: "Accept \(secret)", kind: "bug")
+        }.polish(TicketInput(
+            note: "It fails with \(secret) and should accept \(secret)", windowTitle: secret, componentHint: secret, reproSteps: [secret]
+        ))
+        let prompt = try #require(await prompts.first { _ in true })
+        for text in [prompt, result.title, result.note, result.expectedBehavior] {
+            #expect(!text.contains("exampleOnly"))
+            // A title or note starts with a capital.
+            #expect(text.localizedCaseInsensitiveContains("\(label): \(SecretRedactor.placeholder)"))
+        }
+    }
+
+    @Test(arguments: [
+        ("The server at localhost:15033 is down", "It returns 503.", false),
+        ("It shows a 503", "It returns 503.", true),
+        ("The list is too long", "The list has 42 rows.", false),
+        ("The list has 42 rows", "The list has 42 rows.", true),
+        ("The list has 142 rows", "The list has 42 rows.", false),
+        // Written as a word, or as a digit.
+        ("There are three buttons", "There are 3 buttons.", true),
+        ("There are some buttons", "There are 3 buttons.", false),
+        // The page address is context, not something the tester said.
+        ("The order is wrong", "Order 7781 is wrong.", false),
+        ("It should go down", "It should go up.", false),
+        ("It should go up", "It should go down.", false),
+        ("It should go up", "It should go up.", true),
+        ("It goes up and then down", "It goes down.", true),
+        ("The menu stays hidden", "The menu is shown.", false),
+        ("It should show the menu", "It should hide the menu.", false),
+        ("The panel never closes", "The panel never opens.", false),
+        ("Save is disabled", "Save is enabled.", false),
+        ("Save is disabled", "Save stays disabled.", true),
+        ("Save is stuck", "Save can't be enabled.", true),
+    ])
+    func neverChangesNumbersOrDirections(speech: String, observed: String, isUsable: Bool) async throws {
+        let ticket = TicketInput(note: speech, url: "https://app.test/orders/7781")
+        for draft in [
+            Draft(title: "It is wrong", observed: observed, expectedBehavior: "", kind: "bug"),
+            Draft(title: observed, observed: "It is wrong", expectedBehavior: "", kind: "bug"),
+        ] {
+            let result = try? await structurer { _ in draft }.polish(ticket)
+            #expect((result != nil) == isUsable)
+        }
+    }
+
+    @Test func dropsAnExpectationThatWasTurnedAround() async throws {
+        func expectation(_ expected: String) async throws -> String {
+            try await structurer { _ in
+                Draft(title: "Wrong way", observed: "The arrow is wrong.", expectedBehavior: expected, kind: "bug")
+            }.polish(TicketInput(note: "The arrow is wrong. It should go down")).expectedBehavior
+        }
+        #expect(try await expectation("It should go up").isEmpty)
+        #expect(try await expectation("It should go down") == "It should go down")
     }
 
     @Test func keepsThePromptSmallWithoutLosingWhatWasSaid() async throws {
@@ -409,14 +470,221 @@ private func withReview(
         }
     }
 
+    /// H1: the title is all that is left of the speech once the note is cleared, made from the generated expectation.
+    @Test func deletingSpeechClearsATitleThatOutlivedItsNote() async throws {
+        try await withReview(polisher: FakePolisher(polished)) { model, controller, store in
+            controller.polishReview(of: model.session.id)
+            await waitUntil { model.session.pins[0].note == polished.note && model.polishQueue.isEmpty }
+            model.binding(model.session.pins[0].id, \.note, default: "").wrappedValue = ""
+            #expect(await model.finishEditing())
+            #expect(model.session.pins[0].title == "It downloads a CSV")
+
+            // From here on as after opening the session again.
+            let reopened = SessionReviewModel(
+                session: try await store.loadSession(id: model.session.id), directory: model.directory, totalBytes: 0,
+                groupIssues: false, actions: controller.reviewActions(for: model.session.id)
+            )
+            reopened.removeTranscriptSegment(reopened.session.transcriptSegments[0].id)
+            #expect(await reopened.finishEditing())
+            for pin in [reopened.session.pins[0], try await store.loadSession(id: model.session.id).pins[0]] {
+                #expect(pin.title.isEmpty && pin.note.isEmpty && pin.expectedBehavior.isEmpty)
+            }
+        }
+    }
+
+    /// H2: cleared and rewritten before the 0.4 s save, the title was stored as the user's own.
+    @Test func aTitleRewrittenRightAfterClearingItIsStillGenerated() async throws {
+        try await withReview(polisher: FakePolisher(polished)) { model, controller, store in
+            let id = model.session.pins[0].id
+            model.binding(id, \.title, default: "").wrappedValue = "My title"
+            #expect(await model.finishEditing())
+            model.binding(id, \.title, default: "").wrappedValue = ""
+            model.polish(id)
+            await waitUntil { model.polishQueue.isEmpty }
+            #expect(await model.finishEditing())
+
+            let stored = try await store.loadSession(id: model.session.id)
+            #expect(stored.pins[0] == model.session.pins[0])
+            #expect(stored.pins[0].title == polished.title && stored.pins[0].isAutoGeneratedTitle)
+            let reopened = SessionReviewModel(
+                session: stored, directory: model.directory, totalBytes: 0, groupIssues: false,
+                actions: controller.reviewActions(for: stored.id)
+            )
+            reopened.removeTranscriptSegment(stored.transcriptSegments[0].id)
+            #expect(await reopened.finishEditing())
+            for pin in [reopened.session.pins[0], try await store.loadSession(id: stored.id).pins[0]] {
+                #expect(pin.title.isEmpty && pin.note.isEmpty)
+            }
+        }
+    }
+
+    /// H3: a rewrite landed while the ship waited for the Keychain, and was filed without anyone having read it.
+    @Test(arguments: ["late", "asked for again"])
+    func shipsWhatWasReviewedWhateverIsRewrittenMeanwhile(rewrite: String) async throws {
+        let polisher = FakePolisher(polished, holds: true)
+        try await withReview(polisher: polisher) { review, controller, store in
+            let id = review.session.id
+            let gate = RenderGate()
+            var shipped: QASession?
+            var actions = controller.reviewActions(for: id)
+            actions.onShipToLinear = { reviewed, pinIDs, _ in
+                await gate.pass()
+                let stored = try await store.loadSession(id: id)
+                shipped = LinearClient.unshipped(stored.asReviewed(reviewed), pinIDs: pinIDs)
+                return stored
+            }
+            let model = SessionReviewModel(
+                session: review.session, directory: review.directory, totalBytes: 0, groupIssues: false,
+                actions: actions, polisher: polisher
+            )
+            controller.review.model = model
+            let before = model.session.pins[0]
+            controller.polishReview(of: id)
+            await waitUntil { polisher.asked.count == 1 }
+
+            let shipping = model.shipToLinear()
+            // Settled by the click itself, before anything else gets to run.
+            #expect(model.isShipping && model.polishQueue.isEmpty)
+            await gate.waitUntilStarted()
+            if rewrite == "asked for again" { model.polish(before.id) }
+            polisher.finish()
+            if rewrite == "asked for again" {
+                await waitUntil { polisher.asked.count == 2 }
+                polisher.finish()
+                await waitUntil { model.polishQueue.isEmpty }
+                #expect(try await store.loadSession(id: id).pins[0].title == polished.title)
+            } else {
+                await settle()
+                #expect(model.session.pins[0] == before)
+            }
+            await gate.open()
+            await shipping.value
+
+            let pin = try #require(shipped?.pins.first)
+            #expect(pin.title == before.title && pin.note == before.note && pin.expectedBehavior.isEmpty)
+            #expect(shipped?.transcriptSegments.isEmpty == false)
+            #expect(!model.isShipping && model.errorMessage == nil)
+        }
+    }
+
+    @Test(arguments: ["walkthrough", "highlight", "menubar"])
+    func copiesWhatWasReviewedWhateverIsRewrittenMeanwhile(what: String) async throws {
+        let polisher = FakePolisher(polished, holds: true)
+        try await withController(SessionEnvironment(polisher: polisher)) { controller, store, pasteboard in
+            let id = try await store.createSession().id
+            let draft = PinDraft(note: "Export is dead.", rawVoiceTranscript: "Export is dead.")
+            let pin = SessionController.makePin(
+                from: draft, createdAt: Date(), appName: "Arc", windowTitle: nil, url: nil, reproSteps: []
+            )
+            try await store.addPin(pin, annotatedPNG: nil, croppedPNG: nil, sessionID: id)
+            // Holds the copy between the click and reading the session from disk.
+            let gate = RenderGate()
+            var actions = controller.reviewActions(for: id)
+            let (copyBrief, copyPin) = (actions.onCopyBrief, actions.onCopyPin)
+            actions.onCopyBrief = { await gate.pass(); return try await copyBrief($0, $1) }
+            actions.onCopyPin = { await gate.pass(); return try await copyPin($0, $1, $2) }
+            let model = SessionReviewModel(
+                session: try await store.loadSession(id: id), directory: store.directory(for: id), totalBytes: 0,
+                groupIssues: false, actions: actions, polisher: polisher
+            )
+            controller.review.model = model
+            model.polish(pin.id)
+            await waitUntil { polisher.asked.count == 1 }
+            let copying = switch what {
+            case "walkthrough": model.copyBrief()
+            case "highlight": model.copyPin(pin.id)
+            default: controller.copyBrief(id)
+            }
+            #expect(model.polishQueue.isEmpty)
+            await gate.waitUntilStarted()
+            polisher.finish()
+            // Asked for again, it may land, but not in this copy.
+            model.polish(pin.id)
+            await waitUntil { polisher.asked.count == 2 }
+            polisher.finish()
+            await waitUntil { model.polishQueue.isEmpty }
+            #expect(try await store.loadSession(id: id).pins[0].title == polished.title)
+            await gate.open()
+            #expect(await copying.value)
+            let copied = try #require(pasteboard.string(forType: .string))
+            #expect(copied.contains("Export is dead") && !copied.contains(polished.title))
+        }
+    }
+
+    @Test func unreviewedChangesOnDiskStayOutOfAnExport() {
+        let segment = TranscriptSegment(offsetSeconds: 1, text: "About both")
+        let (shown, hidden) = (PinItem(title: "Shown", appName: "Arc"), PinItem(title: "Hidden", appName: "Arc", isSelectedForExport: false))
+        var reviewed = QASession(id: "s", pins: [shown, hidden], transcriptSegments: [segment])
+        reviewed.pins[0].note = "password=hunter2"
+        // Meanwhile the highlight was filed and rewritten, and the unchecked one deleted.
+        var stored = QASession(id: "s", pins: [shown], transcriptSegments: [segment])
+        stored.pins[0].title = "Rewritten"
+        stored.pins[0].linearIssueIdentifier = "VID-1"
+        let session = stored.asReviewed(reviewed)
+        #expect(session.pins.map(\.title) == ["Shown"] && session.pins[0].linearIssueIdentifier == "VID-1")
+        #expect(session.pins[0].note == "password=[REDACTED]")
+        // The speech covers the highlight that was left out.
+        #expect(session.transcriptSegments.isEmpty)
+    }
+
+    @Test(arguments: [PinType.bug, .idea])
+    func rewritingKeepsTheTypeTheUserPicked(type: PinType) async throws {
+        try await withReview(polisher: FakePolisher(polished)) { model, _, store in
+            let id = model.session.pins[0].id
+            model.chooseType(type, for: id)
+            #expect(await model.finishEditing())
+            model.polish(id)
+            await waitUntil { model.polishQueue.isEmpty }
+            #expect(await model.finishEditing())
+            for pin in [model.session.pins[0], try await store.loadSession(id: model.session.id).pins[0]] {
+                #expect(pin.type == type && pin.hasExplicitType && pin.note == polished.note)
+            }
+        }
+    }
+
+    /// M4: the next highlight used to wait until the model gave up on the one that was gone.
+    @Test(arguments: ["edited", "deleted"])
+    func aHighlightThatChangedStopsHoldingUpTheNext(how: String) async throws {
+        let model = OnDeviceTicketStructurer(timeout: .seconds(60), availability: { .available }) { prompt in
+            if prompt.contains("First") { try await Task.sleep(for: .seconds(60)) }
+            return .init(title: "Rewritten", observed: "Rewritten.", expectedBehavior: "", kind: "bug")
+        }
+        let session = QASession(id: "s", pins: ["First is broken.", "Second is broken."].map {
+            SessionController.makePin(
+                from: PinDraft(note: $0, rawVoiceTranscript: $0), createdAt: Date(), appName: "Arc",
+                windowTitle: nil, url: nil, reproSteps: []
+            )
+        })
+        let review = SessionReviewModel(
+            session: session, directory: URL(fileURLWithPath: "/tmp/s"), totalBytes: 0, groupIssues: false,
+            actions: SessionReviewActions(
+                onUpdatePin: { _ in }, onDeletePin: { _ in }, onBeginCopy: { 0 }, onCopyBrief: { _, _ in true },
+                onCopyPin: { _, _, _ in true }, onShipToLinear: { _, _, _ in session }, onOpenFolder: {}, onReexportBundle: {}
+            ),
+            polisher: model
+        )
+        review.polishSpokenHighlights()
+        await settle()
+        #expect(review.polishQueue.count == 2)
+        if how == "edited" {
+            review.binding(session.pins[0].id, \.note, default: "").wrappedValue = "Mine"
+        } else {
+            review.delete(session.pins[0].id)
+        }
+        await waitUntil { review.polishQueue.isEmpty }
+        #expect(review.session.pins.last?.title == "Rewritten")
+        #expect(review.session.pins.contains { $0.note == "Mine" } == (how == "edited"))
+    }
+
     @Test func settingsAndHighlightsFromBeforeStillLoad() throws {
         let settings = try JSONDecoder().decode(PinpointSettings.self, from: Data(#"{"linearTeamKey":"VID"}"#.utf8))
         #expect(settings.structureTicketsOnDevice && settings.linearTeamKey == "VID")
 
         let encoded = try JSONEncoder.pinpoint.encode(PinItem(title: "Old", appName: "Arc"))
         var json = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        json["expectedSourceSegmentIDs"] = nil
+        for key in ["expectedSourceSegmentIDs", "titleSourceSegmentIDs", "hasExplicitType"] { json[key] = nil }
         let pin = try JSONDecoder.pinpoint.decode(PinItem.self, from: JSONSerialization.data(withJSONObject: json))
         #expect(pin.title == "Old" && pin.expectedSourceSegmentIDs.isEmpty)
+        #expect(pin.titleSourceSegmentIDs.isEmpty && !pin.hasExplicitType)
     }
 }

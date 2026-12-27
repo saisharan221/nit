@@ -491,16 +491,27 @@ extension LinearStub {
 }
 
 extension LinearStub {
-    /// A team with statuses, in a workspace whose label lookup answers with `labels`.
+    /// A team with more statuses than fit on a page, so only a lookup by name finds one, in a workspace whose label
+    /// lookup answers with `labels`.
     static func workspace(labels: (Int, String)) -> Handler {
         { call, prior in
             if call.isOperation("issueLabels") { return labels }
             guard call.isOperation("teams") else { return LinearStub.happyPath(call, prior) }
+            let query = String(decoding: call.body, as: UTF8.self)
+            let isFiltered = query.contains("states(filter: { name: { eqIgnoreCase: $stateName } })")
+            let wanted = (call.variables["stateName"] as? String)?.lowercased()
+            let states = (1...60).map { "Step \($0)" } + ["Todo", "Triage"]
+            let nodes = states.filter { !isFiltered || $0.lowercased() == wanted }.prefix(50)
+                .map { #"{"id":"state-\#($0.lowercased())","name":"\#($0)"}"# }.joined(separator: ",")
             return (200, """
-                {"data":{"teams":{"nodes":[{"id":"team-1","key":"VID","name":"Videntic","states":{"nodes":[
-                {"id":"state-todo","name":"Todo"},{"id":"state-triage","name":"Triage"}]}}]}}}
+                {"data":{"teams":{"nodes":[{"id":"team-1","key":"VID","name":"Videntic","states":{"nodes":[\(nodes)]}}]}}}
                 """)
         }
+    }
+
+    /// What the label lookup answers with: labels the team can use, then those of the workspace.
+    static func labels(team: String = "", workspace: String = "") -> String {
+        #"{"data":{"team":{"labels":{"nodes":[\#(team)]}},"issueLabels":{"nodes":[\#(workspace)]}}}"#
     }
 }
 
@@ -622,7 +633,12 @@ extension [LinearStub.Call] {
 
     @Test(arguments: [false, true])
     func newIssuesStartWithTheDefaultStatusAndLabel(grouped: Bool) async throws {
-        let labels = #"{"data":{"issueLabels":{"nodes":[{"id":"old","name":"pinpoint","retiredBy":{"id":"u"}},{"id":"label-1","name":"Pinpoint","retiredBy":null}]}}}"#
+        // The last one is inherited from a parent team.
+        let labels = LinearStub.labels(team: """
+            {"id":"old","name":"pinpoint","isGroup":false,"retiredBy":{"id":"u"}},\
+            {"id":"group","name":"pinpoint","isGroup":true,"retiredBy":null},\
+            {"id":"label-1","name":"Pinpoint","isGroup":false,"retiredBy":null}
+            """)
         try await withSession { session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (200, labels)))
             _ = try await LinearClient(urlSession: urlSession).shipSession(
@@ -639,13 +655,13 @@ extension [LinearStub.Call] {
             #expect(calls().operations("teams").count == 1)
             let lookups = calls().operations("issueLabels")
             #expect(lookups.count == 1)
-            #expect(lookups.first?.variables["name"] as? String == "pinpoint")
+            #expect(lookups.first?.variables["labelName"] as? String == "pinpoint")
             #expect(lookups.first?.variables["teamId"] as? String == "team-1")
         }
     }
 
     @Test func aWalkthroughStartsWithTheDefaultStatusAndLabel() async throws {
-        let labels = #"{"data":{"issueLabels":{"nodes":[{"id":"label-1","name":"pinpoint"}]}}}"#
+        let labels = LinearStub.labels(workspace: #"{"id":"label-1","name":"pinpoint","isGroup":false}"#)
         try await withWalkthrough([]) { _, session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (200, labels)))
             _ = try await LinearClient(urlSession: urlSession).shipSession(
@@ -659,7 +675,7 @@ extension [LinearStub.Call] {
     }
 
     @Test(arguments: [
-        (200, #"{"data":{"issueLabels":{"nodes":[]}}}"#),
+        (200, LinearStub.labels()),
         (400, #"{"errors":[{"message":"Label lookup failed"}]}"#),
     ])
     func anUnknownStatusOrLabelNeverStopsAShip(status: Int, body: String) async throws {

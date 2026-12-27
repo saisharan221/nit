@@ -84,9 +84,9 @@ private final class ReviewHost {
                 savedTranscript = segments
             },
             onBeginCopy: { 0 },
-            onCopyBrief: { _ in true },
-            onCopyPin: { _, _ in true },
-            onShipToLinear: { _, _ in QASession(id: "s") },
+            onCopyBrief: { _, _ in true },
+            onCopyPin: { _, _, _ in true },
+            onShipToLinear: { _, _, _ in QASession(id: "s") },
             onOpenFolder: {},
             onReexportBundle: { [self] in
                 if failExport { throw PinpointError.storageFailed("bundle") }

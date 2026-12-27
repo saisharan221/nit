@@ -25,7 +25,7 @@ public struct MenuBarView: View {
     private let onEndSession: () -> Void
     private let onPinIssue: () -> Void
     private let onOpenReview: (String) -> Void
-    private let onCopyBrief: (String) async -> Bool
+    private let onCopyBrief: (String) -> Task<Bool, Never>
     private let onDeleteSession: (String) -> Void
     private let onOpenSettings: () -> Void
     private let onOpenWelcomeGuide: () -> Void
@@ -36,7 +36,7 @@ public struct MenuBarView: View {
     ///   - recentSessions: Finished sessions, newest first. Only the first five are shown.
     ///   - errorMessage: The last thing that went wrong, if it hasn't been resolved.
     ///   - onPinIssue: Also the idle "Quick Pin".
-    ///   - onCopyBrief: Returns whether the brief reached the clipboard; only then is "Copied" shown.
+    ///   - onCopyBrief: The value is whether the brief reached the clipboard; only then is "Copied" shown.
     public init(
         permissions: PermissionsManager,
         liveSession: LiveSessionStatus?,
@@ -47,7 +47,7 @@ public struct MenuBarView: View {
         onEndSession: @escaping () -> Void,
         onPinIssue: @escaping () -> Void,
         onOpenReview: @escaping (String) -> Void,
-        onCopyBrief: @escaping (String) async -> Bool,
+        onCopyBrief: @escaping (String) -> Task<Bool, Never>,
         onDeleteSession: @escaping (String) -> Void,
         onOpenSettings: @escaping () -> Void,
         onOpenWelcomeGuide: @escaping () -> Void,
@@ -162,7 +162,7 @@ public struct MenuBarView: View {
                     RecentSessionRow(
                         session: session,
                         onReview: { onOpenReview(session.id) },
-                        onCopy: { await onCopyBrief(session.id) },
+                        onCopy: { onCopyBrief(session.id) },
                         onDelete: { onDeleteSession(session.id) }
                     )
                 }
@@ -285,7 +285,7 @@ private struct PermissionsSection: View {
 private struct RecentSessionRow: View {
     let session: SessionSummary
     let onReview: () -> Void
-    let onCopy: () async -> Bool
+    let onCopy: () -> Task<Bool, Never>
     let onDelete: () -> Void
 
     @State private var isHovered = false
@@ -358,8 +358,9 @@ private struct RecentSessionRow: View {
     }
 
     private func copy() {
+        let copying = onCopy()
         Task {
-            guard await onCopy() else { return }
+            guard await copying.value else { return }
             didCopy = true
             try? await Task.sleep(for: .seconds(2))
             didCopy = false

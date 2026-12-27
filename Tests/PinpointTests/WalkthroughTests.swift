@@ -1017,9 +1017,9 @@ extension LiveSessionTests {
             ),
             directory: URL(fileURLWithPath: "/tmp/s"), totalBytes: 0, groupIssues: false,
             actions: SessionReviewActions(
-                onUpdatePin: { _ in }, onDeletePin: { _ in }, onBeginCopy: { 0 }, onCopyBrief: { _ in true },
-                onCopyPin: { _, _ in true },
-                onShipToLinear: { pinIDs, _ in
+                onUpdatePin: { _ in }, onDeletePin: { _ in }, onBeginCopy: { 0 }, onCopyBrief: { _, _ in true },
+                onCopyPin: { _, _, _ in true },
+                onShipToLinear: { _, pinIDs, _ in
                     #expect(pinIDs.isEmpty)
                     var session = QASession(id: "s")
                     session.walkthroughIssueIdentifier = "VID-9"
@@ -1048,7 +1048,7 @@ extension LiveSessionTests {
     @Test func aWalkthroughWithoutHighlightsCopiesAndShipsOnce() async {
         let model = model()
         #expect(model.canCopy && model.canShip && model.copySubject == "Walkthrough")
-        await model.shipToLinear()
+        await model.shipToLinear().value
         #expect(model.linearIssues.map(\.identifier) == ["VID-9"])
         #expect(!model.canShip)
         #expect(!self.model(narrated: false).canShip)

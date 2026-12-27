@@ -718,11 +718,11 @@ private struct VoiceSettings: View {
     }
 
     private var polishRow: some View {
-        SettingsRow(title: "Polish highlights on-device") {
+        SettingsRow(title: "Rewrite highlights on-device") {
             Note(polishAvailability.isAvailable
                 ? "Apple Intelligence ready"
                 : "Requires macOS 26 with Apple Intelligence enabled")
-            Toggle("Polish highlights on-device", isOn: $settings.structureTicketsOnDevice)
+            Toggle("Rewrite highlights on-device", isOn: $settings.structureTicketsOnDevice)
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .labelsHidden()

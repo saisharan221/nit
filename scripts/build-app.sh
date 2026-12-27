@@ -14,6 +14,21 @@ APP="dist/Pinpoint.app"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
+# codesign refuses a name that several certificates share, so sign by fingerprint. Checked before the slow build.
+LOCAL_SIGN_HASH=""
+if [[ -z "${DEVELOPER_ID:-}" ]]; then
+    LOCAL_SIGN_HASH="$(security find-identity -v -p codesigning | IDENTITY="$LOCAL_SIGN_IDENTITY" awk '
+        length($2) == 40 && $2 ~ /^[0-9A-Fa-f]+$/ &&
+            ($2 == ENVIRON["IDENTITY"] || index($0, "\"" ENVIRON["IDENTITY"] "\"")) { print $2 }
+    ' | sort -u)"
+    if [[ "$LOCAL_SIGN_HASH" == *$'\n'* ]]; then
+        echo "Several code-signing certificates are called \"$LOCAL_SIGN_IDENTITY\":" >&2
+        echo "$LOCAL_SIGN_HASH" >&2
+        echo "Delete the extra ones in Keychain Access, or set LOCAL_SIGN_IDENTITY to one of these fingerprints." >&2
+        exit 1
+    fi
+fi
+
 echo "==> Building release binary (arm64)"
 # This build system looks for package resources in Contents/Resources, where they can be signed. The default one looks
 # only beside Contents, which codesign rejects, and otherwise in the build directory of the Mac that built the app.
@@ -158,9 +173,9 @@ if [[ -n "${DEVELOPER_ID:-}" ]]; then
     # Without these, the hardened runtime blocks dictation and reading the browser URL.
     codesign --force --options runtime --timestamp --entitlements scripts/Pinpoint.entitlements \
         --sign "$DEVELOPER_ID" "$APP"
-elif [[ "$(security find-identity -v -p codesigning)" == *"\"$LOCAL_SIGN_IDENTITY\""* ]]; then
-    echo "==> Signing as $LOCAL_SIGN_IDENTITY"
-    codesign --force --deep --sign "$LOCAL_SIGN_IDENTITY" "$APP"
+elif [[ -n "$LOCAL_SIGN_HASH" ]]; then
+    echo "==> Signing as $LOCAL_SIGN_IDENTITY ($LOCAL_SIGN_HASH)"
+    codesign --force --deep --sign "$LOCAL_SIGN_HASH" "$APP"
 else
     echo "==> Signing ad hoc (add a \"$LOCAL_SIGN_IDENTITY\" code-signing certificate to keep permissions across rebuilds)"
     codesign --force --deep --sign - "$APP"

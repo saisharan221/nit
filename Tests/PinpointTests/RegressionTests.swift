@@ -41,9 +41,9 @@ private func storeActions(_ store: SessionStore, sessionID: String, failDeletes:
             try await store.removePin(id: id, sessionID: sessionID)
         },
         onBeginCopy: { 0 },
-        onCopyBrief: { _ in true },
-        onCopyPin: { _, _ in true },
-        onShipToLinear: { _, _ in QASession(id: sessionID) },
+        onCopyBrief: { _, _ in true },
+        onCopyPin: { _, _, _ in true },
+        onShipToLinear: { _, _, _ in QASession(id: sessionID) },
         onOpenFolder: {},
         onReexportBundle: {}
     )

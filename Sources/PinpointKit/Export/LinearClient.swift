@@ -30,10 +30,10 @@ public struct LinearClient: LinearShipping {
         var pins = session.pins.filter(\.isSelectedForExport)
         guard !pins.isEmpty || session.canShipWalkthrough else { return [] }
         let authorization = try Self.authorization(for: apiKey)
-        let team = try await findTeam(key: teamKey, authorization: authorization)
+        let team = try await findTeam(key: teamKey, stateName: defaultStateName, authorization: authorization)
         let destination = Destination(
             teamID: team.id,
-            stateID: team.stateID(named: defaultStateName),
+            stateID: team.states?.nodes.first?.id,
             labelID: await findLabelID(named: defaultLabelName, teamID: team.id, authorization: authorization)
         )
         if pins.isEmpty {
@@ -183,19 +183,23 @@ public struct LinearClient: LinearShipping {
         return data.issues.nodes.first
     }
 
-    /// Without a key, a workspace's only team is the obvious choice; several need the user to pick.
-    private func findTeam(key: String, authorization: String) async throws -> Team {
+    /// Without a key, a workspace's only team is the obvious choice; several need the user to pick. The team comes with
+    /// its status called `stateName`, if it has one.
+    private func findTeam(key: String, stateName: String, authorization: String) async throws -> Team {
+        let stateName = stateName.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if key.isEmpty {
-            let data: TeamsData = try await send(Self.request(Self.allTeamsQuery, variables: [:], authorization: authorization))
+            let data: TeamsData = try await send(Self.request(
+                Self.allTeamsQuery, variables: ["stateName": stateName], authorization: authorization
+            ))
             guard data.teams.nodes.count == 1 else {
                 throw PinpointError.linearTeamKeyRequired(data.teams.nodes.map(\.key))
             }
             return data.teams.nodes[0]
         }
-        let data: TeamsData = try await send(
-            Self.request(Self.teamQuery, variables: ["key": key], authorization: authorization)
-        )
+        let data: TeamsData = try await send(Self.request(
+            Self.teamQuery, variables: ["key": key, "stateName": stateName], authorization: authorization
+        ))
         guard let team = data.teams.nodes.first else { throw PinpointError.linearTeamNotFound(key) }
         return team
     }
@@ -205,9 +209,11 @@ public struct LinearClient: LinearShipping {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
         let data: LabelsData? = try? await send(Self.request(
-            Self.labelQuery, variables: ["name": name, "teamId": teamID], authorization: authorization
+            Self.labelQuery, variables: ["labelName": name, "teamId": teamID], authorization: authorization
         ))
-        return data?.issueLabels.nodes.first { $0.retiredBy == nil }?.id
+        // Linear rejects the issue over a label group or a retired label.
+        return data.flatMap { $0.team.labels.nodes + $0.issueLabels.nodes }?
+            .first { !$0.isGroup && $0.retiredBy == nil }?.id
     }
 
     /// A few at a time, handing each hosted URL to `onUploaded` as it lands. Files missing from disk, or outside the
@@ -296,18 +302,20 @@ public struct LinearClient: LinearShipping {
     // MARK: Requests
 
     static let teamQuery = """
-        query Team($key: String!) { teams(filter: { key: { eq: $key } }) { \
-        nodes { id key name states { nodes { id name } } } } }
+        query Team($key: String!, $stateName: String!) { teams(filter: { key: { eq: $key } }) { \
+        nodes { id key name states(filter: { name: { eqIgnoreCase: $stateName } }) { nodes { id name } } } } }
         """
     static let allTeamsQuery = """
-        query AllTeams { teams(first: 50) { nodes { id key name states { nodes { id name } } } } }
+        query AllTeams($stateName: String!) { teams(first: 50) { \
+        nodes { id key name states(filter: { name: { eqIgnoreCase: $stateName } }) { nodes { id name } } } } }
         """
-    /// Only labels an issue in this team can carry: Linear rejects the issue over a label group or another team's label.
+    /// Only labels an issue in this team can carry: its own, those of its parent teams, and the workspace's.
     static let labelQuery = """
-        query Label($name: String!, $teamId: ID!) { \
-        issueLabels(filter: { name: { eqIgnoreCase: $name }, isGroup: { eq: false }, \
-        or: [{ team: { null: true } }, { team: { id: { eq: $teamId } } }] }) { \
-        nodes { id name retiredBy { id } } } }
+        query Label($teamId: String!, $labelName: String!) { \
+        team(id: $teamId) { labels(filter: { name: { eqIgnoreCase: $labelName } }) { \
+        nodes { id name isGroup retiredBy { id } } } } \
+        issueLabels(filter: { name: { eqIgnoreCase: $labelName }, team: { null: true } }) { \
+        nodes { id name isGroup retiredBy { id } } } }
         """
     static let fileUploadMutation = """
         mutation FileUpload($contentType: String!, $filename: String!, $size: Int!) { \
@@ -480,11 +488,6 @@ public struct LinearClient: LinearShipping {
         struct States: Decodable { let nodes: [State] }
         let id, key, name: String
         let states: States?
-
-        func stateID(named name: String) -> String? {
-            let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return states?.nodes.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.id
-        }
     }
 
     struct TeamsData: Decodable {
@@ -496,9 +499,12 @@ public struct LinearClient: LinearShipping {
         struct Label: Decodable {
             struct User: Decodable { let id: String }
             let id: String
+            let isGroup: Bool
             let retiredBy: User?
         }
         struct Connection: Decodable { let nodes: [Label] }
+        struct Team: Decodable { let labels: Connection }
+        let team: Team
         let issueLabels: Connection
     }
 

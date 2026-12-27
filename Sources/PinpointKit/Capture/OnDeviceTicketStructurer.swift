@@ -108,7 +108,7 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
 
     public func polish(_ ticket: TicketInput) async throws -> StructuredTicketResult {
         guard availability.isAvailable else { throw Failure.unavailable }
-        let speech = SecretRedactor.redact(ticket.note).trimmingCharacters(in: .whitespacesAndNewlines)
+        let speech = Self.scrub(ticket.note).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !speech.isEmpty else { throw Failure.nothingSaid }
         let prompt = Self.prompt(speech: speech, ticket: ticket)
 
@@ -120,15 +120,28 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
         let outcome = await work.value(within: timeout)
         try Task.checkCancellation()
         guard let outcome else { throw Failure.timedOut }
-        return try Self.result(from: outcome.get(), speech: speech, prompt: prompt)
+        return try Self.result(from: outcome.get(), speech: speech)
     }
+
+    // MARK: Secrets
+
+    /// `SecretRedactor` leaves `Password: …` alone, since testers write that in notes. Here a wrong guess costs one
+    /// word, and a missed one hands the model a password.
+    private static func scrub(_ text: String) -> String {
+        SecretRedactor.redact(text).replacingOccurrences(
+            of: labelledSecret, with: "$1\(SecretRedactor.placeholder)", options: .regularExpression
+        )
+    }
+
+    private static let labelledSecret =
+        #"(?i)\b([\w-]*(?:password|passwd|passcode|passphrase|secret|api[ _-]?key|token)\s*:\s*)(?!\[REDACTED\])(?:"[^"]*"|“[^”]*”|\S+)"#
 
     // MARK: Prompt
 
     /// Everything is redacted before it is cut, so a cut can't hide part of a secret from the redactor.
     static func prompt(speech: String, ticket: TicketInput) -> String {
         func line(_ label: String, _ text: String?, limit: Int) -> String? {
-            let clean = SecretRedactor.redact(text ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let clean = scrub(text ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
             return clean.isEmpty ? nil : "\(label): \(clean.prefix(limit))"
         }
         let context = [
@@ -150,15 +163,15 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
 
     // MARK: Result
 
-    private static func result(from draft: Draft, speech: String, prompt: String) throws -> StructuredTicketResult {
-        // Both redact before they tidy or cut.
-        let title = VoiceFeedbackStructurer.title(from: draft.title)
-        var note = VoiceFeedbackStructurer.structure(draft.observed).note
-        var expected = VoiceFeedbackStructurer.structure(draft.expectedBehavior).note
-        guard !title.isEmpty, !note.isEmpty, !inventsCode(title, prompt), !inventsCode(note, prompt) else {
+    private static func result(from draft: Draft, speech: String) throws -> StructuredTicketResult {
+        // Scrubbed before they are tidied or cut.
+        let title = VoiceFeedbackStructurer.title(from: scrub(draft.title))
+        var note = VoiceFeedbackStructurer.structure(scrub(draft.observed)).note
+        var expected = VoiceFeedbackStructurer.structure(scrub(draft.expectedBehavior)).note
+        guard !title.isEmpty, !note.isEmpty, !contradicts(title, speech), !contradicts(note, speech) else {
             throw Failure.unusable
         }
-        if inventsCode(expected, prompt) || !isWish(expected, statedIn: speech) { expected = "" }
+        if contradicts(expected, speech) || !isWish(expected, statedIn: speech) { expected = "" }
         // The model never saw the end of it, so its summary would lose what was said there.
         if speech.count > speechLimit { note = VoiceFeedbackStructurer.structure(speech).note }
         return StructuredTicketResult(
@@ -185,10 +198,44 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
     private static let wish =
         #"(?i)\b(?:should(?:n['’]t)?|supposed to|ought|must|wants?|wanted|expect\w*|needs?|would|could|wish|hop(?:e|ing)|instead|prefer|rather|please|let me|make it)\b"#
 
-    /// Whether `text` has a number like an error code that was never in `source`.
-    private static func inventsCode(_ text: String, _ source: String) -> Bool {
-        text.split { !$0.isNumber }.contains { $0.count >= 3 && !source.contains($0) }
+    /// Whether `text` says something `speech` rules out. Only what was said counts: a number in the page address isn't
+    /// the tester's.
+    private static func contradicts(_ text: String, _ speech: String) -> Bool {
+        inventsNumber(text, speech) || turnsAround(text, speech)
     }
+
+    /// Whole numbers only, so 503 isn't found in 15033. Small ones may have been transcribed as words.
+    private static func inventsNumber(_ text: String, _ speech: String) -> Bool {
+        func numbers(_ text: String) -> Set<Substring> { Set(text.split { !$0.isNumber }) }
+        let words = Set(speech.lowercased().split { !$0.isLetter })
+        return numbers(text).subtracting(numbers(speech)).contains { number in
+            guard let value = Int(number), smallNumbers.indices.contains(value) else { return true }
+            return !words.contains(smallNumbers[value])
+        }
+    }
+
+    private static let smallNumbers: [Substring] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    ]
+
+    /// Whether `text` uses a word where `speech` only has its opposite.
+    private static func turnsAround(_ text: String, _ speech: String) -> Bool {
+        func says(_ word: String, _ text: String) -> Bool {
+            text.range(of: "(?i)\\b(?:\(word))\\b", options: .regularExpression) != nil
+        }
+        return opposites.contains { one, other in
+            [(one, other), (other, one)].contains { word, opposite in
+                says(word, text) && !says(word, speech) && says(opposite, speech)
+            }
+        }
+    }
+
+    private static let opposites = [
+        ("up", "down"),
+        ("show(?:s|n|ed|ing)?", "hid(?:e|es|den|ing)?"),
+        ("open(?:s|ed|ing)?", "clos(?:e|es|ed|ing)"),
+        ("enabl(?:e|es|ed|ing)", "disabl(?:e|es|ed|ing)"),
+    ]
 
     // MARK: System model
 

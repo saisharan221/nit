@@ -3,8 +3,8 @@ import Carbon.HIToolbox
 import Testing
 @testable import PinpointKit
 
-/// Holds a render until the test lets it finish.
-private actor RenderGate {
+/// Holds a render, or a ship, until the test lets it finish.
+actor RenderGate {
     private var hasStarted = false
     private var isOpen = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -93,9 +93,9 @@ func withController(
             )
 
             // From the review window, and from the menubar.
-            let bulkCopies = [Task { await model.copyBrief() }, Task { await controller.copyBrief(id) }]
+            let bulkCopies = [model.copyBrief(), controller.copyBrief(id)]
             await gate.waitUntilStarted()
-            #expect(await model.copyPin(model.session.pins[1].id))
+            #expect(await model.copyPin(model.session.pins[1].id).value)
             let copied = try #require(pasteboard.string(forType: .string))
             #expect(copied.contains("Second") && !copied.contains("First"))
 
@@ -105,7 +105,7 @@ func withController(
             #expect(model.errorMessage == nil && controller.errorMessage == nil)
 
             // The next one works as usual.
-            #expect(await controller.copyBrief(id))
+            #expect(await controller.copyBrief(id).value)
             #expect(pasteboard.string(forType: .string) == "bulk")
         }
     }
@@ -136,12 +136,29 @@ func withController(
                 session: try await store.loadSession(id: id), directory: store.directory(for: id),
                 totalBytes: 0, groupIssues: false, actions: controller.reviewActions(for: id)
             )
-            let bulk = Task { await model.copyBrief() }
+            let bulk = model.copyBrief()
             await gate.waitUntilStarted()
             #expect(model.copyText("VID-1 https://linear.app/x/issue/VID-1"))
             await gate.open()
             #expect(await bulk.value == false)
             #expect(pasteboard.string(forType: .string) == "VID-1 https://linear.app/x/issue/VID-1")
+        }
+    }
+
+    /// Both clicks land before either copy gets to run.
+    @Test(arguments: ["window", "menubar"])
+    func linksCopiedInTheSameTurnWin(over origin: String) async throws {
+        try await withController(SessionEnvironment(renderBrief: { _, _ in "bulk" })) { controller, store, pasteboard in
+            let id = try await store.createSession().id
+            try await store.addPin(PinItem(title: "First", appName: "Chrome"), annotatedPNG: nil, croppedPNG: nil, sessionID: id)
+            let model = SessionReviewModel(
+                session: try await store.loadSession(id: id), directory: store.directory(for: id),
+                totalBytes: 0, groupIssues: false, actions: controller.reviewActions(for: id)
+            )
+            let bulk = origin == "window" ? model.copyBrief() : controller.copyBrief(id)
+            #expect(model.copyText("VID-1"))
+            #expect(await bulk.value == false)
+            #expect(pasteboard.string(forType: .string) == "VID-1")
         }
     }
 }
