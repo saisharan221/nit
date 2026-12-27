@@ -32,7 +32,11 @@ Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xc
 
 <br>
 
-<img src="docs/images/hero-review.png" alt="Nit's review window showing a full walkthrough alongside three highlights, an annotated screenshot with box #1, a sketched circle and an arrow, captured React component and failed request telemetry, and Copy Walkthrough / Ship to Linear buttons">
+<a href="https://trynit.app">
+  <img src="docs/images/demo.webp" alt="Live Nit walkthrough demo: press Command-Shift-R to talk, Command-Shift-P to draw a red box and underline on screen, Command-Shift-E to review with AI Vision summary and expected behavior, and ship a two-layer ticket to Linear">
+</a>
+<br>
+<sub>Live 23-second walkthrough — <a href="https://trynit.app">watch the full 60fps demo with voiceover on trynit.app ↗</a></sub>
 
 </div>
 
