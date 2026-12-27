@@ -8,6 +8,9 @@ public struct SettingsActions {
     public var onSaveLinearKey: @MainActor (String) async throws -> Void
     public var onClearLinearKey: @MainActor () async throws -> Void
     public var onResolveKeyStatus: @MainActor () async -> APIKeyStatus
+    /// A blank token deletes the saved one.
+    var onSaveGitHubToken: @MainActor (String) async throws -> Void
+    var onResolveGitHubSource: @MainActor () async -> KeySource
     var onSaveCloudKey: @MainActor (String, CloudAPI) async throws -> Void
     /// Has that service write the tickets too, unless the user chose otherwise.
     var onSpeechKeyReady: @MainActor (_ account: String) -> Void
@@ -33,6 +36,8 @@ public struct SettingsActions {
         onSaveLinearKey: @escaping @MainActor (String) async throws -> Void,
         onClearLinearKey: @escaping @MainActor () async throws -> Void,
         onResolveKeyStatus: @escaping @MainActor () async -> APIKeyStatus,
+        onSaveGitHubToken: @escaping @MainActor (String) async throws -> Void = { _ in },
+        onResolveGitHubSource: @escaping @MainActor () async -> KeySource = { .none },
         onSaveCloudKey: @escaping @MainActor (String, CloudAPI) async throws -> Void = { _, _ in },
         onSpeechKeyReady: @escaping @MainActor (_ account: String) -> Void = { _ in },
         onResolveCloudKeyStatus: @escaping @MainActor (CloudAPI) async -> APIKeyStatus = { _ in APIKeyStatus(source: .none) },
@@ -47,6 +52,8 @@ public struct SettingsActions {
         self.onSaveLinearKey = onSaveLinearKey
         self.onClearLinearKey = onClearLinearKey
         self.onResolveKeyStatus = onResolveKeyStatus
+        self.onSaveGitHubToken = onSaveGitHubToken
+        self.onResolveGitHubSource = onResolveGitHubSource
         self.onSaveCloudKey = onSaveCloudKey
         self.onSpeechKeyReady = onSpeechKeyReady
         self.onResolveCloudKeyStatus = onResolveCloudKeyStatus
@@ -140,7 +147,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 }
 
 enum SettingsSection: CaseIterable {
-    case aiApps, shortcuts, voiceAndCapture, linear
+    case aiApps, shortcuts, voiceAndCapture, linear, github
 
     var title: String {
         switch self {
@@ -148,6 +155,7 @@ enum SettingsSection: CaseIterable {
         case .shortcuts: "Shortcuts"
         case .voiceAndCapture: "Voice & Capture"
         case .linear: "Linear"
+        case .github: "GitHub"
         }
     }
 }
@@ -156,6 +164,7 @@ public struct SettingsView: View {
     @State private var settings: NitSettings
     @State private var section: SettingsSection
     @State private var keyStatus: APIKeyStatus?
+    @State private var githubStatus: APIKeyStatus?
     @State private var saveError: String?
     @State private var isRestoringShortcuts = false
     @ObservedObject private var connections: AgentConnections
@@ -242,6 +251,7 @@ public struct SettingsView: View {
         .task {
             connections.refresh()
             keyStatus = await actions.keychain.status(of: KeychainHelper.linearAccount, actions.onResolveKeyStatus)
+            githubStatus = await actions.gitHubStatus()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permissions.refresh()
@@ -287,8 +297,9 @@ public struct SettingsView: View {
             case .saved: "Key saved"
             case .environment: "Key from environment"
             case .denied: "Key unreadable"
-            case .some(.none): "No key"
+            case .githubCLI, .some(.none): "No key"
             }
+        case .github: return GitHubSettings.label(for: githubStatus)
         }
     }
 
@@ -303,6 +314,7 @@ public struct SettingsView: View {
             PermissionSettings(permissions: permissions)
             StorageSettings(settings: $settings, actions: actions)
         case .linear: LinearSettings(settings: $settings, keyStatus: $keyStatus, actions: actions, keychain: actions.keychain)
+        case .github: GitHubSettings(settings: $settings, status: $githubStatus, actions: actions, keychain: actions.keychain)
         }
     }
 }
@@ -444,6 +456,7 @@ private struct FieldChrome: ViewModifier {
 
 /// Enter, replace or clear an API key. It goes straight to `CredentialsStore` and is never shown again.
 private struct APIKeyRow: View {
+    var title = "API key"
     let placeholder: String
     let status: APIKeyStatus?
     /// A change is still being saved, and another one would race it.
@@ -460,8 +473,8 @@ private struct APIKeyRow: View {
     private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        SettingsRow(title: "API key") {
-            SecureField("API key", text: $key, prompt: Text(prompt))
+        SettingsRow(title: title) {
+            SecureField(title, text: $key, prompt: Text(prompt))
                 .labelsHidden()
                 .font(.system(size: 12, design: .monospaced))
                 .focused($isFocused)
@@ -1270,7 +1283,7 @@ private struct StorageSettings: View {
         ) {
             Button("Delete", role: .destructive, action: prune)
         } message: {
-            Text("Their recordings, transcripts and screenshots are deleted from this Mac. Linear issues are not affected.")
+            Text("Their recordings, transcripts and screenshots are deleted from this Mac. Linear and GitHub issues are not affected.")
         }
     }
 
@@ -1387,4 +1400,106 @@ private struct LinearSettings: View {
     private static func cleaned(_ teamKey: String) -> String {
         teamKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     }
+}
+
+// MARK: - GitHub
+
+private extension SettingsActions {
+    @MainActor
+    func gitHubStatus() async -> APIKeyStatus {
+        await keychain.status(of: KeychainHelper.githubAccount) { APIKeyStatus(source: await onResolveGitHubSource()) }
+    }
+}
+
+private struct GitHubSettings: View {
+    private static let tokenPage = URL(string: "https://github.com/settings/personal-access-tokens/new")!
+
+    @Binding var settings: NitSettings
+    @Binding var status: APIKeyStatus?
+    let actions: SettingsActions
+    @ObservedObject var keychain: KeychainAccounts
+
+    private enum Field { case repo, label }
+
+    @State private var token = ""
+    @State private var repo = ""
+    @State private var error: String?
+    @FocusState private var focus: Field?
+
+    static func label(for status: APIKeyStatus?) -> String {
+        switch status?.source {
+        case nil: "Checking"
+        case .saved: "Saved"
+        case .environment: "From \(KeychainHelper.githubVariable()?.name ?? "environment")"
+        case .githubCLI: "Using GitHub CLI (gh)"
+        case .denied: "Token unreadable"
+        case .some(.none): "Not connected"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsGroup(title: "GitHub") {
+                SettingsButton("Get Token ↗", .ghost) { NSWorkspace.shared.open(Self.tokenPage) }
+                    .help("Create a token that can read and write Issues and Contents of your repository")
+            } rows: {
+                row("Repository", prompt: "owner/repo", text: $repo, field: .repo)
+                    .help("Where new issues go")
+                RowDivider()
+                row("Label", prompt: "Optional (e.g. bug)", text: $settings.githubLabel, field: .label)
+                    .help("Added to every new issue")
+                RowDivider()
+                SettingsRow(title: "Login") { Text(Self.label(for: status)).foregroundStyle(NitTheme.inkSecondary) }
+                RowDivider()
+                APIKeyRow(
+                    title: "Access token",
+                    placeholder: status?.source == .githubCLI ? "Not needed with gh" : "github_pat_…",
+                    status: status,
+                    isChanging: keychain.isChanging(KeychainHelper.githubAccount),
+                    onSave: save,
+                    onClear: { save("") },
+                    key: $token
+                )
+            }
+            if let message = error ?? problem { InlineError(message: message) }
+            Note("Screenshots go to a separate \(GitHubClient.assetsBranch) branch, never to your code.")
+        }
+        .onAppear { repo = settings.githubRepo }
+        // Saved while typing, so closing the window right after loses nothing.
+        .onChange(of: repo) { _, repo in settings.githubRepo = Self.trimmed(repo) }
+    }
+
+    private func row(_ title: String, prompt: String, text: Binding<String>, field: Field) -> some View {
+        SettingsRow(title: title) {
+            TextField(title, text: text, prompt: Text(prompt))
+                .labelsHidden()
+                .font(.system(size: 12))
+                .focused($focus, equals: field)
+                .modifier(FieldChrome(isFocused: focus == field))
+                .frame(width: 208)
+        }
+    }
+
+    /// Nothing about a repository that is still being typed.
+    private var problem: String? {
+        if status?.source == .denied { return NitError.githubTokenDenied.errorDescription }
+        let repo = Self.trimmed(repo)
+        guard focus != .repo, !repo.isEmpty, GitHubRepository(repo) == nil else { return nil }
+        return NitError.githubRepoInvalid.errorDescription
+    }
+
+    private func save(_ newToken: String) {
+        Task {
+            do {
+                try await keychain.change(KeychainHelper.githubAccount) { try await actions.onSaveGitHubToken(newToken) }
+                token = ""
+                error = nil
+            } catch {
+                self.error = error.localizedDescription
+            }
+            status = await actions.gitHubStatus()
+        }
+    }
+
+    private static func trimmed(_ repo: String) -> String { repo.trimmingCharacters(in: .whitespacesAndNewlines) }
 }

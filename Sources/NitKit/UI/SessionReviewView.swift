@@ -17,8 +17,14 @@ public struct SessionReviewActions {
         _ reviewed: QASession, _ pinIDs: [PinItem.ID], _ grouped: Bool
     ) async throws -> QASession
     public var onUpdateInLinear: @MainActor (_ reviewed: QASession, _ pinIDs: [PinItem.ID]?) async throws -> [LinearIssueResult]
+    public var onShipToGitHub: @MainActor (
+        _ reviewed: QASession, _ pinIDs: [PinItem.ID], _ grouped: Bool
+    ) async throws -> QASession
+    public var onUpdateInGitHub: @MainActor (_ reviewed: QASession, _ pinIDs: [PinItem.ID]?) async throws -> [LinearIssueResult]
     public var onOpenFolder: @MainActor () -> Void
     public var onReexportBundle: @MainActor () async throws -> Void
+    /// Shared by every review of a session, so whatever one started another can stop.
+    var issueWork = IssueWork()
 
     /// Copying and shipping get the session as it was `reviewed`, taken the moment the user clicked. Export those words,
     /// never what was saved since.
@@ -36,6 +42,7 @@ public struct SessionReviewActions {
     ///   - onShipToLinear: Ship exactly `pinIDs`: selected pins that have no issue yet, so shipping twice never
     ///     files duplicates. Empty ships the walkthrough itself. Return the session with `linearIssueIdentifier` and `linearIssueURL` filled in.
     ///   - onUpdateInLinear: Rewrite the issues already filed for `pinIDs`, or all of them when nil, and return them.
+    ///   - onShipToGitHub: As `onShipToLinear`, with the links to GitHub filled in. `onUpdateInGitHub` is alike, too.
     ///   - onReexportBundle: Called after edits or a deletion are saved, to keep `bundle.md` current for MCP.
     public init(
         onEditText: @escaping @MainActor (PinItem.ID) -> Void = { _ in },
@@ -55,6 +62,12 @@ public struct SessionReviewActions {
         onUpdateInLinear: @escaping @MainActor (
             _ reviewed: QASession, _ pinIDs: [PinItem.ID]?
         ) async throws -> [LinearIssueResult] = { _, _ in [] },
+        onShipToGitHub: @escaping @MainActor (
+            _ reviewed: QASession, _ pinIDs: [PinItem.ID], _ grouped: Bool
+        ) async throws -> QASession = { reviewed, _, _ in reviewed },
+        onUpdateInGitHub: @escaping @MainActor (
+            _ reviewed: QASession, _ pinIDs: [PinItem.ID]?
+        ) async throws -> [LinearIssueResult] = { _, _ in [] },
         onOpenFolder: @escaping @MainActor () -> Void,
         onReexportBundle: @escaping @MainActor () async throws -> Void
     ) {
@@ -69,8 +82,44 @@ public struct SessionReviewActions {
         self.onCopyText = onCopyText
         self.onShipToLinear = onShipToLinear
         self.onUpdateInLinear = onUpdateInLinear
+        self.onShipToGitHub = onShipToGitHub
+        self.onUpdateInGitHub = onUpdateInGitHub
         self.onOpenFolder = onOpenFolder
         self.onReexportBundle = onReexportBundle
+    }
+}
+
+/// Ships and updates under way or waiting. A ship goes on after Review closes, so it is kept here rather than there.
+@MainActor
+final class IssueWork {
+    enum Kind { case ship, update, automaticUpdate }
+    struct Item {
+        let sessionID: String
+        let startedAt: Date
+        let kind: Kind
+        let task: Task<Void, Never>
+    }
+
+    private var items: [UUID: Item] = [:]
+
+    nonisolated init() {}
+
+    func start(_ kind: Kind, for session: QASession, _ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task {
+            await work()
+            items[id] = nil
+        }
+        items[id] = Item(sessionID: session.id, startedAt: session.startedAt, kind: kind, task: task)
+        return task
+    }
+
+    /// An issue being written right now may still change. Returns whether this stopped anything the user had asked for.
+    @discardableResult
+    func cancel(where isCancelled: (Item) -> Bool) -> Bool {
+        let stopped = items.values.filter { !$0.task.isCancelled && isCancelled($0) }
+        for item in stopped { item.task.cancel() }
+        return stopped.contains { $0.kind != .automaticUpdate }
     }
 }
 
@@ -82,8 +131,11 @@ public final class SessionReviewModel: ObservableObject {
     @Published public var totalBytes: Int
     @Published public var groupIssues: Bool
     @Published public private(set) var isShipping = false
+    /// Where the footer offers to ship.
+    @Published var trackers: [IssueTracker] = [.linear]
+    /// Issues are being updated, in Linear or GitHub.
     @Published private(set) var isUpdatingLinear = false
-    /// How the last update of issues went. Gone once anything is edited.
+    /// How the last update of issues went, in either. Gone once anything is edited.
     @Published private(set) var linearNotice: String?
     @Published public private(set) var errorMessage: String?
     /// What was said is still being read, so there is nothing complete to copy or ship yet.
@@ -151,12 +203,10 @@ public final class SessionReviewModel: ObservableObject {
     /// Goes up when anything a cloud service is told about is corrected or removed. A cloud service that was told about an older one may repeat
     /// what is gone, so its answer no longer counts.
     private var speechRevision = 0
-    /// Goes up with every edit, and when the session is rewritten again or left. A rewrite only updates Linear if this
+    /// Goes up with every edit, and when the session is rewritten again or left. A rewrite only updates issues if this
     /// hasn't changed since it was asked for, so nothing half typed is ever sent.
     private var reviewRevision = 0
-    private enum LinearWork { case ship, update, automaticUpdate }
-    /// Ships and updates run one after another. These are the one under way and those waiting for it.
-    private var linearWork: [UUID: (kind: LinearWork, task: Task<Void, Never>)] = [:]
+    /// Ships and updates run one after another.
     private var lastLinearWork: Task<Void, Never>?
 
     /// A rewrite of the whole session under way. Whatever changes a highlight takes it out, as with `polishQueue`.
@@ -229,38 +279,61 @@ public final class SessionReviewModel: ObservableObject {
     var canCopy: Bool { !isTranscribing && session.hasExportableContent }
 
     /// Either checked pins without an issue yet, or a walkthrough that never had pins.
-    var canShip: Bool { !isTranscribing && (!unshippedSelection.isEmpty || session.canShipWalkthrough) }
-
-    var unshippedSelection: [PinItem.ID] {
-        session.pins.filter { $0.isSelectedForExport && $0.linearIssueIdentifier == nil }.map(\.id)
+    func canShip(to tracker: IssueTracker) -> Bool {
+        !isTranscribing && (!unshippedSelection(for: tracker).isEmpty || session.linked(to: tracker).canShipWalkthrough)
     }
+
+    var canShip: Bool { canShip(to: .linear) }
+
+    func unshippedSelection(for tracker: IssueTracker) -> [PinItem.ID] {
+        session.linked(to: tracker).pins.filter { $0.isSelectedForExport && $0.linearIssueIdentifier == nil }.map(\.id)
+    }
+
+    var unshippedSelection: [PinItem.ID] { unshippedSelection(for: .linear) }
 
     /// The checked highlights, or nil for everything, whose issues the footer can update.
     private var updatablePinIDs: [PinItem.ID]? {
         session.exportsWalkthrough ? nil : session.pins.filter(\.isSelectedForExport).map(\.id)
     }
 
-    /// Everything checked is in Linear already, so there is something to update and nothing to ship.
-    var canUpdateLinear: Bool {
-        !isTranscribing && !canShip && !session.linearIssueIdentifiers(covering: updatablePinIDs).isEmpty
+    /// Everything checked is in `tracker` already, so there is something to update and nothing to ship.
+    func canUpdate(in tracker: IssueTracker) -> Bool {
+        !isTranscribing && !canShip(to: tracker) && !filedIdentifiers(in: tracker).isEmpty
     }
 
-    var updateTitle: String {
-        let issues = session.linearIssueIdentifiers(covering: updatablePinIDs)
-        return "Update \(issues.count == 1 ? issues[0] : "in Linear")"
+    var canUpdateLinear: Bool { canUpdate(in: .linear) }
+
+    private func filedIdentifiers(in tracker: IssueTracker) -> [String] {
+        session.linked(to: tracker).linearIssueIdentifiers(covering: updatablePinIDs)
     }
+
+    /// What shipping to `tracker`, or updating what is there, is called.
+    func shipTitle(for tracker: IssueTracker) -> String {
+        if canUpdate(in: tracker) {
+            let issues = filedIdentifiers(in: tracker)
+            return "Update \(issues.count == 1 ? issues[0] : "in \(tracker.name)")"
+        }
+        let count = unshippedSelection(for: tracker).count
+        return count > 0 && count < session.pins.count ? "Ship \(count) to \(tracker.name)" : "Ship to \(tracker.name)"
+    }
+
+    var updateTitle: String { shipTitle(for: .linear) }
+
+    var linearIssues: [(identifier: String, url: URL)] { issues(in: .linear) }
 
     /// One entry per created issue, even when several pins share a grouped one.
-    var linearIssues: [(identifier: String, url: URL)] {
+    func issues(in tracker: IssueTracker) -> [(identifier: String, url: URL)] {
         var seen: Set<String> = []
-        let issues = [(session.walkthroughIssueIdentifier, session.walkthroughIssueURL)]
-            + session.pins.map { ($0.linearIssueIdentifier, $0.linearIssueURL) }
-        return issues.compactMap { identifier, url in
+        let session = session.linked(to: tracker)
+        let all = [(session.walkthroughIssueIdentifier, session.walkthroughLinearIssueID, session.walkthroughIssueURL)]
+            + session.pins.map { ($0.linearIssueIdentifier, $0.linearIssueID, $0.linearIssueURL) }
+        let issues = all.compactMap { identifier, id, url -> (identifier: String, id: String?, url: URL)? in
             guard let identifier, let url = url.flatMap(URL.init(string:)),
-                  seen.insert(identifier).inserted
+                  seen.insert(url.absoluteString).inserted
             else { return nil }
-            return (identifier, url)
+            return (identifier, id, url)
         }
+        return Array(zip(QASession.names(of: issues.map { ($0.identifier, $0.id) }), issues.map(\.url)))
     }
 
     func binding<Value>(_ id: PinItem.ID, _ keyPath: WritableKeyPath<PinItem, Value>, default fallback: Value) -> Binding<Value> {
@@ -299,6 +372,7 @@ public final class SessionReviewModel: ObservableObject {
         }
         guard pin != original else { return }
         noteEdit()
+        if pin.isSelectedForExport != original.isSelectedForExport { cancelLinearWork() }
         if pin.title != original.title || pin.note != original.note || pin.expectedBehavior != original.expectedBehavior {
             actions.onEditText(id)
         }
@@ -320,9 +394,10 @@ public final class SessionReviewModel: ObservableObject {
     private func noteEdit() {
         outdateReview()
         linearNotice = nil
+        cancelLinearWork { $0 == .ship }
     }
 
-    /// Whatever was about to go to Linear on its own is no longer what the user sees.
+    /// Whatever was about to go to an issue on its own is no longer what the user sees.
     private func outdateReview() {
         reviewRevision += 1
         cancelLinearWork { $0 == .automaticUpdate }
@@ -452,7 +527,7 @@ public final class SessionReviewModel: ObservableObject {
             Task {
                 await titling?.value
                 await polishing?.value
-                updateLinearAfterRewritingAll(askedAt: revision)
+                updateIssuesAfterRewritingAll(askedAt: revision)
             }
             return
         }
@@ -496,7 +571,7 @@ public final class SessionReviewModel: ObservableObject {
         case .failure(let error):
             await finishOnDevice(pins, of: synthesis, includesTitle: true, because: error.localizedDescription)
         }
-        if synthesis.isManual { updateLinearAfterRewritingAll(askedAt: synthesis.revision) }
+        if synthesis.isManual { updateIssuesAfterRewritingAll(askedAt: synthesis.revision) }
     }
 
     /// Rewrites what the service didn't, and only then says so.
@@ -717,7 +792,7 @@ public final class SessionReviewModel: ObservableObject {
             unsavedPinIDs.insert(request.pinID)
             await saveEdits()
         }
-        if let revision = request.revision { updateLinearAfterRewrite(of: [request.pinID], askedAt: revision) }
+        if let revision = request.revision { updateIssuesAfterRewrite(of: IssueTracker.allCases.map { ($0, [request.pinID]) }, askedAt: revision) }
     }
 
     private func scheduleSave() {
@@ -821,6 +896,7 @@ public final class SessionReviewModel: ObservableObject {
         guard let index = session.pins.firstIndex(where: { $0.id == id }) else { return nil }
         withdrawPolish(of: [id])
         noteEdit()
+        cancelLinearWork()
         // Stays gone even if the deletion fails: by then, more of what it was made from may be gone too.
         dropGeneratedText()
         let pin = session.pins.remove(at: index)
@@ -896,78 +972,94 @@ public final class SessionReviewModel: ObservableObject {
 
     /// Settles before returning what is shipped. The task is done once that is filed, or has failed.
     @discardableResult
-    func shipToLinear() -> Task<Void, Never> {
-        guard !isShipping, !isUpdatingLinear, canShip else { return Task {} }
+    func shipToLinear() -> Task<Void, Never> { ship(to: .linear) }
+
+    @discardableResult
+    func ship(to tracker: IssueTracker) -> Task<Void, Never> {
+        guard !isShipping, !isUpdatingLinear, canShip(to: tracker) else { return Task {} }
         isShipping = true
         errorMessage = nil
         linearNotice = nil
-        let pinIDs = unshippedSelection
+        let pinIDs = unshippedSelection(for: tracker)
         let reviewed = freeze(pinIDs)
         let grouped = groupIssues
+        let send = tracker == .linear ? actions.onShipToLinear : actions.onShipToGitHub
         return queueLinearWork(.ship) { [self] in
             defer { isShipping = false }
             await saveEdits()
             guard errorMessage == nil else { return }
             do {
-                applyLinearLinks(from: try await actions.onShipToLinear(reviewed, pinIDs, grouped))
+                applyLinearLinks(from: try await send(reviewed, pinIDs, grouped))
             } catch {
-                errorMessage = error.localizedDescription
+                if Task.isCancelled { linearNotice = Self.stoppedNotice } else { errorMessage = error.localizedDescription }
             }
         }
     }
 
-    /// Settles before returning what the issues will say, as `shipToLinear` does. Every rewrite stops, so none can change
+    private static let stoppedNotice = "Stopped, because you made a change. Send it again when you’re ready."
+
+    /// Settles before returning what the issues will say, as shipping does. Every rewrite stops, so none can change
     /// what was sent or send something of its own right after.
     @discardableResult
-    func updateInLinear() -> Task<Void, Never> {
-        guard !isShipping, !isUpdatingLinear, canUpdateLinear else { return Task {} }
+    func updateInLinear() -> Task<Void, Never> { updateIssues(in: .linear) }
+
+    @discardableResult
+    func updateIssues(in tracker: IssueTracker) -> Task<Void, Never> {
+        guard !isShipping, !isUpdatingLinear, canUpdate(in: tracker) else { return Task {} }
         isUpdatingLinear = true
         errorMessage = nil
         linearNotice = nil
         let pinIDs = updatablePinIDs
-        let issues = session.filedIssues(covering: pinIDs)
+        let issues = session.linked(to: tracker).filedIssues(covering: pinIDs)
         cancelPolishing()
         let reviewed = freeze(issues.flatMap(\.pins).map(\.id))
         return queueLinearWork(.update) { [self] in
             defer { isUpdatingLinear = false }
             await saveEdits()
             guard errorMessage == nil else { return }
-            switch await update(issues.map(\.identifier), covering: pinIDs, as: reviewed) {
+            let names = QASession.names(of: issues.map { ($0.identifier, $0.id) })
+            switch await update(names, in: tracker, covering: pinIDs, as: reviewed) {
             case .updated(let notice): linearNotice = notice
             case .failed(let reason): errorMessage = reason
-            case nil: break
+            case nil: if Task.isCancelled { linearNotice = Self.stoppedNotice }
             }
         }
     }
 
     /// Updates only issues whose highlights were all rewritten. The others may hold something nobody has looked at, so
     /// they wait for the user to click.
-    private func updateLinearAfterRewritingAll(askedAt revision: Int) {
-        guard !session.pins.isEmpty else {
-            if didRewriteSessionText { updateLinearAfterRewrite(of: nil, askedAt: revision) }
-            return
+    private func updateIssuesAfterRewritingAll(askedAt revision: Int) {
+        let rewritten = IssueTracker.allCases.compactMap { tracker -> RewrittenPins? in
+            guard !session.pins.isEmpty else { return didRewriteSessionText ? (tracker, nil) : nil }
+            let issues = session.linked(to: tracker).filedIssues().filter { $0.pins.allSatisfy { rewrittenPinIDs.contains($0.id) } }
+            return issues.isEmpty ? nil : (tracker, issues.flatMap(\.pins).map(\.id))
         }
-        let issues = session.filedIssues().filter { $0.pins.allSatisfy { rewrittenPinIDs.contains($0.id) } }
-        if !issues.isEmpty { updateLinearAfterRewrite(of: issues.flatMap(\.pins).map(\.id), askedAt: revision) }
+        updateIssuesAfterRewrite(of: rewritten, askedAt: revision)
     }
 
+    /// Highlights whose issues in one place can be updated. Nil for the issue of the walkthrough.
+    private typealias RewrittenPins = (tracker: IssueTracker, pinIDs: [PinItem.ID]?)
+
     /// Brings the issues of what the user just had rewritten up to date, unless they went on editing or left.
-    /// - Parameter pinIDs: Nil for the issue of the walkthrough.
-    private func updateLinearAfterRewrite(of pinIDs: [PinItem.ID]?, askedAt revision: Int) {
-        guard revision == reviewRevision else { return }
+    private func updateIssuesAfterRewrite(of rewritten: [RewrittenPins], askedAt revision: Int) {
+        guard revision == reviewRevision, !rewritten.isEmpty else { return }
         queueLinearWork(.automaticUpdate) { [self] in
             guard revision == reviewRevision, await saveEdits(), revision == reviewRevision, !Task.isCancelled else { return }
-            let issues = session.linearIssueIdentifiers(covering: pinIDs)
-            guard !issues.isEmpty else { return }
-            isUpdatingLinear = true
             defer { isUpdatingLinear = false }
-            let outcome = await update(issues, covering: pinIDs, as: session)
-            guard revision == reviewRevision else { return }
-            switch outcome {
-            case .updated(let notice): linearNotice = notice
-            case .failed(let reason): linearNotice = "Rewritten — " + reason.prefix(1).lowercased() + reason.dropFirst()
-            case nil: break
+            var notices: [String] = []
+            for (tracker, pinIDs) in rewritten {
+                let issues = session.linked(to: tracker).linearIssueIdentifiers(covering: pinIDs)
+                guard !issues.isEmpty else { continue }
+                isUpdatingLinear = true
+                let outcome = await update(issues, in: tracker, covering: pinIDs, as: session)
+                guard revision == reviewRevision, !Task.isCancelled else { return }
+                switch outcome {
+                case .updated(let notice): notices.append(notice)
+                case .failed(let reason): notices.append("Rewritten — " + reason.prefix(1).lowercased() + reason.dropFirst())
+                case nil: break
+                }
             }
+            if !notices.isEmpty { linearNotice = notices.joined(separator: "\n") }
         }
     }
 
@@ -975,11 +1067,14 @@ public final class SessionReviewModel: ObservableObject {
     private enum UpdateOutcome { case updated(String), failed(String) }
 
     /// Nil when there was nothing to update or it was cancelled.
-    private func update(_ issues: [String], covering pinIDs: [PinItem.ID]?, as reviewed: QASession) async -> UpdateOutcome? {
+    private func update(
+        _ issues: [String], in tracker: IssueTracker, covering pinIDs: [PinItem.ID]?, as reviewed: QASession
+    ) async -> UpdateOutcome? {
         do {
-            let updated = try await actions.onUpdateInLinear(reviewed, pinIDs)
+            let send = tracker == .linear ? actions.onUpdateInLinear : actions.onUpdateInGitHub
+            let updated = try await send(reviewed, pinIDs)
             guard !updated.isEmpty, !Task.isCancelled else { return nil }
-            return .updated("Updated \(updated.count == 1 ? updated[0].identifier : "\(updated.count) issues") in Linear")
+            return .updated("Updated \(updated.count == 1 ? updated[0].identifier : "\(updated.count) issues") in \(tracker.name)")
         } catch {
             if Task.isCancelled || error is CancellationError { return nil }
             return switch error as? NitError {
@@ -990,24 +1085,22 @@ public final class SessionReviewModel: ObservableObject {
     }
 
     @discardableResult
-    private func queueLinearWork(_ kind: LinearWork, _ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
-        let (id, previous) = (UUID(), lastLinearWork)
-        let task = Task {
+    private func queueLinearWork(_ kind: IssueWork.Kind, _ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let previous = lastLinearWork
+        let task = actions.issueWork.start(kind, for: session) {
             await previous?.value
             await work()
-            linearWork[id] = nil
         }
-        linearWork[id] = (kind, task)
         lastLinearWork = task
         return task
     }
 
-    private func cancelLinearWork(where isCancelled: (LinearWork) -> Bool) {
-        for work in linearWork.values where isCancelled(work.kind) { work.task.cancel() }
+    /// For when something of this session may no longer be sent, also by a review of it that is closed since.
+    private func cancelLinearWork(where isCancelled: (IssueWork.Kind) -> Bool = { _ in true }) {
+        let isStopped = actions.issueWork.cancel { $0.sessionID == session.id && isCancelled($0.kind) }
+        // What was started here says so itself once it has ended.
+        if isStopped, !isShipping, !isUpdatingLinear { linearNotice = Self.stoppedNotice }
     }
-
-    /// For when the session is being deleted. An issue being written right now may still change.
-    func cancelLinearUpdates() { cancelLinearWork { $0 != .ship } }
 
     /// What the user sees right now, for an export of `ids`. Their rewrites stop, and every one by a cloud service, so
     /// what is exported is also what stays in the window.
@@ -1023,8 +1116,19 @@ public final class SessionReviewModel: ObservableObject {
         session.walkthroughIssueIdentifier = shipped.walkthroughIssueIdentifier
         session.walkthroughIssueURL = shipped.walkthroughIssueURL
         session.walkthroughLinearIssueID = shipped.walkthroughLinearIssueID
-        for pin in shipped.pins where pin.linearIssueIdentifier != nil {
+        session.githubIssueNumber = shipped.githubIssueNumber
+        session.githubIssueURL = shipped.githubIssueURL
+        session.githubIssueRepo = shipped.githubIssueRepo
+        session.githubIncludesWalkthrough = shipped.githubIncludesWalkthrough
+        for pin in shipped.pins {
             guard let index = session.pins.firstIndex(where: { $0.id == pin.id }) else { continue }
+            if pin.githubIssueNumber != nil {
+                session.pins[index].githubIssueNumber = pin.githubIssueNumber
+                session.pins[index].githubIssueURL = pin.githubIssueURL
+                session.pins[index].githubIssueRepo = pin.githubIssueRepo
+                session.pins[index].githubIncludesWalkthrough = pin.githubIncludesWalkthrough
+            }
+            guard pin.linearIssueIdentifier != nil else { continue }
             session.pins[index].linearIssueIdentifier = pin.linearIssueIdentifier
             session.pins[index].linearIssueURL = pin.linearIssueURL
             session.pins[index].linearIssueID = pin.linearIssueID
@@ -1225,6 +1329,11 @@ private struct PinRail: View {
     @FocusState private var isFocused: Bool
     private static let walkthroughID = "walkthrough"
 
+    private static func issues(_ identifiers: [String?]) -> String? {
+        let identifiers = identifiers.compactMap(\.self)
+        return identifiers.isEmpty ? nil : identifiers.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
@@ -1253,7 +1362,9 @@ private struct PinRail: View {
                         WalkthroughRow(
                             hasVideo: model.session.videoPath != nil,
                             isSelected: model.selectedPinID == nil,
-                            issue: model.session.walkthroughIssueIdentifier
+                            issue: Self.issues([
+                                model.session.walkthroughIssueIdentifier, model.session.linked(to: .github).walkthroughIssueIdentifier,
+                            ])
                         ) {
                             model.selectedPinID = nil
                             isFocused = true
@@ -1264,6 +1375,7 @@ private struct PinRail: View {
                             PinRow(
                                 pin: pin,
                                 thumbnailURL: model.fileURL(pin.croppedImagePath ?? pin.annotatedImagePath),
+                                issue: Self.issues([pin.linearIssueIdentifier, pin.githubIssueNumber.map { "#\($0)" }]),
                                 isSelected: pin.id == model.selectedPinID,
                                 isIncluded: model.binding(pin.id, \.isSelectedForExport, default: true),
                                 onSelect: {
@@ -1331,6 +1443,7 @@ private struct WalkthroughRow: View {
 private struct PinRow: View {
     let pin: PinItem
     let thumbnailURL: URL?
+    let issue: String?
     let isSelected: Bool
     @Binding var isIncluded: Bool
     let onSelect: () -> Void
@@ -1356,7 +1469,7 @@ private struct PinRow: View {
                                 .font(.system(size: 12.5, weight: .medium))
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
-                            Text(pin.linearIssueIdentifier ?? pin.type.shortLabel)
+                            Text(issue ?? pin.type.shortLabel)
                                 .font(.system(size: 11))
                                 .foregroundStyle(NitTheme.inkSecondary)
                         }
@@ -1548,11 +1661,25 @@ private struct PinDetail: View {
                 .font(.system(size: 20, weight: .semibold))
                 .accessibilityLabel("Title")
 
-            if let identifier = pin.linearIssueIdentifier, let url = pin.linearIssueURL.flatMap(URL.init(string:)) {
-                HStack(spacing: 12) {
-                    LinearIssueLink(identifier: identifier, url: url)
-                    CopyIssueLinksButton(model: model, issues: [(identifier, url)])
-                }
+            if !isInBoth { issueLinks }
+        }
+    }
+
+    /// Links to two issues would leave no room for the title, so they move to the row below.
+    private var isInBoth: Bool { pin.linearIssueURL != nil && pin.githubIssueURL != nil }
+
+    @ViewBuilder
+    private var issueLinks: some View {
+        issueLinks(.linear, pin.linearIssueIdentifier, pin.linearIssueURL)
+        issueLinks(.github, pin.githubIssueNumber.map { "#\($0)" }, pin.githubIssueURL)
+    }
+
+    @ViewBuilder
+    private func issueLinks(_ tracker: IssueTracker, _ identifier: String?, _ url: String?) -> some View {
+        if let identifier, let url = url.flatMap(URL.init(string:)) {
+            HStack(spacing: 12) {
+                IssueLink(identifier: identifier, url: url, tracker: tracker)
+                CopyIssueLinksButton(model: model, issues: [(identifier, url)])
             }
         }
     }
@@ -1563,6 +1690,10 @@ private struct PinDetail: View {
                 TypeChip(type: type, isSelected: pin.type == type) {
                     model.chooseType(type, for: pin.id)
                 }
+            }
+            if isInBoth {
+                Spacer(minLength: 12)
+                HStack(spacing: 12) { issueLinks }
             }
         }
         // Lines the first label up with the title when it isn't selected.
@@ -1696,9 +1827,10 @@ private struct PinImageViewer: View {
     }
 }
 
-private struct LinearIssueLink: View {
+private struct IssueLink: View {
     let identifier: String
     let url: URL
+    let tracker: IssueTracker
 
     var body: some View {
         HoverReader { isHovered in
@@ -1713,7 +1845,7 @@ private struct LinearIssueLink: View {
             }
         }
         .fixedSize()
-        .help("Open \(identifier) in Linear")
+        .help("Open \(identifier) in \(tracker.name)")
     }
 }
 
@@ -1941,19 +2073,22 @@ private struct ReviewActionBar: View {
         VStack(alignment: .leading, spacing: 12) {
             if let message = model.errorMessage { InlineError(message: message) }
             if let notice = model.linearNotice { Note(notice) }
-            if !model.linearIssues.isEmpty {
+            let filed = IssueTracker.allCases.map { (tracker: $0, issues: model.issues(in: $0)) }.filter { !$0.issues.isEmpty }
+            if !filed.isEmpty {
                 HStack(spacing: 12) {
                     ScrollView(.horizontal) {
                         HStack(spacing: 12) {
-                            FieldLabel("In Linear")
-                            ForEach(model.linearIssues, id: \.identifier) {
-                                LinearIssueLink(identifier: $0.identifier, url: $0.url)
+                            ForEach(filed, id: \.tracker) { tracker, issues in
+                                FieldLabel("In \(tracker.name)")
+                                ForEach(issues, id: \.url) {
+                                    IssueLink(identifier: $0.identifier, url: $0.url, tracker: tracker)
+                                }
                             }
                         }
                     }
                     .scrollIndicators(.never)
                     // Outside the scroll view, so many issues never push it out of sight.
-                    CopyIssueLinksButton(model: model, issues: model.linearIssues)
+                    CopyIssueLinksButton(model: model, issues: filed.flatMap(\.issues))
                 }
             }
             HStack(spacing: 8) {
@@ -1963,8 +2098,8 @@ private struct ReviewActionBar: View {
                         .font(.system(size: 12.5))
                         .disabled(model.isShipping || model.isUpdatingLinear)
                         .help(model.session.exportsWalkthrough
-                            ? "Ship the walkthrough, its recording and every highlight as a single Linear issue"
-                            : "Ship the checked highlights as a single Linear issue")
+                            ? "Ship the walkthrough and every highlight as a single issue"
+                            : "Ship the checked highlights as a single issue")
                 }
                 Spacer(minLength: 12)
                 shipButton
@@ -1975,33 +2110,56 @@ private struct ReviewActionBar: View {
         .padding(.vertical, 12)
     }
 
-    private var shipButton: some View {
-        let count = model.unshippedSelection.count
-        return Button {
-            if model.canUpdateLinear { model.updateInLinear() } else { model.shipToLinear() }
-        } label: {
-            HStack(spacing: 8) {
-                if model.isShipping || model.isUpdatingLinear {
-                    ProgressView().controlSize(.small)
-                    Text(model.isShipping ? "Shipping…" : "Updating…")
-                } else if model.canUpdateLinear {
-                    Text(model.updateTitle).monospacedDigit()
-                } else {
-                    Text(count > 0 && count < model.session.pins.count ? "Ship \(count) to Linear" : "Ship to Linear")
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 34)
-        }
-        .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
-        .disabled(model.isShipping || model.isUpdatingLinear || !(model.canShip || model.canUpdateLinear))
-        .fixedSize()
-        .help(shipHelp)
+    private var isBusy: Bool { model.isShipping || model.isUpdatingLinear }
+
+    private func canSend(to tracker: IssueTracker) -> Bool { model.canShip(to: tracker) || model.canUpdate(in: tracker) }
+
+    private func send(to tracker: IssueTracker) {
+        if model.canUpdate(in: tracker) { model.updateIssues(in: tracker) } else { model.ship(to: tracker) }
     }
 
-    private var shipHelp: String {
-        if model.canShip { return "Create Linear issues" }
-        if model.canUpdateLinear { return "Rewrite what is already in Linear with what you see here" }
+    /// One button. With a choice of where to, it opens a menu, since two would crowd the smallest window.
+    @ViewBuilder
+    private var shipButton: some View {
+        if model.trackers.count == 1, let tracker = model.trackers.first {
+            Button { send(to: tracker) } label: { shipLabel(model.shipTitle(for: tracker)) }
+                .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
+                .disabled(isBusy || !canSend(to: tracker))
+                .fixedSize()
+                .help(shipHelp(for: tracker))
+        } else {
+            Menu {
+                ForEach(model.trackers, id: \.self) { tracker in
+                    Button(model.shipTitle(for: tracker)) { send(to: tracker) }.disabled(!canSend(to: tracker))
+                }
+            } label: {
+                shipLabel(model.trackers.contains(where: model.canShip) ? "Ship to…" : "Update…")
+            }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
+            .disabled(isBusy || !model.trackers.contains(where: canSend))
+            .fixedSize()
+            .help(model.trackers.contains(where: canSend) ? "Choose Linear or GitHub" : shipHelp(for: .linear))
+        }
+    }
+
+    private func shipLabel(_ title: String) -> some View {
+        HStack(spacing: 8) {
+            if isBusy {
+                ProgressView().controlSize(.small)
+                Text(model.isShipping ? "Shipping…" : "Updating…")
+            } else {
+                Text(title).monospacedDigit()
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+    }
+
+    private func shipHelp(for tracker: IssueTracker) -> String {
+        if model.canShip(to: tracker) { return "Create \(tracker.name) issues" }
+        if model.canUpdate(in: tracker) { return "Rewrite what is already in \(tracker.name) with what you see here" }
         if model.isTranscribing { return "Ready once what you said is transcribed" }
         return model.session.pins.isEmpty ? "There is nothing to ship" : "Check a highlight to ship it"
     }

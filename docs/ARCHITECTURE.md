@@ -51,6 +51,7 @@ Package.swift
 Sources/Nit/
   Core/                         # Wave 1 (Foundation & Contracts)
     Models.swift                # Codable Session, Pin, ActionEvent, KeyframeRef, TelemetryPlaceholder
+    IssueTracker.swift          # Linear or GitHub: one view of a session's links, so both follow the same rules
     PinpointMigration.swift     # One-time copy of API keys and Whisper models from ~/.pinpoint
     Protocols.swift             # ScreenCapturing, EventTracking, VoiceRecording, LinearShipping
     SessionStore.swift          # Actor-isolated disk storage, rolling keyframe pruning, JSON persistence
@@ -79,16 +80,17 @@ Sources/Nit/
     AnnotationCanvas.swift      # What has been drawn on one frozen screen
     SessionReviewView.swift     # End-session review window (walkthrough and highlights, annotated/crop viewer, export bar)
     WalkthroughView.swift       # Recording + editable timestamped transcript
-    SettingsView.swift          # AI Apps, Shortcuts, Voice & Capture, Linear
+    SettingsView.swift          # AI Apps, Shortcuts, Voice & Capture, Linear, GitHub
     OnboardingView.swift        # Welcome guide: how it works, permissions, AI apps. Opens itself only on a first launch
   Export/                       # Wave 2C (Agent Export, MCP, Linear & Packaging)
     MarkdownExporter.swift      # Clean Agent-Ready Markdown bundle (repro steps, URLs, absolute image paths)
     WalkthroughTimeline.swift   # Speech, navigation and highlights in order, for exports and Review
     MCPServer.swift             # Zero-daemon stdio JSON-RPC MCP server (`Nit --mcp`) + CLI (`--latest`, `--list`)
     LinearClient.swift          # Linear GraphQL client: fileUpload (multipart/PUT), team lookup, issueCreate/Update, commentCreate/Update
-    LinearTicket.swift          # What an issue says: clean description, technical first comment
+    GitHubClient.swift          # GitHub REST client: issues, comments, screenshots on the nit-assets branch
+    LinearTicket.swift          # What an issue says, in both: clean description, technical first comment
     CredentialsStore.swift      # API keys in ~/.nit/credentials.json (0600)
-    KeychainHelper.swift        # Finds a key: credentials.json, then the old Keychain item, then LINEAR_API_KEY for Linear
+    KeychainHelper.swift        # Finds a key: credentials.json, then the old Keychain item, then LINEAR_API_KEY for Linear. For GitHub: credentials.json, environment, gh
     AgentConnector.swift        # Connects AI apps: edits only the `nit` entry in their config, installs a skill
   App/                          # Wave 3 (Wiring)
     SessionController.swift     # @MainActor coordinator tying Capture + Store + HUD + Overlay + Export
@@ -165,3 +167,12 @@ scripts/
 - Idempotent retries: each hosted asset URL (`PinItem.uploadedAssetURLs`) and each created issue is persisted the moment it lands, so a failure partway never re-uploads screenshots or files duplicate issues.
 - Updates (`LinearClient.updateShippedIssues`): **Rewrite All** or **Rewrite** by hand, and **Update in Linear** in Review, rewrite the title, description and context comment of issues already filed, by the same rules as shipping. Unchecked highlights are never sent. The issue is found by Linear's own ID (`linearIssueID`; by identifier for older sessions) and left alone unless the key in its footer is this session's. The key is kept (an older HTML marker becomes the footer) and tells a group of one from a single highlight, and hosted files are reused. Only an issue filed with the walkthrough (`linearIncludesWalkthrough`; for older ones, going by what is in Linear) gets it again, so deleting a highlight never adds it. Edits made in Linear to those texts are replaced. Every context comment with the issue's exact marker is rewritten, and one that can't be is reported. **Rewrite All** updates only issues whose highlights were all rewritten. Editing, deleting or leaving cancels automatic updates, and **Update in Linear** ends every rewrite first. A failed update never undoes the rewrite.
 - Supports **1 issue per selected pin** (default) OR **1 grouped session issue**. A session without highlights ships as one walkthrough issue. Grouped and walkthrough issues include the timeline (in the comment) and upload `recording.mp4` as `video/mp4` up to 45 MB. `LinearClient.shipSession` enforces the export rules itself, and refuses a walkthrough with no words and no attachable video.
+
+### GitHub Issues
+- Same tickets, same rules: `QASession.linked(to: .github)` puts a session's GitHub links where the shipping rules look for Linear's, so `LinearTicket` and the rules for partial exports, grouping, updates and cancelling apply unchanged. `record(_:in:)` saves each step into the `github…` fields. Never save a linked session.
+- Token resolution order, off the main actor: `github_token` in `credentials.json` → `GITHUB_TOKEN`, then `GH_TOKEN` → `gh auth token`, run directly without a shell for at most 3 seconds. Nit never uses the Keychain for it.
+- `owner/repo` is checked (`GitHubRepository`) before it goes into any URL, also when it comes from a saved session, and is never repeated in an error. All requests go through `API.send`: it stops once cancelled, skips the HTTP cache, refuses redirects (a transferred issue has another number elsewhere) and redacts every error.
+- GitHub's API can't attach files. Screenshots of checked highlights go to the `nit-assets` branch through the Git Data API as `nit/<session>/<file>`: the first commit has no parents, later ones build on the branch, never by force, with one retry when someone else was faster (409 or 422). A branch of that name is only added to if its latest commit says `Nit: upload …` and holds nothing but `nit/`. Files are read without following links and must be PNG or JPEG by content. A saved address is reused only if it is exactly that file of that session. Recordings are never uploaded.
+- An issue is Nit's only if its last line is the exact footer. An update checks that, its number and its repository before the uploads and again right before writing. A retry looks through the issues since the session started and stops if two carry the footer. Only the context comment whose ID was saved is rewritten; without one, the only comment with the marker, by the issue's author.
+- Text rewritten with the whole session in mind goes into an issue only when every highlight is in that same repository.
+- Editing stops a ship or automatic update under way; unchecking or deleting a highlight, or deleting the session, also stops an update by hand. Closing Review doesn't stop a ship; `IssueWork`, which the controller owns, keeps it, so deleting the session or changing it in a reopened Review still stops it. Without a repository in Settings, nothing on GitHub is updated.

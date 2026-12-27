@@ -23,6 +23,9 @@ struct SessionEnvironment {
     }
     var polisher: any TicketPolishing = OnDeviceTicketStructurer()
     var linear: any LinearShipping = LinearClient()
+    var github = GitHubClient()
+    /// The login of GitHub's command line tool, for whoever saved no token.
+    var githubCLIToken: @Sendable () -> String? = GitHubCLI.token
     var whisper = WhisperModelManager.Backend.live
     var legacyKeychain = LegacyKeychain.login
     /// For speech and for writing. Nil reads the user's saved keys.
@@ -53,6 +56,7 @@ public final class SessionController: ObservableObject {
 
     private let store: SessionStore
     let settingsStore: SettingsStore
+    private let issueWork = IssueWork()
     private let environment: SessionEnvironment
     private let capturer = ScreenCapturer()
     private let tracker = EventTracker()
@@ -846,6 +850,7 @@ public final class SessionController: ObservableObject {
     /// session it shows are saved. If they can't be, the user may keep that one open instead.
     private func showReview(of id: String) async throws {
         if review.reveal(sessionID: id) { return }
+        let trackers = await configuredTrackers()
         guard await review.finishEditing() else { return }
         let wasTranscribing = try await isTranscriptPending(id)
         var session = try await store.loadSession(id: id)
@@ -863,6 +868,19 @@ public final class SessionController: ObservableObject {
             isTranscribing: transcribingSessionIDs.contains(id),
             notice: transcriptionNotices[id]
         )
+        review.model?.trackers = trackers
+    }
+
+    /// Where Review offers to ship. Linear, unless only GitHub is set up.
+    private func configuredTrackers() async -> [IssueTracker] {
+        guard GitHubRepository(settingsStore.load().githubRepo) != nil else { return [.linear] }
+        let linear = await Task.detached { [keys] in keys.linearAPIKeyStatus() }.value
+        return linear.source == .none ? [.github] : [.linear, .github]
+    }
+
+    private func refreshTrackers() {
+        guard review.model != nil else { return }
+        Task { review.model?.trackers = await configuredTrackers() }
     }
 
     /// Tidies a session that just ended while its review is already open, once everything said in it is there.
@@ -888,7 +906,7 @@ public final class SessionController: ObservableObject {
     }
 
     func reviewActions(for id: String) -> SessionReviewActions {
-        SessionReviewActions(
+        var actions = SessionReviewActions(
             onEditText: { [weak self] pinID in
                 guard let self, transcribingSessionIDs.contains(id) else { return }
                 editedWhileTranscribing[id, default: []].insert(pinID)
@@ -923,11 +941,19 @@ public final class SessionController: ObservableObject {
             onCopyText: { [weak self] in try self?.copyToClipboard($0, copyGeneration: $1) ?? false },
             onShipToLinear: { [weak self] reviewed, pinIDs, grouped in
                 guard let self else { throw CancellationError() }
-                return try await ship(pinIDs, of: id, reviewed: reviewed, grouped: grouped)
+                return try await ship(pinIDs, of: id, reviewed: reviewed, grouped: grouped, to: .linear)
             },
             onUpdateInLinear: { [weak self] in
                 guard let self else { throw CancellationError() }
-                return try await updateInLinear($1, of: id, reviewed: $0)
+                return try await updateIssues($1, of: id, reviewed: $0, in: .linear)
+            },
+            onShipToGitHub: { [weak self] reviewed, pinIDs, grouped in
+                guard let self else { throw CancellationError() }
+                return try await ship(pinIDs, of: id, reviewed: reviewed, grouped: grouped, to: .github)
+            },
+            onUpdateInGitHub: { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await updateIssues($1, of: id, reviewed: $0, in: .github)
             },
             onOpenFolder: { [store] in _ = NSWorkspace.shared.open(store.directory(for: id)) },
             // The window calls this after every saved edit or deletion, which keeps `bundle.md` and `latest.md`
@@ -938,6 +964,8 @@ public final class SessionController: ObservableObject {
                 await refreshRecentSessions()
             }
         )
+        actions.issueWork = issueWork
+        return actions
     }
 
     /// Outdates earlier copies before returning. The value is whether the brief reached the clipboard; false too when a
@@ -1024,10 +1052,8 @@ public final class SessionController: ObservableObject {
 
     public func deleteSession(_ id: String) {
         deletingSessionIDs.insert(id)
-        if let model = review.model, model.session.id == id {
-            model.cancelPolishing()
-            model.cancelLinearUpdates()
-        }
+        if let model = review.model, model.session.id == id { model.cancelPolishing() }
+        issueWork.cancel { $0.sessionID == id }
         cancelTranscription(of: id)
         attempt {
             defer { self.deletingSessionIDs.remove(id) }
@@ -1040,64 +1066,98 @@ public final class SessionController: ObservableObject {
     /// Every upload and every issue is saved the moment it lands, so a failure partway neither orphans uploads nor
     /// files duplicates on the next try.
     private func ship(
-        _ pinIDs: [PinItem.ID], of id: String, reviewed: QASession, grouped: Bool
+        _ pinIDs: [PinItem.ID], of id: String, reviewed: QASession, grouped: Bool, to tracker: IssueTracker
     ) async throws -> QASession {
         try await requireTranscript(of: id)
-        guard !isShipping else { throw NitError.linearRequestFailed("Pins are already being shipped.") }
-        isShipping = true
+        try beginShipping(to: tracker)
         defer { isShipping = false }
-        let apiKey = try await linearAPIKey()
+        let apiKey = try await apiKey(for: tracker)
+        try Task.checkCancellation()
+        guard !deletingSessionIDs.contains(id) else { throw CancellationError() }
         let settings = settingsStore.load()
 
         // Links and uploads come from disk rather than the window's copy, the words from what the user reviewed.
         let session = try await store.loadSession(id: id).asReviewed(reviewed)
-        let pending = LinearClient.unshipped(session, pinIDs: pinIDs)
-        // Without pins, Linear would file the walkthrough itself: right only if that was asked for, and only once.
-        guard !pending.pins.isEmpty || (pinIDs.isEmpty && session.canShipWalkthrough) else { return session }
+        let linked = session.linked(to: tracker)
+        let pending = LinearClient.unshipped(linked, pinIDs: pinIDs)
+        // Without pins, the walkthrough itself would be filed: right only if that was asked for, and only once.
+        guard !pending.pins.isEmpty || (pinIDs.isEmpty && linked.canShipWalkthrough) else { return session }
+        let save = { @Sendable [store] (event: LinearShipEvent) in
+            _ = try await store.updateSession(id) { $0.record(event, in: tracker) }
+        }
         do {
-            _ = try await environment.linear.shipSession(
-                pending,
-                directory: store.directory(for: id),
-                apiKey: apiKey,
-                teamKey: settings.linearTeamKey,
-                grouped: grouped,
-                defaultStateName: settings.linearDefaultStateName,
-                defaultLabelName: settings.linearDefaultLabelName
-            ) { [store] event in
-                _ = try await store.updateSession(id) { $0.record(event) }
+            switch tracker {
+            case .linear:
+                _ = try await environment.linear.shipSession(
+                    pending,
+                    directory: store.directory(for: id),
+                    apiKey: apiKey,
+                    teamKey: settings.linearTeamKey,
+                    grouped: grouped,
+                    defaultStateName: settings.linearDefaultStateName,
+                    defaultLabelName: settings.linearDefaultLabelName,
+                    onProgress: save
+                )
+            case .github:
+                _ = try await environment.github.shipSession(
+                    pending, directory: store.directory(for: id), token: apiKey, repo: settings.githubRepo,
+                    label: settings.githubLabel, grouped: grouped, onProgress: save
+                )
             }
         } catch {
             let partial = try? await store.finalizeSession(id: id, markdown: Self.markdown)
             if let partial, review.model?.session.id == id { review.model?.applyLinearLinks(from: partial) }
             throw error
         }
-        return try await store.finalizeSession(id: id, markdown: Self.markdown)
+        let shipped = try await store.finalizeSession(id: id, markdown: Self.markdown)
+        // Review may have been closed and opened again meanwhile.
+        if review.model?.session.id == id { review.model?.applyLinearLinks(from: shipped) }
+        return shipped
     }
 
-    private func linearAPIKey() async throws -> String {
-        // An old key in the Keychain can block on a prompt.
-        let resolved = await Task.detached { [keys] in keys.resolveLinearAPIKey() }.value
-        guard let apiKey = resolved.key else {
-            throw resolved == .denied ? NitError.linearAPIKeyDenied : NitError.linearAPIKeyMissing
+    private func beginShipping(to tracker: IssueTracker) throws {
+        let reason = "Pins are already being shipped."
+        guard !isShipping else { throw tracker == .linear ? NitError.linearRequestFailed(reason) : .githubRequestFailed(reason) }
+        isShipping = true
+    }
+
+    private func apiKey(for tracker: IssueTracker) async throws -> String {
+        // An old key in the Keychain can block on a prompt, and `gh` takes a moment.
+        let resolved = await Task.detached { [keys, cli = environment.githubCLIToken] in
+            tracker == .linear ? keys.resolveLinearAPIKey() : keys.resolveGitHubToken(cli: cli)
+        }.value
+        if let key = resolved.key { return key }
+        throw switch tracker {
+        case .linear: resolved == .denied ? NitError.linearAPIKeyDenied : .linearAPIKeyMissing
+        case .github: resolved == .denied ? NitError.githubTokenDenied : .githubNotConnected
         }
-        return apiKey
     }
 
     /// As for `ship`, links and uploads come from disk and the words from `reviewed`.
-    private func updateInLinear(
-        _ pinIDs: [PinItem.ID]?, of id: String, reviewed: QASession
+    private func updateIssues(
+        _ pinIDs: [PinItem.ID]?, of id: String, reviewed: QASession, in tracker: IssueTracker
     ) async throws -> [LinearIssueResult] {
         try await requireTranscript(of: id)
-        guard !isShipping else { throw NitError.linearRequestFailed("Pins are already being shipped.") }
-        isShipping = true
+        try beginShipping(to: tracker)
         defer { isShipping = false }
-        let apiKey = try await linearAPIKey()
+        let apiKey = try await apiKey(for: tracker)
+        // Without a repository in Settings, GitHub is off, whatever was filed there before.
+        if tracker == .github, settingsStore.load().githubRepo.allSatisfy(\.isWhitespace) { return [] }
         let session = try await store.loadSession(id: id).asReviewed(reviewed)
         guard !deletingSessionIDs.contains(id) else { throw CancellationError() }
-        return try await environment.linear.updateShippedIssues(
-            in: session, pinIDs: pinIDs, directory: store.directory(for: id), apiKey: apiKey
-        ) { [store] event in
-            _ = try await store.updateSession(id) { $0.record(event) }
+        let directory = store.directory(for: id)
+        let save = { @Sendable [store] (event: LinearShipEvent) in
+            _ = try await store.updateSession(id) { $0.record(event, in: tracker) }
+        }
+        return switch tracker {
+        case .linear:
+            try await environment.linear.updateShippedIssues(
+                in: session, pinIDs: pinIDs, directory: directory, apiKey: apiKey, onProgress: save
+            )
+        case .github:
+            try await environment.github.updateShippedIssues(
+                in: session, pinIDs: pinIDs, directory: directory, token: apiKey, onProgress: save
+            )
         }
     }
 
@@ -1143,14 +1203,22 @@ public final class SessionController: ObservableObject {
                     self?.isRecordingShortcut = isRecording
                     self?.applyHotKeys()
                 },
-                onSaveLinearKey: { [keys] key in
+                onSaveLinearKey: { [weak self, keys] key in
                     try await Task.detached { try keys.saveKey(key, account: KeychainHelper.linearAccount) }.value
+                    self?.refreshTrackers()
                 },
-                onClearLinearKey: { [keys] in
+                onClearLinearKey: { [weak self, keys] in
                     try await Task.detached { try keys.deleteKey(account: KeychainHelper.linearAccount) }.value
+                    self?.refreshTrackers()
                 },
                 onResolveKeyStatus: { [keys] in
                     await Task.detached { keys.linearAPIKeyStatus() }.value
+                },
+                onSaveGitHubToken: { [keys] token in
+                    try await Task.detached { try keys.forGitHub.saveKey(token, account: KeychainHelper.githubAccount) }.value
+                },
+                onResolveGitHubSource: { [keys, cli = environment.githubCLIToken] in
+                    await Task.detached { keys.resolveGitHubToken(cli: cli).source }.value
                 },
                 onSaveCloudKey: { [weak self] in try await self?.saveCloudKey($0, for: $1) },
                 onSpeechKeyReady: { [weak self] in self?.useSpeechServiceForWriting(keyAccount: $0) },
@@ -1161,6 +1229,7 @@ public final class SessionController: ObservableObject {
                 onPruneSessions: { [weak self] cutoff in
                     guard let self else { return 0 }
                     if let model = review.model, model.session.startedAt < cutoff { model.cancelPolishing() }
+                    issueWork.cancel { $0.startedAt < cutoff }
                     let count = try await store.pruneSessions(olderThan: cutoff, activeSessionID: liveSessionID)
                     await refreshRecentSessions()
                     return count
@@ -1200,7 +1269,12 @@ public final class SessionController: ObservableObject {
         settings.hasCompletedOnboarding = settings.hasCompletedOnboarding || settingsStore.load().hasCompletedOnboarding
         // Changed by Connect and Disconnect, which don't go through the window's copy either.
         settings.disconnectedAgentApps = settingsStore.load().disconnectedAgentApps
+        let isGitHubMoved = settings.githubRepo != settingsStore.load().githubRepo
         try settingsStore.save(settings)
+        if isGitHubMoved {
+            if settings.githubRepo.allSatisfy(\.isWhitespace) { issueWork.cancel { $0.kind == .automaticUpdate } }
+            refreshTrackers()
+        }
         if let model = review.model {
             let isAutomaticOver = automaticWriter(for: model.session.id, settings) == nil && model.cancelAutomaticSynthesis()
             // Stops what the user asked another service for, too.

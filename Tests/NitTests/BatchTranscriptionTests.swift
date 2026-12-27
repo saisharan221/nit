@@ -1037,6 +1037,7 @@ extension LiveSessionTests {
 final class StubbedServer: URLProtocol, @unchecked Sendable {
     struct Request: Sendable {
         let url: String
+        var method = ""
         let contentType: String
         var headers: [String: String] = [:]
         let body: Data
@@ -1072,10 +1073,16 @@ final class StubbedServer: URLProtocol, @unchecked Sendable {
         do {
             guard let answer, let url = request.url else { throw URLError(.badURL) }
             let (status, json) = try answer(Request(
-                url: url.absoluteString, contentType: request.value(forHTTPHeaderField: "Content-Type") ?? "",
+                url: url.absoluteString, method: request.httpMethod ?? "", contentType: request.value(forHTTPHeaderField: "Content-Type") ?? "",
                 headers: request.allHTTPHeaderFields ?? [:], body: body
             ))
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            // For a redirect, the answer is where to.
+            if 300..<400 ~= status, let target = URL(string: json) {
+                var redirected = request
+                redirected.url = target
+                client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(json.utf8))
             client?.urlProtocolDidFinishLoading(self)

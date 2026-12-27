@@ -5,7 +5,7 @@
 # Nit
 
 **Stop breaking flow to report bugs.**<br>
-Think out loud while using your product, sketch over what's off, and hand the entire walkthrough straight to your AI agent or Linear.
+Think out loud while using your product, sketch over what's off, and hand the entire walkthrough straight to your AI agent, Linear or GitHub Issues.
 
 [trynit.app](https://trynit.app)
 
@@ -17,7 +17,7 @@ When you actually use your own product, your eye catches five things in two minu
 
 Filing them the normal way kills your momentum: stop clicking, open DevTools, take a screenshot, type out what you were doing, upload a heavy video, repeat five times. Half the time, those details never even get reported — and when they do, your AI agent still has to guess what you meant.
 
-**Nit gets out of your way.** Hit `⌘⇧R`, use your app like a real user, talk naturally, sketch what you want changed, and hand the whole walkthrough to Claude, Codex, Cursor, Antigravity, VS Code, or Linear in one click.
+**Nit gets out of your way.** Hit `⌘⇧R`, use your app like a real user, talk naturally, sketch what you want changed, and hand the whole walkthrough to Claude, Codex, Cursor, Antigravity, VS Code, Linear, or GitHub Issues in one click.
 
 ```sh
 git clone https://github.com/saisharan221/nit.git && cd nit && ./scripts/install-local.sh
@@ -50,7 +50,7 @@ Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xc
 
 1. **Start** · `⌘⇧R` · Stay in user mode and think out loud. Nit quietly records your narration, clicks, URLs, and a lightweight screen video (`~3 MB/min`). Nothing is transcribed yet, so your Mac stays cool.
 2. **Sketch & point** · `⌘⇧P` · Screen freezes instantly without stopping your voice. Circle an element (`1`), box it (`2`), or draw an arrow (`3`), hit `Return` (or `Space`), and drop right back into your app.
-3. **Hand it off** · `⌘⇧E` · Review opens at once and your words are transcribed in one pass. Check your unified timeline — playable video, editable transcript, and anchored sketches — then let your AI pull it via MCP, copy the brief, or ship structured tickets straight to Linear.
+3. **Hand it off** · `⌘⇧E` · Review opens at once and your words are transcribed in one pass. Check your unified timeline — playable video, editable transcript, and anchored sketches — then let your AI pull it via MCP, copy the brief, or ship structured tickets straight to Linear or GitHub Issues.
 
 > You don't even have to sketch or pin anything — talking through a session produces a complete, timestamped walkthrough your AI can act on.
 
@@ -79,14 +79,16 @@ Your agent gets the full timestamped transcript, annotated Retina screenshots, p
   <img src="docs/images/settings-ai-apps.png" width="720" alt="Nit Settings showing AI Apps with real brand logos for Claude Desktop, Claude Code, Codex, Cursor, Antigravity and VS Code and one-click Connect buttons">
 </p>
 
-## Or ship structured tickets to Linear
+## Or ship structured tickets to Linear or GitHub Issues
 
 - **Clean to read, complete to act on:** the description keeps to what you saw, what you expected, the page link, and one annotated screenshot. The first comment adds the zoomed crop, click-by-click repro steps, and (with the optional [Web Bridge](#optional-web-bridge)) the exact React component, console errors, and failed API calls.
-- **Per-highlight or whole walkthrough:** file one issue per highlight, or group the entire session into one ticket with its full timeline and screen recording (up to 45 MB).
+- **Per-highlight or whole walkthrough:** file one issue per highlight, or group the entire session into one ticket with its full timeline and, in Linear, the screen recording (up to 45 MB).
 - **Safe to retry:** links every created issue back onto the highlight so shipping again never creates duplicates.
-- **Stays current:** rewrite a shipped highlight, or edit it and click **Update in Linear**, and the same issue and comment are updated in place.
+- **Stays current:** rewrite a shipped highlight, or edit it and click **Update**, and the same issue and comment are updated in place.
 
 Add your Linear key once in **Settings → Linear** (stored in `~/.nit/credentials.json`, readable only by you).
+
+For GitHub, enter `owner/repo` in **Settings → GitHub**. If you use the `gh` command line tool, you're already logged in; otherwise add a token with read and write access to Issues and Contents. Screenshots are committed to a separate `nit-assets` branch that shares no history with your code, and recordings stay on your Mac.
 
 ## Optional Web Bridge
 
@@ -133,7 +135,7 @@ nit --show <id>   # specific session as Markdown
 - **Your voice isn't kept:** The recording is deleted as soon as it is transcribed, or if that fails, you quit, or the app crashes (at the next launch).
 - **On-device rewrite:** On macOS 26 with Apple Intelligence, dictated highlights become clear tickets, and every session gets a short title, with Apple's local model. No API key, no download, nothing leaves your Mac.
 - **Optional cloud summaries:** Choose Anthropic, OpenAI or Groq under **Settings → Voice & Capture → Ticket summaries** to have the whole walkthrough written up at once, with a summary on top. OpenAI and Anthropic also look at your annotated screenshots, so "this button here" becomes the button's real name. They get redacted transcript text, page details, recent steps and up to 6 annotated screenshots; Groq gets no screenshots, and none of them get audio. Turn off **Include annotated screenshots** to send only text. Adding an OpenAI or Groq key for speech turns this on too; pick **Apple Intelligence** to stay offline. If the service fails, Apple's model takes over.
-- **No cloud backend:** Everything lives in `~/.nit/sessions/` until you choose to copy, pull via MCP, or ship to Linear.
+- **No cloud backend:** Everything lives in `~/.nit/sessions/` until you choose to copy, pull via MCP, or ship to Linear or GitHub.
 - **Automatic scrubbing:** Recognized tokens, keys, and OAuth redirect parameters are redacted from URLs and transcripts before saving. Raw keystrokes are never logged, and video/keyframes pause automatically during macOS Secure Input (password fields).
 - **You control what leaves your Mac:** Uncheck highlights or delete any line of your transcript in Review before exporting — removed speech is cleared from linked highlights too.
 
