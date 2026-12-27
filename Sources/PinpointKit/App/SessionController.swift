@@ -22,6 +22,10 @@ struct SessionEnvironment {
         MarkdownExporter.renderSession($0, sessionDirectory: $1)
     }
     var polisher: any TicketPolishing = OnDeviceTicketStructurer()
+    var whisper = WhisperModelManager.Backend.live
+    /// The Keychain can block on a prompt; call off the main actor.
+    var speechKey: @Sendable (CloudSpeechAPI) -> KeychainRead = { KeychainHelper.readKey(account: $0.keyAccount) }
+    var speechSession = CloudSpeechClient.ephemeralSession
 }
 
 /// Runs a QA session end to end. Everything the user can do from a hotkey, the HUD, the menubar or a window goes
@@ -36,6 +40,8 @@ public final class SessionController: ObservableObject {
     @Published public private(set) var liveSession: LiveSessionStatus?
     /// Finished sessions, newest first.
     @Published public private(set) var recentSessions: [SessionSummary] = []
+    /// Finished sessions whose narration is still being read. What they export would be incomplete.
+    @Published public private(set) var transcribingSessionIDs: Set<String> = []
     @Published public private(set) var errorMessage: String?
     /// The user's shortcuts, for showing next to what they do.
     @Published public private(set) var shortcuts: HotKeyBindings
@@ -49,9 +55,9 @@ public final class SessionController: ObservableObject {
     private let tracker = EventTracker()
     private let webBridge = TelemetryBridge()
     private let hotKeys = HotKeyManager()
-    private let whisperModel: WhisperModelManager
-    let voice: VoiceTranscriber
-    private let overlay: PinOverlayController<VoiceTranscriber>
+    let whisperModel: WhisperModelManager
+    let voice = SessionAudioRecorder()
+    private let overlay: PinOverlayController<SessionAudioRecorder>
     let review = SessionReviewWindowController()
     private let settingsWindow = SettingsWindowController()
     private let onboardingWindow = OnboardingWindowController()
@@ -83,12 +89,14 @@ public final class SessionController: ObservableObject {
     private var lastSnippetEnd = Date.distantPast
     /// Turning the microphone on for the session, which can sit behind a permission prompt.
     private var narrationStart: Task<Void, Never>?
-    /// Speech still being written to the session, in the order it was heard.
-    private var transcriptWrites: Task<Void, Never>?
-    /// Everything written to the transcript, and the stretch of time each pin took its words from, with those words.
-    /// Together they say which segments a pin quotes, whichever of the two is written first.
-    private var passages: [(id: TranscriptSegment.ID, passage: SpokenPassage)] = []
-    private var narratedPins: [(id: PinItem.ID, window: NarrationWindow, quote: String)] = []
+    /// The stretch of time each pin of the live session takes its words from.
+    private var narrationWindows: [PinItem.ID: NarrationWindow] = [:]
+    /// One per session in `transcribingSessionIDs`. They run one after the other.
+    private var transcriptions: [String: Task<Void, Never>] = [:]
+    private var lastTranscription: Task<Void, Never>?
+    /// Highlights the user has written in while their session is being transcribed.
+    private var editedWhileTranscribing: [String: Set<PinItem.ID>] = [:]
+    private var transcriptionNotices: [String: String] = [:]
     /// Done once the recorder is running, or has given up or been torn down.
     private var videoStart: Task<Void, Never>?
     private(set) var recording: (any SessionVideoRecording)?
@@ -97,6 +105,8 @@ public final class SessionController: ObservableObject {
     private var isShipping = false
     /// Bumped by every copy request. Only the newest may write the clipboard, however long older ones take to render.
     private var copyGeneration = 0
+    /// How long quitting waits for a session that is still being transcribed.
+    var quitPatience: Duration = .seconds(20)
     /// Hotkeys that apply right now: only the start shortcut while idle, so the rest stay free for other apps.
     private(set) var activeHotKeys: Set<HotKeyAction> = [.toggleSession]
     /// Hotkeys are off meanwhile, so pressing a current shortcut records it instead of running it.
@@ -116,10 +126,14 @@ public final class SessionController: ObservableObject {
         whisperModel = WhisperModelManager(
             variant: settings.whisperModel,
             baseURL: store.baseURL,
-            removedByUser: settings.whisperModelRemoved
+            removedByUser: settings.whisperModelRemoved,
+            backend: environment.whisper
         )
-        voice = VoiceTranscriber(localModel: whisperModel)
         overlay = PinOverlayController(voice: voice)
+        whisperModel.isNeeded = { [weak self] in
+            guard let self else { return false }
+            return liveSession != nil || !transcribingSessionIDs.isEmpty
+        }
     }
 
     // MARK: App lifecycle
@@ -146,14 +160,14 @@ public final class SessionController: ObservableObject {
         }
         hud.levelMeter = voice.levelMeter
         hud.shortcuts = shortcuts
-        // Loaded ahead of the first dictation, at low priority, if it's already on disk.
-        whisperModel.prepare()
+        preloadWhisper()
         voice.$isRecording.sink { [weak self] isRecording in
             guard let self else { return }
+            if isRecording { fetchWhisperIfNeeded() }
             hud.isVoiceActive = isRecording && voice.isContinuous
         }.store(in: &subscriptions)
         voice.$errorMessage.compactMap(\.self).sink { [weak self] message in
-            // The overlay shows its own dictation errors.
+            // The overlay shows its own microphone errors.
             guard let self, !overlay.isPresented else { return }
             hud.showMessage(message)
         }.store(in: &subscriptions)
@@ -175,6 +189,17 @@ public final class SessionController: ObservableObject {
         }
     }
 
+    /// At low priority, so ending the first session has no cold start. A cloud service needs no model in memory.
+    func preloadWhisper() {
+        if settingsStore.load().transcriptionProvider == .local { whisperModel.prepare() }
+    }
+
+    /// The first session ever fetches the model while it is still being recorded.
+    private func fetchWhisperIfNeeded() {
+        guard settingsStore.load().transcriptionProvider == .local, !whisperModel.isDownloaded else { return }
+        whisperModel.downloadIfWanted()
+    }
+
     /// Finishes whatever is in progress. A pin still being drawn is dropped; finished ones are kept. Returns false when
     /// the user would rather stay than lose edits that couldn't be saved.
     @discardableResult
@@ -189,13 +214,19 @@ public final class SessionController: ObservableObject {
             isQuitting = false
             return false
         }
+        await finishTranscriptions()
+        // Typed while the last words were being read.
+        guard await review.finishEditing() else {
+            isQuitting = false
+            return false
+        }
         hotKeys.unregisterAll()
         return true
     }
 
     /// Nothing that happens from this moment on is seen, heard or recorded. What was taken in before is still saved.
     /// Only the first call counts.
-    private func cutOffCapture() {
+    func cutOffCapture() {
         guard liveSession != nil, captureEnd == nil else { return }
         captureEnd = Date()
         recording?.beginCutoff()
@@ -218,9 +249,12 @@ public final class SessionController: ObservableObject {
 
     /// Finalizes sessions a crash or force-quit left open, so what they captured can still be reviewed and shipped.
     func recoverInterruptedSessions() async {
+        // The user's voice never outlives a crash, even if what they said is lost with it.
+        let silenced = await store.discardLeftoverAudio(except: transcribingSessionIDs.union([liveSessionID].compactMap(\.self)))
         for summary in await store.listSessions(limit: Self.recentSessionLimit) where summary.id != liveSessionID {
             guard summary.endedAt == nil else {
                 try? await store.discardStagedVideo(sessionID: summary.id)
+                if silenced.contains(summary.id) { _ = try? await store.finalizeSession(id: summary.id, markdown: Self.markdown) }
                 continue
             }
             guard let session = try? await store.recoverVideo(sessionID: summary.id),
@@ -276,7 +310,7 @@ public final class SessionController: ObservableObject {
             let settings = settingsStore.load()
             applyWebBridge(settings)
             registerHotKeys(Set(HotKeyAction.allCases))
-            voice.onSpeech = { [weak self] in self?.record($0, sessionID: session.id, startedAt: session.startedAt) }
+            voice.beginSession { [store] in store.audioClipURL($0, sessionID: session.id) }
             if settings.autoNarrateOnStart { startNarration() }
             if settings.recordSessionVideo { startVideo(sessionID: session.id, startedAt: session.startedAt) }
             // The first capture is several times slower than the rest, so get it over with before the first pin.
@@ -306,7 +340,7 @@ public final class SessionController: ObservableObject {
     }
 
     /// Joins a finalization already under way instead of returning before it is saved.
-    private func finishSession() async {
+    func finishSession() async {
         await finalization.run { [weak self] in await self?.finalize() }
     }
 
@@ -317,13 +351,10 @@ public final class SessionController: ObservableObject {
         // A pin still being captured is dropped; a finished one is waited for.
         invalidatePinFlows()
         async let hasVideo = finishVideo()
-        // The last sentence before End still counts, for the transcript and for the pin it belongs to.
-        await voice.finishRecording()
+        let clips = voice.endSession()
         await pinSaves?.value
-        await transcriptWrites?.value
-        await linkNarration(sessionID: id)
-        await finishNarration(sessionID: id)
         let isRecorded = await hasVideo
+        let windows = narrationWindows
         stopCapturing()
         let events = tracker.sessionEvents().filter { $0.timestamp <= endedAt }
         do {
@@ -333,10 +364,12 @@ public final class SessionController: ObservableObject {
                 try await store.discardStagedVideo(sessionID: id)
             }
             try await store.updateSession(id) { $0.recentEvents = events }
-            try await store.finalizeSession(id: id, endedAt: endedAt, markdown: Self.markdown)
+            let session = try await store.finalizeSession(id: id, endedAt: endedAt, markdown: Self.markdown)
             finalizedSessionID = id
+            if !clips.isEmpty { startTranscribing(clips, of: session, windows: windows) }
             await refreshRecentSessions()
         } catch {
+            store.discardTemporaryAudio(sessionID: id)
             report(error)
         }
     }
@@ -345,13 +378,12 @@ public final class SessionController: ObservableObject {
     private func stopCapturing() {
         cutOffCapture()
         sessionGeneration += 1
-        voice.onSpeech = nil
-        voice.discardTranscript()
-        passages = []
-        narratedPins = []
+        _ = voice.endSession()
+        narrationWindows = [:]
         liveSession = nil
         liveSessionID = nil
         captureEnd = nil
+        whisperModel.unloadWhenIdle()
     }
 
     // MARK: Narration
@@ -384,54 +416,81 @@ public final class SessionController: ObservableObject {
         voice.stop()
     }
 
-    private func record(_ passage: SpokenPassage, sessionID: String, startedAt: Date) {
-        let segment = TranscriptSegment(
-            offsetSeconds: max(0, passage.startedAt.timeIntervalSince(startedAt)),
-            text: passage.text
-        )
-        transcriptWrites = Task { [store, previous = transcriptWrites] in
+    // MARK: Transcription
+
+    private func startTranscribing(_ clips: [AudioClip], of session: QASession, windows: [PinItem.ID: NarrationWindow]) {
+        let id = session.id
+        transcribingSessionIDs.insert(id)
+        let task = Task { [previous = lastTranscription] in
             await previous?.value
-            do { try await store.addTranscriptSegment(segment, sessionID: sessionID) } catch { return report(error) }
-            guard liveSessionID == sessionID else { return }
-            passages.append((segment.id, passage))
-            await linkNarration(sessionID: sessionID)
+            await transcribe(clips, of: session, windows: windows)
+            transcriptions[id] = nil
+            editedWhileTranscribing[id] = nil
+            transcribingSessionIDs.remove(id)
+            if let model = review.model, model.session.id == id {
+                model.showTranscription(isRunning: false, notice: transcriptionNotices[id])
+            }
+            whisperModel.unloadWhenIdle()
+            polishReview(of: id)
+        }
+        transcriptions[id] = task
+        lastTranscription = task
+    }
+
+    /// The recordings are gone before the bundle is written, however this ends.
+    private func transcribe(_ clips: [AudioClip], of session: QASession, windows: [PinItem.ID: NarrationWindow]) async {
+        do {
+            if let outcome = try? await hear(clips, sessionID: session.id) {
+                transcriptionNotices[session.id] = outcome.notice
+                let transcript = SessionTranscript(outcome.passages, startedAt: session.startedAt, windows: windows)
+                try await save(transcript, sessionID: session.id)
+            } else {
+                transcriptionNotices[session.id] = "Transcribing was stopped, so what you said is missing."
+            }
+            try await store.finalizeSession(id: session.id, markdown: Self.markdown)
+            await refreshRecentSessions()
+        } catch {
+            transcriptionNotices[session.id] = "What you said couldn’t be saved. \(error.localizedDescription)"
         }
     }
 
-    /// Lets a later edit of the transcript reach the pins that quote it.
-    private func linkNarration(sessionID: String) async {
-        let sources = narratedPins.map { pin in
-            let quoted = passages.filter { $0.passage.heard.contains { $0 > pin.window.start && $0 <= pin.window.end } }
-            return (pin.id, quoted.map(\.id))
-        }
-        do {
-            try await store.linkNarration(Dictionary(uniqueKeysWithValues: sources), sessionID: sessionID)
-        } catch {
-            report(error)
-        }
+    private func hear(_ clips: [AudioClip], sessionID: String) async throws -> SessionTranscriber.Outcome {
+        defer { store.discardTemporaryAudio(sessionID: sessionID) }
+        return try await SessionTranscriber(
+            provider: settingsStore.load().transcriptionProvider,
+            models: whisperModel,
+            speechKey: environment.speechKey,
+            urlSession: environment.speechSession
+        ).transcribe(clips)
     }
 
-    /// Completes the pins that were done in the middle of a sentence, now that the rest of it has been read. Leaves alone
-    /// what the user has edited since.
-    private func finishNarration(sessionID: String) async {
-        do {
-            let freezes = try await store.loadSession(id: sessionID).pins.map(\.createdAt)
-            let finished = NarrationFinisher.finish(narratedPins.map(\.window), passages: passages.map(\.passage), freezes: freezes)
-            let changes = zip(narratedPins, finished).compactMap { pin, finished in
-                finished.map { (id: pin.id, quote: pin.quote, narration: $0.narration, sources: $0.sources.map { passages[$0].id }) }
-            }
-            guard !changes.isEmpty else { return }
-            try await store.updateSession(sessionID) { session in
-                for change in changes {
-                    guard let index = session.pins.firstIndex(where: { $0.id == change.id }),
-                          session.pins[index].rawVoiceTranscript == change.quote
-                    else { continue }
-                    session.pins[index].requote(change.narration, from: change.sources)
-                }
-            }
-        } catch {
-            report(error)
+    /// Goes through the open review, if there is one, so an edit saved there earlier can't land on top of this.
+    private func save(_ transcript: SessionTranscript, sessionID: String) async throws {
+        let edited = { @MainActor @Sendable [self] in editedWhileTranscribing[sessionID] ?? [] }
+        let write = { @MainActor @Sendable [store] in
+            let edited = edited()
+            _ = try await store.updateSession(sessionID) { $0.take(transcript, except: edited) }
         }
+        let model = review.model.flatMap { $0.session.id == sessionID ? $0 : nil }
+        if let model { try await model.take(transcript, except: edited, saving: write) } else { try await write() }
+        // Opened while this was being written.
+        if let current = review.model, current !== model, current.session.id == sessionID { current.show(transcript, except: edited()) }
+    }
+
+    /// Before quitting. What isn't read in time is given up rather than left on disk.
+    private func finishTranscriptions() async {
+        guard let lastTranscription, !transcriptions.isEmpty else { return }
+        await lastTranscription.value(within: quitPatience)
+        for id in transcriptions.keys { cancelTranscription(of: id) }
+        await lastTranscription.value(within: .seconds(2))
+        // A last compressed copy may have been written since.
+        for id in transcribingSessionIDs { store.discardTemporaryAudio(sessionID: id) }
+    }
+
+    private func cancelTranscription(of id: String) {
+        guard let task = transcriptions[id] else { return }
+        task.cancel()
+        store.discardTemporaryAudio(sessionID: id)
     }
 
     // MARK: Video
@@ -517,7 +576,7 @@ public final class SessionController: ObservableObject {
             let isQuickPin = liveSession == nil
             guard await beginSession(capturingWarmup: false), let id = liveSessionID else { return }
             // The first ever narration asks for the microphone, which the frozen screen would cover.
-            if MicrophoneAccess.promptPending(for: voice) { await narrationStart?.value }
+            if MicrophoneAccess.promptPending() { await narrationStart?.value }
             let generation = sessionGeneration
             var isDone = false
             do {
@@ -555,11 +614,16 @@ public final class SessionController: ObservableObject {
               let startedAt = liveSession?.startedAt
         else { return false }
 
-        guard let snap = await present(capturedImage, on: screen) else {
+        guard let draft = await present(capturedImage, on: screen) else {
             capturedImage = nil
             return false
         }
-        var draft = snap.draft
+        // Apart from the rest of that sentence, anything said from now on belongs to the next pin.
+        let doneAt = Date()
+        let window = NarrationWindow(
+            start: max(pinTime.addingTimeInterval(-Self.narrationLeadIn), lastSnippetEnd), pinnedAt: pinTime, end: doneAt
+        )
+        lastSnippetEnd = doneAt
         let rendering = Task.detached(priority: .userInitiated) { [capturedImage, capturer, draft] in
             try capturedImage.map {
                 try capturer.renderPinAssets(
@@ -576,7 +640,6 @@ public final class SessionController: ObservableObject {
 
         pinSaves = Task { [previous = pinSaves] in
             await previous?.value
-            let narrated = await narrate(&draft, pinnedAt: pinTime, until: snap)
             let (appName, windowTitle, url) = await context.value
             let pin = Self.makePin(
                 from: draft,
@@ -601,10 +664,7 @@ public final class SessionController: ObservableObject {
                 changePinCount(by: -1)
                 return report(error)
             }
-            if let narrated, let quote = pin.rawVoiceTranscript {
-                narratedPins.append((pin.id, narrated, quote))
-                await linkNarration(sessionID: sessionID)
-            }
+            narrationWindows[pin.id] = window
             tracker.record(.pin, appName: appName, windowTitle: windowTitle, url: url, at: pinTime)
             errorMessage = nil
             if case .failure(let error) = assets { report(error) }
@@ -618,23 +678,10 @@ public final class SessionController: ObservableObject {
         hud.updatePinCount(count + change)
     }
 
-    /// A finished drawing, and the moment it was finished: apart from the rest of that sentence, anything said later
-    /// belongs to the next pin, however long this one takes to save.
-    private struct Snap {
-        let draft: PinDraft
-        let doneAt: Date
-        /// Reading the words said up to `doneAt`.
-        let speech: Task<Void, Never>
-    }
-
     /// Nil when cancelled. Narration keeps running underneath; without it, the overlay can listen on its own.
-    private func present(_ image: CGImage?, on screen: NSScreen) async -> Snap? {
+    private func present(_ image: CGImage?, on screen: NSScreen) async -> PinDraft? {
         guard let image else { return nil }
-        let finish = { [voice] (draft: PinDraft) in
-            let doneAt = Date()
-            return Snap(draft: draft, doneAt: doneAt, speech: voice.settleSpeech(at: doneAt))
-        }
-        if let annotate = environment.annotate { return await annotate(image).map(finish) }
+        if let annotate = environment.annotate { return await annotate(image) }
         return await withCheckedContinuation { continuation in
             overlay.present(
                 image: image,
@@ -642,29 +689,10 @@ public final class SessionController: ObservableObject {
                 listensImmediately: listensWhilePinning,
                 resumesNarration: settingsStore.load().autoNarrateOnStart,
                 onMute: { [weak self] in self?.userMutedInSession = $0 },
-                onSubmit: { continuation.resume(returning: finish($0)) },
+                onSubmit: { continuation.resume(returning: $0) },
                 onCancel: { continuation.resume(returning: nil) }
             )
         }
-    }
-
-    /// Fills in what was said from a little before the freeze until Done, minus what an earlier pin already has.
-    /// Returns when that was, or nil if nothing was said.
-    private func narrate(
-        _ draft: inout PinDraft, pinnedAt pinTime: Date, until snap: Snap
-    ) async -> NarrationWindow? {
-        await snap.speech.value
-        let start = max(pinTime.addingTimeInterval(-Self.narrationLeadIn), lastSnippetEnd)
-        lastSnippetEnd = snap.doneAt
-        let narration = PinNarration(
-            before: SecretRedactor.redact(voice.transcript(from: start, to: pinTime)),
-            during: SecretRedactor.redact(voice.transcript(from: max(start, pinTime), to: snap.doneAt))
-        )
-        guard !narration.text.isEmpty else { return nil }
-        draft.note = narration.text
-        draft.rawVoiceTranscript = narration.text
-        draft.titleSource = narration.titleSource
-        return NarrationWindow(start: start, pinnedAt: pinTime, end: snap.doneAt)
     }
 
     nonisolated static func makePin(
@@ -677,7 +705,7 @@ public final class SessionController: ObservableObject {
         reproSteps: [ActionEvent],
         telemetry: PinTelemetry = PinTelemetry()
     ) -> PinItem {
-        var pin = PinItem(
+        PinItem(
             createdAt: createdAt,
             note: draft.note,
             appName: appName,
@@ -687,17 +715,11 @@ public final class SessionController: ObservableObject {
             sketchStrokes: draft.sketchStrokes,
             arrows: draft.arrows,
             sessionOffsetSeconds: sessionOffsetSeconds,
-            rawVoiceTranscript: draft.rawVoiceTranscript,
             reproSteps: reproSteps,
             consoleErrors: telemetry.consoleErrors,
             failedRequests: telemetry.failedRequests,
             componentHint: telemetry.componentHint
         )
-        if draft.rawVoiceTranscript != nil {
-            pin.isAutoGeneratedTitle = true
-            pin.takeSpeech(draft.note, titleSource: draft.titleSource)
-        }
-        return pin
     }
 
     private func discardSession(_ id: String) async {
@@ -706,8 +728,9 @@ public final class SessionController: ObservableObject {
         recording?.discard()
         recording = nil
         _ = await finishVideo()
-        await transcriptWrites?.value
         await keyframeTask?.value
+        // Even if the rest of the folder can't be deleted.
+        store.discardTemporaryAudio(sessionID: id)
         do { try await store.deleteSession(id: id) } catch { report(error) }
     }
 
@@ -722,7 +745,9 @@ public final class SessionController: ObservableObject {
     private func showReview(of id: String) async throws {
         if review.reveal(sessionID: id) { return }
         guard await review.finishEditing() else { return }
-        let session = try await store.loadSession(id: id)
+        let wasTranscribing = transcribingSessionIDs.contains(id)
+        var session = try await store.loadSession(id: id)
+        if wasTranscribing, !transcribingSessionIDs.contains(id) { session = try await store.loadSession(id: id) }
         review.show(
             session: session,
             directory: store.directory(for: id),
@@ -730,19 +755,26 @@ public final class SessionController: ObservableObject {
             groupIssues: settingsStore.load().groupLinearIssues,
             pinShortcut: shortcuts.pinIssue.displayString,
             actions: reviewActions(for: id),
-            polisher: environment.polisher
+            polisher: environment.polisher,
+            isTranscribing: transcribingSessionIDs.contains(id),
+            notice: transcriptionNotices[id]
         )
     }
 
-    /// Tidies a session that just ended while its review is already open.
+    /// Tidies a session that just ended while its review is already open, once everything said in it is there.
     func polishReview(of id: String) {
-        guard !isQuitting, settingsStore.load().structureTicketsOnDevice, let model = review.model, model.session.id == id
+        guard !isQuitting, !transcribingSessionIDs.contains(id), settingsStore.load().structureTicketsOnDevice,
+              let model = review.model, model.session.id == id
         else { return }
         model.polishSpokenHighlights()
     }
 
     func reviewActions(for id: String) -> SessionReviewActions {
         SessionReviewActions(
+            onEditText: { [weak self] pinID in
+                guard let self, transcribingSessionIDs.contains(id) else { return }
+                editedWhileTranscribing[id, default: []].insert(pinID)
+            },
             onUpdatePin: { [store] in try await store.updatePin($0, sessionID: id) },
             onDeletePin: { [store] in try await store.removePin(id: $0, sessionID: id) },
             onUpdateTranscript: { [store] segments in
@@ -814,6 +846,7 @@ public final class SessionController: ObservableObject {
     private func writeBrief(
         of id: String, reviewed: QASession? = nil, copyGeneration: Int
     ) async throws -> Bool {
+        try requireTranscript(of: id)
         let stored = try await store.loadSession(id: id)
         let session = reviewed.map(stored.asReviewed) ?? stored
         guard session.pins.isEmpty || session.hasExportableContent else {
@@ -827,12 +860,19 @@ public final class SessionController: ObservableObject {
     private func writePin(
         _ pinID: PinItem.ID, of id: String, reviewed: QASession, copyGeneration: Int
     ) async throws -> Bool {
+        try requireTranscript(of: id)
         let session = try await store.loadSession(id: id).asReviewed(reviewed)
         guard let pin = session.pins.first(where: { $0.id == pinID }) else {
             throw PinpointError.storageFailed("this pin no longer exists.")
         }
         let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: store.directory(for: id)) + "\n"
         return try copyToClipboard(markdown, copyGeneration: copyGeneration)
+    }
+
+    /// Nothing leaves Pinpoint with half of what was said missing.
+    private func requireTranscript(of id: String) throws {
+        guard transcribingSessionIDs.contains(id) else { return }
+        throw PinpointError.nothingToExport("What you said is still being transcribed. Try again in a moment.")
     }
 
     /// Returns false, leaving the clipboard alone, when a newer copy was requested meanwhile.
@@ -846,6 +886,7 @@ public final class SessionController: ObservableObject {
     }
 
     public func deleteSession(_ id: String) {
+        cancelTranscription(of: id)
         attempt {
             try await self.store.deleteSession(id: id)
             if self.review.model?.session.id == id { self.review.close() }
@@ -858,6 +899,7 @@ public final class SessionController: ObservableObject {
     private func ship(
         _ pinIDs: [PinItem.ID], of id: String, reviewed: QASession, grouped: Bool
     ) async throws -> QASession {
+        try requireTranscript(of: id)
         guard !isShipping else { throw PinpointError.linearRequestFailed("Pins are already being shipped.") }
         isShipping = true
         defer { isShipping = false }
@@ -939,7 +981,13 @@ public final class SessionController: ObservableObject {
                     try await Task.detached { try KeychainHelper.deleteLinearAPIKey() }.value
                 },
                 onResolveKeyStatus: {
-                    await Task.detached { LinearKeyStatus(KeychainHelper.resolveLinearAPIKey()) }.value
+                    await Task.detached { APIKeyStatus(KeychainHelper.resolveLinearAPIKey()) }.value
+                },
+                onSaveSpeechKey: { key, api in
+                    try await Task.detached { try KeychainHelper.saveKey(key, account: api.keyAccount) }.value
+                },
+                onResolveSpeechKeyStatus: { [read = environment.speechKey] api in
+                    await Task.detached { APIKeyStatus(read(api)) }.value
                 },
                 onMeasureDiskUsage: { [store] in await store.totalDiskUsage() },
                 onPruneSessions: { [weak self] cutoff in
@@ -968,6 +1016,7 @@ public final class SessionController: ObservableObject {
         settings.hasCompletedOnboarding = settings.hasCompletedOnboarding || settingsStore.load().hasCompletedOnboarding
         try settingsStore.save(settings)
         whisperModel.select(settings.whisperModel)
+        if settings.transcriptionProvider != .local { whisperModel.unload() }
         Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
         applyWebBridge(settings)
         guard refused.isEmpty else { throw PinpointError.shortcutsTaken(refused) }

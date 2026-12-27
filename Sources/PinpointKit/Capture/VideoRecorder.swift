@@ -12,11 +12,11 @@ protocol SessionVideoRecording: Sendable {
     func discard()
 }
 
-/// Small enough to leave on: about 4 MB a minute, encoded by the Mac's media engine.
+/// Small enough to leave on: about 3 MB a minute, encoded by the Mac's media engine.
 enum VideoFormat {
     static let maxWidth = 1440
-    static let framesPerSecond: Int32 = 15
-    static let averageBitRate = 500_000
+    static let framesPerSecond: Int32 = 10
+    static let averageBitRate = 380_000
 
     /// Never upscaled. HEVC needs an even width and height.
     static func size(for native: CGSize) -> (width: Int, height: Int) {
@@ -52,7 +52,7 @@ enum VideoFormat {
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         configuration.colorSpaceName = CGColorSpace.sRGB
         configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        configuration.queueDepth = 4
+        configuration.queueDepth = 2
         configuration.showsCursor = true
         // The microphone belongs to dictation, and nothing else is recorded.
         configuration.capturesAudio = false
@@ -83,7 +83,7 @@ final class SecureInputTimeline: @unchecked Sendable {
     /// Added on both sides of every interval.
     static let padding = CMTime(value: 250, timescale: 1000)
     /// Well under `padding`, since macOS doesn't announce changes.
-    private static let sampleInterval: DispatchTimeInterval = .milliseconds(100)
+    static let sampleInterval: DispatchTimeInterval = .milliseconds(200)
 
     private let isOn: @Sendable () -> Bool
     private let now: @Sendable () -> CMTime

@@ -23,34 +23,6 @@ private func waitUntil(_ condition: @MainActor () async -> Bool) async {
 
 // MARK: - Fakes
 
-/// Hears the next line of a script every time it is asked.
-private final class ScriptedDecoder: WhisperTranscribing, @unchecked Sendable {
-    private let lock = NSLock()
-    private var lines: [String]
-    private var lengths: [Int] = []
-    private let delay: Duration
-
-    init(_ lines: [String], delay: Duration = .zero) {
-        self.lines = lines
-        self.delay = delay
-    }
-
-    /// How much audio each read got.
-    var sampleCounts: [Int] { lock.withLock { lengths } }
-
-    func transcribe(_ samples: [Float], isCurrent: @escaping @Sendable () -> Bool) async -> WhisperDecode? {
-        let line = lock.withLock {
-            lengths.append(samples.count)
-            return lines.isEmpty ? "" : lines.removeFirst()
-        }
-        if delay > .zero { try? await Task.sleep(for: delay) }
-        return WhisperDecode(segments: [.init(start: 0, text: line)])
-    }
-}
-
-private let speech = (0..<AudioBufferStore.sampleRate).map { 0.2 * sin(Float($0) * 0.09) }
-private let pause = [Float](repeating: 0, count: AudioBufferStore.sampleRate * 3 / 2)
-
 /// Counts what a recorder is told to do.
 private final class FakeRecording: SessionVideoRecording, @unchecked Sendable {
     private let lock = NSLock()
@@ -94,147 +66,6 @@ extension LiveSessionTests {
     private func onlySession(_ store: SessionStore) async throws -> QASession {
         let summary = try #require(await store.listSessions().first)
         return try await store.loadSession(id: summary.id)
-    }
-
-    @Test func everythingSaidIsKeptEvenWithoutASinglePin() async throws {
-        let environment = SessionEnvironment(hasScreenRecording: true)
-        try await withController(environment) { controller, store, _ in
-            controller.startSession()
-            await waitUntil { controller.liveSession != nil }
-            let audio = AudioBufferStore()
-            controller.voice.transcribe(audio, with: ScriptedDecoder([
-                "I'm opening project 1844, the key is lin_api_AbC123dEf456.", "And the last thing before I stop",
-            ]), continuous: true)
-
-            audio.append(speech + pause)
-            await waitUntil { (try? await onlySession(store).transcriptSegments.count) == 1 }
-            // Still talking when the session ends, and not read yet.
-            try await Task.sleep(for: .milliseconds(1200))
-            audio.append(speech)
-            let began = Date().addingTimeInterval(-1)
-            await controller.prepareToQuit()
-
-            let session = try await onlySession(store)
-            #expect(session.pins.isEmpty)
-            #expect(session.transcriptSegments.map(\.text) == [
-                "I'm opening project 1844, the key is [REDACTED].", "And the last thing before I stop",
-            ])
-            let offsets = session.transcriptSegments.map(\.offsetSeconds)
-            #expect(offsets[0] >= 0 && offsets[0] < offsets[1])
-            #expect(abs(offsets[1] - began.timeIntervalSince(session.startedAt)) < 0.2)
-
-            // A complete brief, on disk and over MCP.
-            let directory = store.directory(for: session.id)
-            let bundle = try String(contentsOf: directory.appending(path: "bundle.md"), encoding: .utf8)
-            #expect(bundle.contains("- **Highlights:** 0\n"))
-            #expect(bundle.contains("## Walkthrough Timeline\n\n- ["))
-            #expect(bundle.contains("“And the last thing before I stop”"))
-            #expect(!bundle.contains("## Highlights"))
-            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pinpoint_get_latest_session"}}"#
-            let reply = try #require(await MCPServer.handleRequestLine(request, store: store))
-            #expect(reply.contains("Walkthrough Timeline") && reply.contains("I'm opening project 1844"))
-            for file in ["session.json", "bundle.md"] {
-                #expect(try !String(contentsOf: directory.appending(path: file), encoding: .utf8).contains("lin_api_"))
-            }
-        }
-    }
-
-    @Test func aPinTakesWhatWasSaidAroundItAndTheTranscriptKeepsItToo() async throws {
-        let display = CGMainDisplayID()
-        var environment = SessionEnvironment(
-            hasScreenRecording: true,
-            captureDisplay: { _ in FreezeFrame(image: makeImage(), displayID: display) }
-        )
-        environment.annotate = { _ in
-            var draft = PinDraft()
-            draft.sketchStrokes = [SketchStroke(points: [NormalizedPoint(x: 0.2, y: 0.2), NormalizedPoint(x: 0.4, y: 0.3)])]
-            return draft
-        }
-        try await withController(environment) { controller, store, _ in
-            controller.startSession()
-            await waitUntil { controller.liveSession != nil }
-            let audio = AudioBufferStore()
-            controller.voice.transcribe(audio, with: ScriptedDecoder(["The loading transition is choppy."]), continuous: true)
-            audio.append(speech + pause)
-            await waitUntil { (try? await onlySession(store).transcriptSegments.count) == 1 }
-
-            controller.pinIssue()
-            await controller.captureTask?.value
-            // Counted at once; written in the background.
-            #expect(controller.liveSession?.pinCount == 1)
-            controller.pinIssue()
-            await controller.captureTask?.value
-            #expect(controller.liveSession?.pinCount == 2)
-            await controller.prepareToQuit()
-
-            let session = try await onlySession(store)
-            #expect(session.pins.map(\.index) == [1, 2])
-            let pin = session.pins[0]
-            #expect(pin.title == "The loading transition is choppy")
-            #expect(pin.sketchStrokes.count == 1)
-            #expect(pin.croppedImagePath != nil && pin.annotatedImagePath != nil)
-            let offset = try #require(pin.sessionOffsetSeconds)
-            #expect(offset > 0 && offset <= session.durationSeconds)
-            // The second pin doesn't repeat what the first one already has.
-            #expect(session.pins[1].note.isEmpty)
-            #expect(session.transcriptSegments.map(\.text) == ["The loading transition is choppy."])
-        }
-    }
-
-    /// Done is pressed in the middle of a sentence; Whisper reads the rest of it seconds later.
-    @Test(arguments: [false, true])
-    func aPinKeepsTheSentenceThatWasStillBeingSaid(isEdited: Bool) async throws {
-        let display = CGMainDisplayID()
-        var environment = SessionEnvironment(
-            hasScreenRecording: true,
-            captureDisplay: { _ in FreezeFrame(image: makeImage(), displayID: display) }
-        )
-        let audio = AudioBufferStore()
-        environment.annotate = { _ in
-            audio.append(Array(speech.prefix(AudioBufferStore.sampleRate / 2)))
-            return PinDraft()
-        }
-        try await withController(environment) { controller, store, _ in
-            controller.startSession()
-            await waitUntil { controller.liveSession != nil }
-            controller.voice.transcribe(audio, with: ScriptedDecoder([
-                "This is hard coded.",
-                "This is hard coded. We can take primitives.",
-                "This is hard coded. We can take primitives from other, Um.",
-                "Kind of providers on how they make it work. The logo is blurry.",
-            ]), continuous: true)
-            audio.append(speech)
-            await waitUntil { controller.voice.transcript == "This is hard coded." }
-            controller.pinIssue()
-            await controller.captureTask?.value
-            await controller.pinSaves?.value
-            #expect(try await onlySession(store).pins[0].rawVoiceTranscript == "This is hard coded. We can take primitives.")
-
-            for count in 1...2 {
-                audio.append(speech + pause)
-                await waitUntil { (try? await onlySession(store).transcriptSegments.count) == count }
-            }
-            if isEdited {
-                var edited = try await onlySession(store).pins[0]
-                edited.note = "Mine"
-                edited.rawVoiceTranscript = nil
-                try await store.updatePin(edited, sessionID: onlySession(store).id)
-            }
-            await controller.prepareToQuit()
-
-            let session = try await onlySession(store)
-            let pin = session.pins[0]
-            guard !isEdited else {
-                #expect(pin.note == "Mine" && pin.rawVoiceTranscript == nil)
-                return
-            }
-            #expect(pin.rawVoiceTranscript
-                == "This is hard coded. We can take primitives from other, Um. Kind of providers on how they make it work.")
-            #expect(pin.note.hasSuffix("providers on how they make it work.") && !pin.note.contains("Um"))
-            #expect(pin.title.hasPrefix("We can take primitives from other") && pin.isAutoGeneratedTitle)
-            #expect(pin.sourceSegmentIDs == session.transcriptSegments.map(\.id))
-            #expect(TicketInput(pin).note == pin.rawVoiceTranscript)
-        }
     }
 
     @Test func aCancelledQuickPinLeavesNothingBehind() async throws {
@@ -305,9 +136,7 @@ extension LiveSessionTests {
         try await withController(environment, configure: { $0.autoNarrateOnStart = narrates }) { controller, _, _ in
             var listened: [Bool] = []
             pins.onDraw = { listened.append(controller.listensWhilePinning || controller.voice.isRecording) }
-            pins.startMicrophone = {
-                controller.voice.transcribe(AudioBufferStore(), with: ScriptedDecoder([]), continuous: true)
-            }
+            pins.startMicrophone = { controller.voice.beginClip(continuous: true) }
             controller.startSession()
             await waitUntil { controller.liveSession != nil && controller.voice.isRecording == narrates }
             @MainActor func pin() async {
@@ -354,7 +183,7 @@ extension LiveSessionTests {
         try await withController(environment, recordsVideo: true) { controller, store, _ in
             controller.startSession()
             await waitUntil { controller.liveSession != nil }
-            controller.voice.transcribe(AudioBufferStore(), with: ScriptedDecoder([]), continuous: true)
+            controller.voice.beginClip(continuous: true)
             await waitUntil { controller.recording != nil }
 
             controller.endSession()
@@ -422,51 +251,6 @@ extension LiveSessionTests {
         }
     }
 
-    /// M3: Whisper is still busy when the user is done, and they keep talking. H1: each pin links to its own passage.
-    @Test func whatIsSaidAfterDoneBelongsToTheNextPin() async throws {
-        let display = CGMainDisplayID()
-        var environment = SessionEnvironment(
-            hasScreenRecording: true,
-            captureDisplay: { _ in FreezeFrame(image: makeImage(), displayID: display) }
-        )
-        let audio = AudioBufferStore()
-        let pins = PinProbe()
-        environment.annotate = { _ in
-            pins.onDraw()
-            return PinDraft()
-        }
-        pins.onDraw = { audio.append(speech) }
-        try await withController(environment) { controller, store, _ in
-            controller.startSession()
-            await waitUntil { controller.liveSession != nil }
-            let decoder = ScriptedDecoder(
-                ["The button", "The button is cut off", "The button is cut off. The footer overlaps."],
-                delay: .milliseconds(200)
-            )
-            controller.voice.transcribe(audio, with: decoder, continuous: true)
-            audio.append(speech)
-            await waitUntil { decoder.sampleCounts.count == 1 }
-
-            controller.pinIssue()
-            await controller.captureTask?.value
-            pins.onDraw = {}
-            audio.append(speech + pause)
-            await waitUntil { (try? await onlySession(store).pins.count) == 1 }
-            #expect(decoder.sampleCounts.prefix(2) == [speech.count, speech.count * 2])
-            await waitUntil { (try? await onlySession(store).transcriptSegments.count) == 1 }
-
-            controller.pinIssue()
-            await controller.captureTask?.value
-            await controller.prepareToQuit()
-            let session = try await onlySession(store)
-            #expect(session.pins.map(\.note) == ["The button is cut off", "The footer overlaps."])
-            // One passage holds both, so correcting it reaches both.
-            let segments = session.transcriptSegments.map(\.id)
-            #expect(segments.count == 1)
-            #expect(session.pins.map(\.sourceSegmentIDs) == [segments, segments])
-        }
-    }
-
     /// H4: only a recording that plays is worth linking.
     @Test func recoveryDeletesARecordingThatDoesNotPlay() async throws {
         try await withController(SessionEnvironment()) { controller, store, _ in
@@ -504,9 +288,11 @@ extension LiveSessionTests {
     @Test func transcriptIsRedactedAndKeptInSpokenOrder() async throws {
         try await withStore { store in
             let id = try await store.createSession().id
-            for (offset, text) in [(9.0, "Third"), (2, "My token is lin_api_AbC123dEf456"), (5, "Second")] {
-                try await store.addTranscriptSegment(TranscriptSegment(offsetSeconds: offset, text: text), sessionID: id)
+            let passages = [(9.0, "Third"), (2, "My token is lin_api_AbC123dEf456"), (5, "Second")].map { offset, text in
+                SpokenPassage(startedAt: start + offset, text: text, heard: [])
             }
+            let transcript = SessionTranscript(passages, startedAt: start, windows: [:])
+            try await store.updateSession(id) { $0.take(transcript, except: []) }
             #expect(try await store.loadSession(id: id).transcriptSegments.map(\.offsetSeconds) == [2, 5, 9])
             let json = try String(contentsOf: store.directory(for: id).appending(path: "session.json"), encoding: .utf8)
             #expect(!json.contains("lin_api_") && json.contains("[REDACTED]"))
@@ -682,8 +468,9 @@ extension LiveSessionTests {
 
     private func finish(done: TimeInterval, _ passages: [SpokenPassage], nextFreeze: TimeInterval? = nil) -> String? {
         NarrationFinisher.finish(
-            [NarrationWindow(start: start, pinnedAt: start, end: start + done)], passages: passages,
-            freezes: [start] + (nextFreeze.map { [start + $0] } ?? [])
+            [NarrationWindow(start: start, pinnedAt: start, end: start + done)]
+                + (nextFreeze.map { [NarrationWindow(start: start + $0, pinnedAt: start + $0, end: start + $0)] } ?? []),
+            passages: passages
         )[0]?.narration.text
     }
 
@@ -695,15 +482,17 @@ extension LiveSessionTests {
         (["It is slow,", "and it flickers. Next one."], 3, "It is slow, and it flickers."),
         (["It is slow and.", "It flickers."], 3, "It is slow and. It flickers."),
         (["It is", "Um...", "really slow."], 3, "It is Um... really slow."),
-        // Just one more passage, even if that one doesn't end either.
-        (["It is", "slow and", "it flickers."], 3, "It is slow and"),
+        // Whisper cuts a long sentence into several passages.
+        (["It is", "slow and", "it flickers."], 3, "It is slow and it flickers."),
+        // Without a full stop anywhere, not for longer than 20 seconds.
+        (["It is", "one", "two", "three", "four", "five", "six"], 4, "It is one two three four five"),
         // Too long a pause to be the same sentence.
-        (["It is slow,", "The logo is blurry."], 9, nil),
+        (["It is slow,", "The logo is blurry."], 9, "It is slow,"),
         // Finished when the drawing was.
-        (["It is slow.", "The logo is blurry."], 3, nil),
-        (["It is slow. Um.", "The logo is blurry."], 3, nil),
-    ] as [([String], Double, String?)])
-    func carriesOnToTheEndOfTheSentence(texts: [String], gap: Double, expected: String?) {
+        (["It is slow.", "The logo is blurry."], 3, "It is slow."),
+        (["It is slow. Um.", "The logo is blurry."], 3, "It is slow. Um."),
+    ] as [([String], Double, String)])
+    func carriesOnToTheEndOfTheSentence(texts: [String], gap: Double, expected: String) {
         let passages = texts.enumerated().map { passage(Double($0.offset) * gap, $0.element) }
         #expect(finish(done: 0.45, passages) == expected)
     }
@@ -714,7 +503,8 @@ extension LiveSessionTests {
             == "We can take primitives from other, Um.")
         #expect(finish(done: 0.45, passages, nextFreeze: 3.35)
             == "We can take primitives from other, Um. Kind of providers")
-        #expect(finish(done: 0.45, passages, nextFreeze: 0.48) == nil)
+        #expect(finish(done: 0.45, passages, nextFreeze: 0.48)
+            == "We can take primitives")
     }
 
     @Test func theNextPinDoesNotRepeatTheRestOfTheSentence() {
@@ -722,15 +512,25 @@ extension LiveSessionTests {
         let finished = NarrationFinisher.finish([
             NarrationWindow(start: start, pinnedAt: start, end: start + 0.45),
             NarrationWindow(start: start + 0.45, pinnedAt: start + 0.75, end: start + 5),
-        ], passages: passages, freezes: [start, start + 0.75])
+        ], passages: passages)
         #expect(finished.map(\.?.narration.text) == ["We can take primitives from providers.", "The logo is blurry."])
         #expect(finished.map(\.?.narration.titleSource) == ["We can take primitives from providers.", "The logo is blurry."])
     }
 
-    /// Read only after its recording was replaced, so nobody knows which word was said when.
-    @Test func leavesThePinAloneWithoutWordTimes() {
-        let late = SpokenPassage(startedAt: start + 1, text: "from other providers.", heard: [start + 1, start + 2])
-        #expect(finish(done: 0.9, [passage(0, "We can take primitives"), late]) == nil)
+    /// Both pins point at the same sentence, so the second isn't left without words.
+    @Test func twoPinsInOneSentenceBothQuoteIt() {
+        let passages = [passage(0, "We can take primitives from providers.")]
+        let finished = NarrationFinisher.finish([
+            NarrationWindow(start: start, pinnedAt: start, end: start + 0.25),
+            NarrationWindow(start: start + 0.25, pinnedAt: start + 10, end: start + 11),
+        ], passages: passages)
+        #expect(finished.map(\.?.narration.text) == [
+            "We can take primitives from providers.", "take primitives from providers.",
+        ])
+    }
+
+    @Test func aPinNothingWasSaidForStaysEmpty() {
+        #expect(finish(done: 0.45, [passage(5, "Later.")]) == nil)
     }
 
     @Test func aTitleTheUserWroteStays() {
@@ -915,9 +715,11 @@ extension LiveSessionTests {
         let settings = VideoFormat.outputSettings(width: 1440, height: 900)
         #expect(settings[AVVideoCodecKey] as? AVVideoCodecType == .hevc)
         let compression = try #require(settings[AVVideoCompressionPropertiesKey] as? [String: Any])
-        #expect(compression[AVVideoAverageBitRateKey] as? Int == 500_000)
+        #expect(compression[AVVideoAverageBitRateKey] as? Int == 380_000)
         let stream = VideoFormat.streamConfiguration(width: 1440, height: 900)
-        #expect(stream.minimumFrameInterval == CMTime(value: 1, timescale: 15))
+        #expect(stream.minimumFrameInterval == CMTime(value: 1, timescale: 10))
+        #expect(stream.queueDepth == 2)
+        #expect(SecureInputTimeline.sampleInterval == .milliseconds(200))
         #expect((stream.width, stream.height) == (1440, 900))
         #expect(!stream.capturesAudio)
     }

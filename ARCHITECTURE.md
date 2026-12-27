@@ -5,12 +5,12 @@
 Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` and think out loud → press `⌘⇧P` whenever you spot something to freeze the screen, sketch on it and press Return → press `⌘⇧E` (or click **End**) to review the whole walkthrough and ship it as **Agent-Ready Markdown** or **Linear issues** (with embedded annotated screenshots and the recording) in one click. Nothing in between asks for typing: a session without a single pin is still a complete brief.
 
 ## 2. Hard Performance & Simplicity Budgets
-- **One third-party dependency:** WhisperKit, for on-device Whisper dictation. Everything else is Apple frameworks (`SwiftUI`, `AppKit`, `ScreenCaptureKit`, `Carbon`, `AVFoundation`, `AVKit`, `Speech`, `Network`, `ImageIO`, `UniformTypeIdentifiers`, `Security`, and `FoundationModels`, weakly linked, on macOS 26 and later).
+- **One third-party dependency:** WhisperKit, for on-device Whisper transcription. Everything else is Apple frameworks (`SwiftUI`, `AppKit`, `ScreenCaptureKit`, `Carbon`, `AVFoundation`, `AVKit`, `Speech`, `Network`, `ImageIO`, `UniformTypeIdentifiers`, `Security`, and `FoundationModels`, weakly linked, on macOS 26 and later).
 - **SwiftPM executable (`swift-tools-version: 6.0`, macOS 14+, arm64):** Compiles cleanly in seconds with zero Xcode project files.
 - **Memory:** `< 25 MB` idle, `< 80 MB` active session. Honest exception: annotating a pin on a 5K display briefly peaks around `~120 MB` (one full-resolution frame plus its annotated copy during PNG encoding) and drops back below `65 MB` as soon as the bitmaps are released. The Review window decodes screenshots at display size (`CGImageSourceCreateThumbnailAtIndex`, ≤1600px previews, 160px thumbnails) into one shared `NSCache` capped at `24 MB`, and cancels decodes when a view disappears. **Never retain `CGImage` / `IOSurface` frames** in long-lived arrays or SwiftUI `@State` — immediately encode to JPEG/PNG off the main thread and release bitmaps. Only the single active freeze-frame lives in memory while the pin overlay is open, and is nilled immediately on dismiss.
 - **CPU:** `< 0.5%` idle, `< 3%` active session. **No tight polling loops** — event-driven keyframe capture on clicks and app switches, throttled to `>= 2.5s`.
-- **Disk:** `~1–3 MB` per 10-minute session, plus `~4 MB` a minute of video:
-  - `recording.mp4`: HEVC from the media engine, at most `1440px` wide, 15 fps, ~500 kbps, no sound.
+- **Disk:** `~1–3 MB` per 10-minute session, plus `~3 MB` a minute of video, and `~2 MB` a minute of narration until it is transcribed:
+  - `recording.mp4`: HEVC from the media engine, at most `1440px` wide, 10 fps, ~380 kbps, no sound.
   - Background keyframes: downscaled max width `1280px`, JPEG quality `0.55` (~60–120 KB each), rolling cap of `30` unpinned keyframes (oldest unpinned keyframes pruned automatically; pinned keyframes promoted and kept).
   - Pin assets: full-res annotated PNG (with crisp highlight box + callout badge) + tight cropped PNG of the highlighted area + reference to the immediate pre-pin keyframe.
 - **Pin latency:** `< 150ms` from `⌘⇧P` to frozen screen ready to draw on, and back in the app at once on Done: rendering, speech and storage finish in the background.
@@ -19,7 +19,8 @@ Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` and think ou
   - `SessionStore` redacts every free-text and URL field at its single write boundary (notes, titles, expected behavior, raw transcripts, window titles, repro steps, URLs, including URLs embedded in text and percent-encoded redirect targets), so nothing unscrubbed can reach `session.json`, `bundle.md`, `latest.json`, MCP or Linear. Redaction always runs before any truncation.
   - Asset paths from `session.json` are resolved with `SessionStore.safeAssetURL`, which rejects absolute paths, `..` and symlinks escaping the session folder, before every read, upload or delete.
   - No video frame and no background keyframe while Secure Input is on, and no keyframe after a click on a sensitive field. A video frame counts by when it was drawn, not when it reaches the encoder, with 250 ms to spare on both sides (`SecureInputTimeline`).
-  - Dictation is on-device only (`requiresOnDeviceRecognition`); languages without an on-device model are refused, never sent to Apple's servers. Editing dictated text drops the raw transcript. A raw transcript is exported only when it says something the note doesn't, and Review then shows it with a one-click **Remove**.
+  - **Voice recordings are temporary.** `audio.tmp-*` files are deleted in a `defer` when transcription ends in any way, and on discard, deletion and quit. `SessionStore.discardLeftoverAudio` sweeps every session at launch after a crash.
+  - **Speech stays on this Mac unless the user chooses Groq or OpenAI.** Their API keys live only in the Keychain (`groq-api-key`, `openai-api-key`), and an error never repeats the key or the server's answer. Apple Speech is on-device only (`requiresOnDeviceRecognition`). Editing dictated text drops the raw transcript. A raw transcript is exported only when it says something the note doesn't, and Review then shows it with a one-click **Remove**.
   - Never record raw keystrokes in password/secure fields (`IsSecureEventInputEnabled()`, `AXSecureTextField`, or password-like AX attributes).
   - Never record raw typed text at all in v1 — only safe high-level interaction events (click target AX role/title, window title, sanitized URL with query tokens stripped, app switches).
   - Global hotkeys use Carbon `RegisterEventHotKey` so shortcuts work even before Accessibility is granted.
@@ -44,7 +45,7 @@ Package.swift
 Sources/Pinpoint/
   Core/                         # Wave 1 (Foundation & Contracts)
     Models.swift                # Codable Session, Pin, ActionEvent, KeyframeRef, TelemetryPlaceholder
-    Protocols.swift             # ScreenCapturing, EventTracking, VoiceTranscribing, LinearShipping
+    Protocols.swift             # ScreenCapturing, EventTracking, VoiceRecording, LinearShipping
     SessionStore.swift          # Actor-isolated disk storage, rolling keyframe pruning, JSON persistence
     AppContextNaming.swift      # Names the site being tested instead of the browser it is open in
     PermissionsManager.swift    # Screen Recording, Accessibility, Mic/Speech status + System Settings links
@@ -55,7 +56,9 @@ Sources/Pinpoint/
     BrowserURLReader.swift      # Page URL via AppleScript, else Accessibility (never fields inside a page; off during Secure Input)
     HotKeyManager.swift         # Carbon RegisterEventHotKey, user-configurable (defaults ⌘⇧R, ⌘⇧P, ⌘⇧E, ⌘⇧M)
     VideoRecorder.swift         # SCStream -> AVAssetWriter (HEVC), one file per session
-    VoiceTranscriber.swift      # Session-long narration: local Whisper, or Apple's on-device recognizer until it is ready
+    SessionAudioRecorder.swift  # Microphone -> one 16 kHz WAV per unmuted span
+    SessionTranscriber.swift    # Finished clips -> timed words: cloud, local Whisper, or Apple Speech
+    CloudSpeechClient.swift     # Groq / OpenAI upload, compressed to AAC
     VoiceFeedbackStructurer.swift # Speech -> title / note, plain text rules
     NarrationWindow.swift       # Which words a pin quotes, carried on to the end of a sentence still being said at Done
     OnDeviceTicketStructurer.swift # Speech -> title / note / expected / type, Apple's on-device model
@@ -93,11 +96,14 @@ scripts/
 ```
 
 ## 5. Flow-State Walkthrough (Continuous Voice + Video + Sketching)
-- **The transcript belongs to the session, not to a pin.** Narration starts with the session (`autoNarrateOnStart`). `VoiceTranscriber.onSpeech` hands over every finished passage with the moment it began, and `SessionController` writes each to `session.transcriptSegments` at once, so a crash loses at most the sentence being spoken. Ending waits up to 1.5 s for the last words. Without a microphone the session simply goes on muted.
+- **The transcript belongs to the session, not to a pin, and is made once, at the end.** Narration starts with the session (`autoNarrateOnStart`). `SessionAudioRecorder` streams each unmuted span to its own `audio.tmp-<n>.wav` with the moment it began; muting tears the audio engine down. No speech model runs while a session does. Without a microphone the session simply goes on muted.
+- **Ending never waits for speech.** The session is saved and Review opens; then `SessionTranscriber` reads the clips off the main actor, one after the other, skipping silent ones. A failing cloud service falls back to a downloaded Whisper model; otherwise Review says what is missing. Until it is done (`transcribingSessionIDs`) nothing can be copied or shipped, and MCP says the transcript is still being written. Quitting waits up to 20 s. The words go through Review's own write queue, never into a highlight the user wrote in meanwhile (`QASession.take`), and only then are highlights rewritten.
+- **A crash during a session costs its narration:** what was recorded is deleted unread at the next launch.
+- **Whisper's memory:** loaded at launch only for the local engine, unloaded after 5 minutes without a session or transcription, and loaded again on demand (`WhisperModelManager`).
 - **A mute holds** (`userMutedInSession`): no pin turns the microphone back on until the user does. `autoListenOnPin` applies only when `autoNarrateOnStart` is off.
 - **End means now.** `cutOffCapture()` runs before `endSession()` or `prepareToQuit()` does anything else: no later frame, word, click or keyframe is taken, and only the start shortcut stays registered. Finalizing only saves what was already in. A recorder that is still starting tears itself down.
 - **A recording keeps the receiver it started with,** so late words of one session can't land in the next.
-- **Pins borrow from the transcript:** up to 15 seconds before the freeze, plus whatever is said while drawing, minus what an earlier pin already has. Done is the end, however long Whisper takes to catch up; what follows belongs to the next pin. The one exception is a sentence still being said at Done: when the session ends, `NarrationFinisher` gives the pin the rest of it, never past the next freeze. The title comes from the sentence that was being said, or the next one.
+- **Pins borrow from the transcript:** up to 15 seconds before the freeze, plus whatever is said while drawing, minus what an earlier pin already has. `SessionController` only notes that stretch of time while recording; `NarrationFinisher` finds its words once everything is read. What follows Done belongs to the next pin, except the rest of a sentence still being said, never past the next freeze. The title comes from the sentence that was being said, or the next one.
 - **Pins stay linked to what they quote** (`PinItem.sourceSegmentIDs`). Correcting or deleting a line of the transcript rewrites or clears the text generated from it (`QASession.setTranscript`). A note the user edits is theirs: it loses the link and is never rewritten.
 - **Video shares one clock with the transcript.** The first frame is timed at the session's start, so second 18 of `recording.mp4` is `[00:18]` in the timeline. `SCStream` never touches audio; the microphone belongs to dictation. Frames the encoder isn't ready for are dropped, never queued. Stopping takes 3 s at most, and any failure leaves a session with screenshots only.
 - **`recording.mp4` always plays.** It is written as `recording.mp4.tmp` and renamed only once it is finished and has a picture. Every failure deletes it. After a crash, `SessionStore.recoverVideo` keeps whichever file plays and deletes the rest.

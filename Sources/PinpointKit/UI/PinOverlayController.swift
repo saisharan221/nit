@@ -1,7 +1,6 @@
 import AppKit
 import AVFoundation
 import Carbon.HIToolbox
-import Speech
 import SwiftUI
 
 /// The frozen-screen overlay: draw on what you see, keep talking, and press Return. No form, no window to come back
@@ -10,7 +9,7 @@ import SwiftUI
 /// Holds the only UI reference to the freeze-frame and drops it on every dismissal. If you need the image to render
 /// pin assets after `onSubmit`, keep your own reference and release it when done.
 @MainActor
-public final class PinOverlayController<Voice: VoiceTranscribing> {
+public final class PinOverlayController<Voice: VoiceRecording> {
     private let voice: Voice
     private var panel: OverlayPanel?
     private var frame: FrozenFrame?
@@ -131,7 +130,7 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
 /// The microphone while the screen is frozen. Narration that was already running carries on underneath; without it, the
 /// overlay can listen for as long as it is open.
 @MainActor
-final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
+final class OverlayVoiceSession<Voice: VoiceRecording>: ObservableObject {
     let voice: Voice
     /// Waiting for the microphone, e.g. on a permission prompt.
     @Published private(set) var isStarting = false
@@ -154,7 +153,7 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
     ) {
         self.voice = voice
         self.microphoneAllowed = microphoneAllowed ?? { MicrophoneAccess.notRefused() }
-        self.willPrompt = willPrompt ?? { MicrophoneAccess.promptPending(for: voice) }
+        self.willPrompt = willPrompt ?? { MicrophoneAccess.promptPending() }
     }
 
     /// Starts listening unless something already is or the microphone was refused. Failures land in
@@ -205,10 +204,8 @@ enum MicrophoneAccess {
         return status != .denied && status != .restricted
     }
 
-    /// The first dictation asks for the microphone and, until local Whisper is ready, Speech Recognition.
-    static func promptPending(for voice: some VoiceTranscribing) -> Bool {
+    static func promptPending() -> Bool {
         AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
-            || (voice.localModel?.runner == nil && SFSpeechRecognizer.authorizationStatus() == .notDetermined)
     }
 }
 
@@ -303,7 +300,7 @@ private final class FrozenFrame: ObservableObject {
 
 // MARK: - Views
 
-private struct PinOverlayView<Voice: VoiceTranscribing>: View {
+private struct PinOverlayView<Voice: VoiceRecording>: View {
     let frame: FrozenFrame
     @ObservedObject var canvas: AnnotationCanvas
     let voice: Voice
@@ -353,7 +350,7 @@ private struct PinOverlayView<Voice: VoiceTranscribing>: View {
 }
 
 /// The only controls on the frozen screen: what to draw with, undo, whether the microphone hears you, and Done.
-private struct AnnotationDock<Voice: VoiceTranscribing>: View {
+private struct AnnotationDock<Voice: VoiceRecording>: View {
     @ObservedObject var canvas: AnnotationCanvas
     @ObservedObject var voice: Voice
     @ObservedObject var listening: OverlayVoiceSession<Voice>

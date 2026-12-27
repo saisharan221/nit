@@ -88,7 +88,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSScreenCaptureUsageDescription</key><string>During a QA session, Pinpoint records a small video of the screen, a small screenshot after clicks and app switches, and a full screenshot whenever you pin an issue. They stay in that session's folder on this Mac until you export or delete them.</string>
-    <key>NSMicrophoneUsageDescription</key><string>During a QA session, Pinpoint turns what you say into a transcript on this Mac. The sound itself is never saved.</string>
+    <key>NSMicrophoneUsageDescription</key><string>During a QA session, Pinpoint records what you say and turns it into a transcript when the session ends. The recording is then deleted. It leaves this Mac only if you choose a cloud speech engine in Settings.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Pinpoint turns what you say during a QA session into its transcript, on this Mac.</string>
     <key>NSAppleEventsUsageDescription</key><string>Pinpoint reads the current page address from your browser to add it to your pins.</string>
 </dict>

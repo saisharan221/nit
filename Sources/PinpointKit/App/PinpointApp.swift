@@ -61,6 +61,7 @@ private struct MenuBarContent: View {
             permissions: controller.permissions,
             liveSession: controller.liveSession,
             recentSessions: controller.recentSessions,
+            transcribingSessionIDs: controller.transcribingSessionIDs,
             errorMessage: controller.errorMessage,
             shortcuts: controller.shortcuts,
             onStartSession: closing(controller.startSession),

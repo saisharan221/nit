@@ -61,19 +61,15 @@ public protocol EventTracking: AnyObject {
     func currentContext() async -> (appName: String, windowTitle: String?, url: String?)
 }
 
-/// `ObservableObject` so views can take `@ObservedObject var voice: Voice` with `Voice: VoiceTranscribing`.
+/// `ObservableObject` so views can take `@ObservedObject var voice: Voice` with `Voice: VoiceRecording`.
 @MainActor
-public protocol VoiceTranscribing: ObservableObject {
+public protocol VoiceRecording: ObservableObject {
     var isRecording: Bool { get }
     /// True while live narration runs from the HUD, which outlives any single pin.
     var isContinuous: Bool { get }
-    /// The latest words heard since recording started.
-    var transcript: String { get }
     var errorMessage: String? { get }
-    /// The live microphone level for waveforms, updated about 30 times a second while recording.
+    /// The live microphone level for waveforms, updated at most 10 times a second while recording.
     var levelMeter: AudioLevelMeter { get }
-    /// The local Whisper model, when this transcriber can use one.
-    var localModel: WhisperModelManager? { get }
     /// Returns a token naming this recording, or the one already running.
     /// - Parameter continuous: Live narration, which outlives any single pin.
     @discardableResult func start(continuous: Bool) async throws -> UUID
@@ -82,8 +78,8 @@ public protocol VoiceTranscribing: ObservableObject {
     func stop(token: UUID?)
 }
 
-extension VoiceTranscribing {
-    /// Stops whatever is recording, e.g. when the user turns dictation off.
+extension VoiceRecording {
+    /// Stops whatever is recording, e.g. when the user turns the microphone off.
     public func stop() { stop(token: nil) }
 }
 
@@ -132,6 +128,8 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     case permissionDenied(Permission)
     case captureFailed(String)
     case voiceUnavailable(String)
+    /// Carries the whole explanation. Never what the server answered, which may repeat part of the API key.
+    case transcriptionFailed(String)
     case storageFailed(String)
     case webBridgeFailed(port: UInt16, reason: String)
     case sessionNotFound(String)
@@ -152,6 +150,7 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
             "Pinpoint needs \(permission.label) permission. Enable it in System Settings → Privacy & Security."
         case .captureFailed(let reason): "Couldn't capture the screen: \(reason)"
         case .voiceUnavailable(let reason): "Dictation is unavailable: \(reason)"
+        case .transcriptionFailed(let reason): reason
         case .storageFailed(let reason): "Couldn't save or read session files: \(reason)"
         case .webBridgeFailed(let port, let reason): "Web Bridge couldn't listen on port \(port): \(reason)"
         case .sessionNotFound(let id): "No session found for “\(id)”."

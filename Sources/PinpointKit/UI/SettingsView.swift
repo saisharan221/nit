@@ -7,7 +7,9 @@ public struct SettingsActions {
     public var onRecordingShortcut: @MainActor (Bool) -> Void
     public var onSaveLinearKey: @MainActor (String) async throws -> Void
     public var onClearLinearKey: @MainActor () async throws -> Void
-    public var onResolveKeyStatus: @MainActor () async -> LinearKeyStatus
+    public var onResolveKeyStatus: @MainActor () async -> APIKeyStatus
+    var onSaveSpeechKey: @MainActor (String, CloudSpeechAPI) async throws -> Void
+    var onResolveSpeechKeyStatus: @MainActor (CloudSpeechAPI) async -> APIKeyStatus
     public var onMeasureDiskUsage: @MainActor () async -> Int
     public var onPruneSessions: @MainActor (_ cutoff: Date) async throws -> Int
     public var onOpenDataFolder: @MainActor () -> Void
@@ -15,13 +17,16 @@ public struct SettingsActions {
     /// - Parameters:
     ///   - onSaveSettings: Called on every change; also apply it to whatever is running, hotkeys included.
     ///   - onRecordingShortcut: True while the user is pressing a new shortcut; global hotkeys must be off meanwhile.
+    ///   - onSaveSpeechKey: A blank key deletes the saved one.
     ///   - onPruneSessions: Returns how many sessions were deleted.
-    public init(
+    init(
         onSaveSettings: @escaping @MainActor (PinpointSettings) throws -> Void,
         onRecordingShortcut: @escaping @MainActor (Bool) -> Void,
         onSaveLinearKey: @escaping @MainActor (String) async throws -> Void,
         onClearLinearKey: @escaping @MainActor () async throws -> Void,
-        onResolveKeyStatus: @escaping @MainActor () async -> LinearKeyStatus,
+        onResolveKeyStatus: @escaping @MainActor () async -> APIKeyStatus,
+        onSaveSpeechKey: @escaping @MainActor (String, CloudSpeechAPI) async throws -> Void = { _, _ in },
+        onResolveSpeechKeyStatus: @escaping @MainActor (CloudSpeechAPI) async -> APIKeyStatus = { _ in APIKeyStatus(.missing as KeychainRead) },
         onMeasureDiskUsage: @escaping @MainActor () async -> Int,
         onPruneSessions: @escaping @MainActor (_ cutoff: Date) async throws -> Int,
         onOpenDataFolder: @escaping @MainActor () -> Void
@@ -31,6 +36,8 @@ public struct SettingsActions {
         self.onSaveLinearKey = onSaveLinearKey
         self.onClearLinearKey = onClearLinearKey
         self.onResolveKeyStatus = onResolveKeyStatus
+        self.onSaveSpeechKey = onSaveSpeechKey
+        self.onResolveSpeechKeyStatus = onResolveSpeechKeyStatus
         self.onMeasureDiskUsage = onMeasureDiskUsage
         self.onPruneSessions = onPruneSessions
         self.onOpenDataFolder = onOpenDataFolder
@@ -99,7 +106,7 @@ enum SettingsSection: CaseIterable {
 public struct SettingsView: View {
     @State private var settings: PinpointSettings
     @State private var section: SettingsSection
-    @State private var keyStatus: LinearKeyStatus?
+    @State private var keyStatus: APIKeyStatus?
     @State private var saveError: String?
     @State private var isRestoringShortcuts = false
     @StateObject private var connections: AgentConnections
@@ -219,8 +226,9 @@ public struct SettingsView: View {
             let count = settings.hotKeys.customizedCount
             return count == 0 ? "Default" : "\(count) customized"
         case .voiceAndCapture:
+            if let api = settings.transcriptionProvider.cloudAPI { return api.name }
             return switch voiceModel.status {
-            case .notDownloaded: "Apple Speech"
+            case .notDownloaded: voiceModel.isRemovedByUser ? "Apple Speech" : "Whisper not downloaded"
             case .downloading(let fraction): "Downloading \(Int(fraction * 100))%"
             case .loading: "Preparing Whisper"
             case .ready: "Whisper ready"
@@ -243,7 +251,7 @@ public struct SettingsView: View {
         case .aiApps: AIAppsSettings(connections: connections)
         case .shortcuts: ShortcutSettings(bindings: $settings.hotKeys, onRecording: actions.onRecordingShortcut)
         case .voiceAndCapture:
-            VoiceSettings(settings: $settings, model: voiceModel, polishAvailability: polishAvailability)
+            VoiceSettings(settings: $settings, model: voiceModel, polishAvailability: polishAvailability, actions: actions)
             WebBridgeSettings(settings: $settings)
             PermissionSettings(permissions: permissions)
             StorageSettings(settings: $settings, actions: actions)
@@ -384,6 +392,40 @@ private struct FieldChrome: ViewModifier {
                 RoundedRectangle(cornerRadius: PinpointTheme.controlRadius, style: .continuous)
                     .strokeBorder(isFocused ? PinpointTheme.emberBorder : PinpointTheme.divider, lineWidth: 1)
             }
+    }
+}
+
+/// Enter, replace or clear an API key. It goes straight to the Keychain and is never shown again.
+private struct APIKeyRow: View {
+    let placeholder: String
+    let status: APIKeyStatus?
+    let onSave: (String) -> Void
+    let onClear: () -> Void
+    @Binding var key: String
+    @FocusState private var isFocused: Bool
+
+    private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        SettingsRow(title: "API key") {
+            SecureField("API key", text: $key, prompt: Text(status?.maskedKey ?? placeholder))
+                .labelsHidden()
+                .font(.system(size: 12, design: .monospaced))
+                .focused($isFocused)
+                .onSubmit(save)
+                .modifier(FieldChrome(isFocused: isFocused))
+                .frame(width: 208)
+            if trimmedKey.isEmpty, status?.source == .keychain {
+                SettingsButton("Clear", .ghost, action: onClear)
+                    .help("Remove the key from your Keychain")
+            } else {
+                SettingsButton("Save", .strong, action: save).disabled(trimmedKey.isEmpty)
+            }
+        }
+    }
+
+    private func save() {
+        if !trimmedKey.isEmpty { onSave(trimmedKey) }
     }
 }
 
@@ -690,6 +732,7 @@ private struct VoiceSettings: View {
     @Binding var settings: PinpointSettings
     @ObservedObject var model: WhisperModelManager
     let polishAvailability: OnDeviceAvailability
+    let actions: SettingsActions
 
     var body: some View {
         SettingsGroup(title: "Voice & Capture") {
@@ -699,22 +742,41 @@ private struct VoiceSettings: View {
                     .help("Only while you draw. Muting a session keeps it muted until you unmute it.")
             }
             toggle("Record lightweight H.265 video", $settings.recordSessionVideo)
-                .help("The active display, without sound, about 4 MB a minute. It pauses while you type a password.")
+                .help("The active display, without sound, about 3 MB a minute. It pauses while you type a password.")
             polishRow
             RowDivider()
-            SettingsRow(title: "Whisper model") {
-                Picker("Whisper model", selection: $settings.whisperModel) {
-                    ForEach(WhisperModelVariant.allCases, id: \.self) { variant in
-                        Text("\(variant.label) (\(variant.approximateSize))").tag(variant)
-                    }
+            SettingsRow(title: "Speech engine") {
+                Picker("Speech engine", selection: $settings.transcriptionProvider) {
+                    ForEach(TranscriptionProvider.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .labelsHidden()
                 .fixedSize()
-                .help("Dictation never leaves this Mac. Apple’s on-device recognizer stands in until the model is ready.")
             }
             RowDivider()
-            modelRow
+            if let api = settings.transcriptionProvider.cloudAPI {
+                SpeechKeySettings(api: api, actions: actions).id(api.keyAccount)
+            } else {
+                localRows
+            }
         }
+    }
+
+    @ViewBuilder
+    private var localRows: some View {
+        SettingsRow(title: "Whisper model") {
+            Picker("Whisper model", selection: $settings.whisperModel) {
+                ForEach(WhisperModelVariant.allCases, id: \.self) { variant in
+                    Text("\(variant.label) (\(variant.approximateSize))").tag(variant)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .help("What you say never leaves this Mac. Apple’s on-device recognizer stands in if you remove the model.")
+        }
+        RowDivider()
+        modelRow
+        RowDivider()
+        CaptionRow("Transcribes once when you end a session — stays quiet while you work.")
     }
 
     private var polishRow: some View {
@@ -786,6 +848,58 @@ private struct VoiceSettings: View {
 
     private func removeButton(_ title: String) -> some View {
         SettingsButton(title, .ghost) { Task { await model.remove() } }
+    }
+}
+
+private struct CaptionRow: View {
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Note(text).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+    }
+}
+
+/// The key of a cloud speech service.
+private struct SpeechKeySettings: View {
+    let api: CloudSpeechAPI
+    let actions: SettingsActions
+    @State private var key = ""
+    @State private var status: APIKeyStatus?
+    @State private var error: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            APIKeyRow(placeholder: api.keyPlaceholder, status: status, onSave: save, onClear: { save("") }, key: $key)
+            if let message = error ?? deniedMessage { InlineError(message: message).padding([.horizontal, .bottom], 12) }
+            RowDivider()
+            HStack(spacing: 12) {
+                Note("Audio is sent only when you end a session and deleted right after.")
+                Spacer(minLength: 0)
+                SettingsButton("Get Key ↗", .ghost) { NSWorkspace.shared.open(api.keyPage) }
+                    .help("Create an API key at \(api.name)")
+            }
+            .padding(12)
+        }
+        .task { status = await actions.onResolveSpeechKeyStatus(api) }
+    }
+
+    private var deniedMessage: String? {
+        status?.source == .keychainDenied ? "macOS didn’t let Pinpoint read this key from your Keychain." : nil
+    }
+
+    private func save(_ newKey: String) {
+        Task {
+            do {
+                try await actions.onSaveSpeechKey(newKey, api)
+                key = ""
+                error = nil
+            } catch {
+                self.error = error.localizedDescription
+            }
+            status = await actions.onResolveSpeechKeyStatus(api)
+        }
     }
 }
 
@@ -944,17 +1058,15 @@ private struct LinearSettings: View {
     private static let keyPage = URL(string: "https://linear.app/settings/account/security")!
 
     @Binding var settings: PinpointSettings
-    @Binding var keyStatus: LinearKeyStatus?
+    @Binding var keyStatus: APIKeyStatus?
     let actions: SettingsActions
 
-    private enum Field { case key, team, state, label }
+    private enum Field { case team, state, label }
 
     @State private var key = ""
     @State private var teamKey = ""
     @State private var error: String?
     @FocusState private var focus: Field?
-
-    private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -962,21 +1074,13 @@ private struct LinearSettings: View {
                 SettingsButton("Get Key ↗", .ghost) { NSWorkspace.shared.open(Self.keyPage) }
                     .help("Create a personal API key in Linear")
             } rows: {
-                SettingsRow(title: "API key") {
-                    SecureField("API key", text: $key, prompt: Text(keyStatus?.maskedKey ?? "lin_api_…"))
-                        .labelsHidden()
-                        .font(.system(size: 12, design: .monospaced))
-                        .focused($focus, equals: .key)
-                        .onSubmit(save)
-                        .modifier(FieldChrome(isFocused: focus == .key))
-                        .frame(width: 208)
-                    if trimmedKey.isEmpty, keyStatus?.source == .keychain {
-                        SettingsButton("Clear", .ghost, action: clear)
-                            .help("Remove the key from your Keychain")
-                    } else {
-                        SettingsButton("Save", .strong, action: save).disabled(trimmedKey.isEmpty)
-                    }
-                }
+                APIKeyRow(
+                    placeholder: "lin_api_…",
+                    status: keyStatus,
+                    onSave: { key in update { try await actions.onSaveLinearKey(key) } },
+                    onClear: { update { try await actions.onClearLinearKey() } },
+                    key: $key
+                )
                 RowDivider()
                 SettingsRow(title: "Team key") {
                     TextField("Team key", text: $teamKey, prompt: Text("Auto"))
@@ -1023,16 +1127,6 @@ private struct LinearSettings: View {
 
     private var deniedMessage: String? {
         keyStatus?.source == .keychainDenied ? PinpointError.linearAPIKeyDenied.errorDescription : nil
-    }
-
-    private func save() {
-        let newKey = trimmedKey
-        guard !newKey.isEmpty else { return }
-        update { try await actions.onSaveLinearKey(newKey) }
-    }
-
-    private func clear() {
-        update { try await actions.onClearLinearKey() }
     }
 
     private func update(_ change: @escaping @MainActor () async throws -> Void) {

@@ -360,11 +360,11 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
     }
 
     @Test func statusShowsOnlyTheEndOfALongKey() {
-        let long = LinearKeyStatus(.found(key: "lin_api_abcdefghijklmnop1a2b", source: .keychain))
+        let long = APIKeyStatus(LinearKeyResolution.found(key: "lin_api_abcdefghijklmnop1a2b", source: .keychain))
         #expect(long.maskedKey == "lin_api_••••••••1a2b")
-        #expect(LinearKeyStatus(.found(key: "short", source: .environment)).maskedKey == "••••••••")
-        #expect(LinearKeyStatus(.denied) == LinearKeyStatus(.denied))
-        #expect(LinearKeyStatus(.missing).maskedKey == nil)
+        #expect(APIKeyStatus(LinearKeyResolution.found(key: "short", source: .environment)).maskedKey == "••••••••")
+        #expect(APIKeyStatus(LinearKeyResolution.denied).source == .keychainDenied)
+        #expect(APIKeyStatus(LinearKeyResolution.missing).maskedKey == nil)
     }
 }
 

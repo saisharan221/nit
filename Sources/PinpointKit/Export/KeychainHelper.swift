@@ -26,8 +26,8 @@ public enum LinearKeyResolution: Equatable, Sendable {
     }
 }
 
-/// What Settings shows about the key: where it is, and enough of it to recognize.
-public struct LinearKeyStatus: Equatable, Sendable {
+/// What Settings shows about a key: where it is, and enough of it to recognize.
+public struct APIKeyStatus: Equatable, Sendable {
     public let source: KeySource
     /// For example "lin_api_••••••••1a2b". Nil when there is no key.
     public let maskedKey: String?
@@ -37,9 +37,17 @@ public struct LinearKeyStatus: Equatable, Sendable {
         maskedKey = resolution.key.map(Self.mask)
     }
 
+    init(_ read: KeychainRead) {
+        switch read {
+        case .found(let key): (source, maskedKey) = (.keychain, Self.mask(key))
+        case .denied: (source, maskedKey) = (.keychainDenied, nil)
+        case .missing: (source, maskedKey) = (.none, nil)
+        }
+    }
+
     /// Keeps the last four characters, and nothing at all of a key too short to spare them.
     static func mask(_ key: String) -> String {
-        let prefix = key.hasPrefix("lin_api_") ? "lin_api_" : ""
+        let prefix = ["lin_api_", "gsk_", "sk-"].first(where: key.hasPrefix) ?? ""
         return prefix + "••••••••" + (key.count >= 20 ? String(key.suffix(4)) : "")
     }
 }
@@ -51,7 +59,7 @@ enum KeychainRead: Equatable {
     case missing
 }
 
-/// Stores the Linear API key in the login Keychain, with the environment as a fallback.
+/// Stores API keys in the login Keychain. Linear's also falls back to the environment.
 public enum KeychainHelper {
     public static let defaultService = "com.videntic.pinpoint"
     public static let linearAccount = "LINEAR_API_KEY"
@@ -60,7 +68,11 @@ public enum KeychainHelper {
 
     /// Read once per resolution: a denied read may have just shown the user a prompt.
     static func readLinearAPIKey(service: String = defaultService) -> KeychainRead {
-        var query = itemQuery(service)
+        readKey(account: linearAccount, service: service)
+    }
+
+    static func readKey(account: String, service: String = defaultService) -> KeychainRead {
+        var query = itemQuery(account, service)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -76,26 +88,34 @@ public enum KeychainHelper {
 
     /// Adds or replaces the key. A blank key deletes it.
     public static func saveLinearAPIKey(_ key: String, service: String = defaultService) throws {
-        guard let key = trimmed(key) else { return try deleteLinearAPIKey(service: service) }
+        try saveKey(key, account: linearAccount, service: service)
+    }
+
+    static func saveKey(_ key: String, account: String, service: String = defaultService) throws {
+        guard let key = trimmed(key) else { return try deleteKey(account: account, service: service) }
         let value = [kSecValueData as String: Data(key.utf8)]
-        var status = SecItemUpdate(itemQuery(service) as CFDictionary, value as CFDictionary)
+        var status = SecItemUpdate(itemQuery(account, service) as CFDictionary, value as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(itemQuery(service).merging(value) { $1 } as CFDictionary, nil)
+            status = SecItemAdd(itemQuery(account, service).merging(value) { $1 } as CFDictionary, nil)
         }
         try check(status)
     }
 
     /// Succeeds when there is nothing to delete.
     public static func deleteLinearAPIKey(service: String = defaultService) throws {
-        let status = SecItemDelete(itemQuery(service) as CFDictionary)
+        try deleteKey(account: linearAccount, service: service)
+    }
+
+    static func deleteKey(account: String, service: String = defaultService) throws {
+        let status = SecItemDelete(itemQuery(account, service) as CFDictionary)
         if status != errSecItemNotFound { try check(status) }
     }
 
-    private static func itemQuery(_ service: String) -> [String: Any] {
+    private static func itemQuery(_ account: String, _ service: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: linearAccount,
+            kSecAttrAccount as String: account,
         ]
     }
 

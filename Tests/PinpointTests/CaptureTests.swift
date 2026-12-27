@@ -292,30 +292,3 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         #expect(await BrowserURLReader().url(forBundleID: "com.apple.finder") == nil)
     }
 }
-
-// MARK: - VoiceTranscriber
-
-@Suite struct DictationBufferTests {
-    @Test func replacesPartialsWithinAnUtterance() {
-        var buffer = DictationBuffer()
-        for partial in ["The", "The button", "The button is broken."] { buffer.update(partial) }
-        buffer.update("")
-        #expect(buffer.text == "The button is broken.")
-    }
-
-    @Test func keepsEarlierWordsWhenRecognitionRestarts() {
-        var buffer = DictationBuffer()
-        buffer.update("The save button is broken")
-        buffer.update("It")
-        buffer.update("It should save")
-        #expect(buffer.text == "The save button is broken It should save")
-    }
-
-    @Test func doesNotRepeatAnUtteranceThatContinuesAfterItsEnd() {
-        var buffer = DictationBuffer()
-        buffer.update("Save fails", endsUtterance: true)
-        buffer.update("Save fails on click", endsUtterance: true)
-        buffer.update("Expected a toast")
-        #expect(buffer.text == "Save fails on click Expected a toast")
-    }
-}

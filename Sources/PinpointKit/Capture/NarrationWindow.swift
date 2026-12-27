@@ -1,12 +1,35 @@
 import Foundation
 
 /// The stretch of a session's speech a pin takes its words from.
-struct NarrationWindow: Equatable {
+struct NarrationWindow: Equatable, Sendable {
     let start: Date
     /// When the screen froze.
     let pinnedAt: Date
     /// When the drawing was done.
     let end: Date
+}
+
+/// Everything said in a session, and what each of its highlights quotes from it.
+struct SessionTranscript: Equatable, Sendable {
+    struct Quote: Equatable, Sendable {
+        let narration: PinNarration
+        let sources: [TranscriptSegment.ID]
+    }
+
+    let segments: [TranscriptSegment]
+    let quotes: [PinItem.ID: Quote]
+
+    init(_ passages: [SpokenPassage], startedAt: Date, windows: [PinItem.ID: NarrationWindow]) {
+        let segments = passages.sorted { $0.startedAt < $1.startedAt }.map { passage in
+            (passage, TranscriptSegment(offsetSeconds: max(0, passage.startedAt.timeIntervalSince(startedAt)), text: passage.text))
+        }
+        self.segments = segments.map(\.1)
+        let pins = windows.sorted { $0.value.pinnedAt < $1.value.pinnedAt }
+        let finished = NarrationFinisher.finish(pins.map(\.value), passages: segments.map(\.0))
+        quotes = Dictionary(uniqueKeysWithValues: zip(pins, finished).compactMap { pin, finished in
+            finished.map { (pin.key, Quote(narration: $0.narration, sources: $0.sources.map { segments[$0].1.id })) }
+        })
+    }
 }
 
 /// What a pin quotes once everything said in its session has been read.
@@ -16,10 +39,13 @@ struct FinishedNarration: Equatable {
     let sources: [Int]
 }
 
-/// Lets a pin keep the sentence that was still being said when its drawing was done. The next pin then starts after it.
+/// Gives every pin the words said around it, and the rest of the sentence that was still being said when its drawing
+/// was done. The next pin then starts after it.
 enum NarrationFinisher {
     /// How long someone may pause in the middle of a sentence.
     private static let longestPause: TimeInterval = 5
+    /// How far a sentence is followed, for speech that comes without full stops.
+    private static let longestRest: TimeInterval = 20
 
     private struct Word {
         let text: Substring
@@ -28,65 +54,50 @@ enum NarrationFinisher {
     }
 
     /// - Parameters:
-    ///   - windows: In the order they were pinned.
-    ///   - freezes: When the screen froze for each pin of the session, including those nothing was said for. No sentence
-    ///     is carried on past the next one.
-    /// - Returns: One element per window; nil where what the pin already quotes stays as it is.
-    static func finish(_ windows: [NarrationWindow], passages: [SpokenPassage], freezes: [Date]) -> [FinishedNarration?] {
-        let order = passages.indices.sorted { passages[$0].startedAt < passages[$1].startedAt }
-        // By position, since words read together share one time.
-        let words = order.flatMap { index in
-            zip(SentenceEnd.words(passages[index].text), passages[index].heard).map { Word(text: $0, heardAt: $1, passage: index) }
+    ///   - windows: One for every pin, in the order they were pinned. No sentence is carried on past the next freeze.
+    ///   - passages: In spoken order.
+    /// - Returns: One element per window; nil where nothing was said.
+    static func finish(_ windows: [NarrationWindow], passages: [SpokenPassage]) -> [FinishedNarration?] {
+        let words = passages.enumerated().flatMap { index, passage in
+            zip(SentenceEnd.words(passage.text), passage.heard).map { Word(text: $0, heardAt: $1, passage: index) }
         }
         func position(after date: Date) -> Int { words.firstIndex { $0.heardAt > date } ?? words.count }
 
         var taken = 0
         return windows.map { window in
             let start = position(after: window.start)
-            let lower = max(start, taken)
             let done = position(after: window.end)
-            // Nothing else was said for this pin, and a repeated half sentence is better than nothing.
-            guard lower < done else { return nil }
-            let limit = freezes.filter { $0 > window.end }.min() ?? .distantFuture
+            guard start < done else { return nil }
+            // If the pin before finished its sentence with all of this one's words, both quote them.
+            let lower = max(start, taken) < done ? max(start, taken) : start
+            let nextFreeze = windows.map(\.pinnedAt).filter { $0 > window.end }.min() ?? .distantFuture
+            let limit = min(nextFreeze, window.end.addingTimeInterval(longestRest))
             let upper = sentenceEnd(from: done, in: words, startingAt: lower, before: limit, passages: passages)
-            taken = done
-            let quoted = words[lower..<upper]
-            let sources = order.filter { index in quoted.contains { $0.passage == index } }
-            guard lower > start || upper > done, sources.allSatisfy({ hasWordTimes(passages[$0]) }) else { return nil }
             taken = upper
+            let quoted = words[lower..<upper]
             let frozen = min(max(lower, position(after: window.pinnedAt)), upper)
             return FinishedNarration(
                 narration: PinNarration(
                     before: SecretRedactor.redact(joined(words[lower..<frozen])),
                     during: SecretRedactor.redact(joined(words[frozen..<upper]))
                 ),
-                sources: sources
+                sources: passages.indices.filter { index in quoted.contains { $0.passage == index } }
             )
         }
     }
 
-    /// Where the sentence being said at `done` ends: in the same passage, or in the next one if that followed soon.
+    /// Where the sentence being said at `done` ends, which may be a few passages on.
     private static func sentenceEnd(
         from done: Int, in words: [Word], startingAt lower: Int, before limit: Date, passages: [SpokenPassage]
     ) -> Int {
-        let origin = words[done - 1].passage
         var end = done
         while end < words.count, words[end].heardAt <= limit, !SentenceEnd.isReached(by: words[lower..<end].map(\.text)) {
             let (previous, next) = (words[end - 1], words[end])
-            if next.passage != previous.passage {
-                let mayContinue = previous.passage == origin
-                    || SentenceEnd.words(passages[previous.passage].text).allSatisfy(SentenceEnd.isFiller)
-                let paused = passages[next.passage].startedAt.timeIntervalSince(previous.heardAt)
-                guard mayContinue, paused <= longestPause else { break }
-            }
+            if next.passage != previous.passage,
+               passages[next.passage].startedAt.timeIntervalSince(previous.heardAt) > longestPause { break }
             end += 1
         }
         return end
-    }
-
-    /// Not when its recording was replaced before it was read.
-    private static func hasWordTimes(_ passage: SpokenPassage) -> Bool {
-        SentenceEnd.words(passage.text).count == passage.heard.count
     }
 
     private static func joined(_ words: ArraySlice<Word>) -> String { words.map(\.text).joined(separator: " ") }

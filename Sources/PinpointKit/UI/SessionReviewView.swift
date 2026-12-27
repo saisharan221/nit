@@ -4,6 +4,7 @@ import SwiftUI
 
 /// Everything the review window asks its host to do. The window shows thrown errors inline.
 public struct SessionReviewActions {
+    public var onEditText: @MainActor (PinItem.ID) -> Void
     public var onUpdatePin: @MainActor (PinItem) async throws -> Void
     public var onDeletePin: @MainActor (PinItem.ID) async throws -> Void
     public var onUpdateTranscript: @MainActor ([TranscriptSegment]) async throws -> Void
@@ -21,6 +22,7 @@ public struct SessionReviewActions {
     /// Copying and shipping get the session as it was `reviewed`, taken the moment the user clicked. Export those words,
     /// never what was saved since.
     /// - Parameters:
+    ///   - onEditText: Called on every change the user makes to a pin's title or text.
     ///   - onUpdatePin: Called about 0.4s after the last keystroke, and before copy, ship and close.
     ///   - onUpdateTranscript: The same for the whole transcript, after a line was edited or removed.
     ///   - onUpdateGeneratedTitle: The same for the session's title once it is generated, or cleared because what it was
@@ -34,6 +36,7 @@ public struct SessionReviewActions {
     ///     files duplicates. Empty ships the walkthrough itself. Return the session with `linearIssueIdentifier` and `linearIssueURL` filled in.
     ///   - onReexportBundle: Called after edits or a deletion are saved, to keep `bundle.md` current for MCP.
     public init(
+        onEditText: @escaping @MainActor (PinItem.ID) -> Void = { _ in },
         onUpdatePin: @escaping @MainActor (PinItem) async throws -> Void,
         onDeletePin: @escaping @MainActor (PinItem.ID) async throws -> Void,
         onUpdateTranscript: @escaping @MainActor ([TranscriptSegment]) async throws -> Void = { _ in },
@@ -50,6 +53,7 @@ public struct SessionReviewActions {
         onOpenFolder: @escaping @MainActor () -> Void,
         onReexportBundle: @escaping @MainActor () async throws -> Void
     ) {
+        self.onEditText = onEditText
         self.onUpdatePin = onUpdatePin
         self.onDeletePin = onDeletePin
         self.onUpdateTranscript = onUpdateTranscript
@@ -73,6 +77,10 @@ public final class SessionReviewModel: ObservableObject {
     @Published public var groupIssues: Bool
     @Published public private(set) var isShipping = false
     @Published public private(set) var errorMessage: String?
+    /// What was said is still being read, so there is nothing complete to copy or ship yet.
+    @Published private(set) var isTranscribing: Bool
+    /// How transcribing went, if not as expected.
+    @Published private(set) var notice: String?
     /// Nil shows the walkthrough.
     @Published var selectedPinID: PinItem.ID?
 
@@ -118,8 +126,12 @@ public final class SessionReviewModel: ObservableObject {
         totalBytes: Int,
         groupIssues: Bool,
         actions: SessionReviewActions,
-        polisher: (any TicketPolishing)? = nil
+        polisher: (any TicketPolishing)? = nil,
+        isTranscribing: Bool = false,
+        notice: String? = nil
     ) {
+        self.isTranscribing = isTranscribing
+        self.notice = notice
         self.polisher = polisher
         canPolish = polisher?.availability.isAvailable ?? false
         self.session = session
@@ -128,7 +140,7 @@ public final class SessionReviewModel: ObservableObject {
         self.totalBytes = totalBytes
         self.groupIssues = groupIssues
         self.actions = actions
-        selectedPinID = session.hasNarrationOrVideo ? nil : session.pins.first?.id
+        selectedPinID = isTranscribing || session.hasNarrationOrVideo ? nil : session.pins.first?.id
     }
 
     var selectedPin: PinItem? { session.pins.first { $0.id == selectedPinID } }
@@ -147,10 +159,10 @@ public final class SessionReviewModel: ObservableObject {
         return selectedCount == 1 ? "1 Highlight" : "\(selectedCount) Highlights"
     }
 
-    var canCopy: Bool { session.hasExportableContent }
+    var canCopy: Bool { !isTranscribing && session.hasExportableContent }
 
     /// Either checked pins without an issue yet, or a walkthrough that never had pins.
-    var canShip: Bool { !unshippedSelection.isEmpty || session.canShipWalkthrough }
+    var canShip: Bool { !isTranscribing && (!unshippedSelection.isEmpty || session.canShipWalkthrough) }
 
     var unshippedSelection: [PinItem.ID] {
         session.pins.filter { $0.isSelectedForExport && $0.linearIssueIdentifier == nil }.map(\.id)
@@ -199,6 +211,9 @@ public final class SessionReviewModel: ObservableObject {
             }
         }
         guard pin != original else { return }
+        if pin.title != original.title || pin.note != original.note || pin.expectedBehavior != original.expectedBehavior {
+            actions.onEditText(id)
+        }
         // Checking a highlight for export says nothing about its text.
         var rechecked = original
         rechecked.isSelectedForExport = pin.isSelectedForExport
@@ -260,6 +275,34 @@ public final class SessionReviewModel: ObservableObject {
         unsavedPinIDs.formUnion(changed)
         hasUnsavedTranscript = true
         scheduleSave()
+    }
+
+    // MARK: Transcription
+
+    /// Saves and shows what was said, after every edit already on its way to disk.
+    /// - Parameter edited: Highlights the user has written in, asked again once this is on disk.
+    func take(
+        _ transcript: SessionTranscript,
+        except edited: @escaping @MainActor () -> Set<PinItem.ID>,
+        saving save: @escaping @MainActor () async throws -> Void
+    ) async throws {
+        var failure: (any Error)?
+        _ = await scheduleWrite {
+            do {
+                try await save()
+                self.show(transcript, except: edited())
+            } catch { failure = error }
+        }.value
+        if let failure { throw failure }
+    }
+
+    func show(_ transcript: SessionTranscript, except edited: Set<PinItem.ID>) {
+        session.take(transcript, except: edited)
+    }
+
+    func showTranscription(isRunning: Bool, notice: String?) {
+        isTranscribing = isRunning
+        self.notice = notice
     }
 
     // MARK: Polish
@@ -513,6 +556,7 @@ public final class SessionReviewModel: ObservableObject {
         _ ids: [PinItem.ID],
         _ write: @escaping @MainActor (_ reviewed: QASession, _ copyGeneration: Int) async throws -> Bool
     ) -> Task<Bool, Never> {
+        guard !isTranscribing else { return Task { false } }
         // Outside the task, so copies rank in the order they were asked for.
         let copyGeneration = actions.onBeginCopy()
         let reviewed = freeze(ids)
@@ -639,7 +683,9 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
         groupIssues: Bool,
         pinShortcut: String = HotKeyBindings().pinIssue.displayString,
         actions: SessionReviewActions,
-        polisher: (any TicketPolishing)? = nil
+        polisher: (any TicketPolishing)? = nil,
+        isTranscribing: Bool = false,
+        notice: String? = nil
     ) {
         let model = SessionReviewModel(
             session: session,
@@ -647,7 +693,9 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
             totalBytes: totalBytes,
             groupIssues: groupIssues,
             actions: actions,
-            polisher: polisher
+            polisher: polisher,
+            isTranscribing: isTranscribing,
+            notice: notice
         )
         self.model = model
 
@@ -762,8 +810,8 @@ private struct PinRail: View {
                     Text(PinpointTheme.relativeDate(model.session.startedAt))
                         .font(.system(size: 14, weight: .semibold))
                     Spacer(minLength: 0)
-                    if !model.polishQueue.isEmpty {
-                        Text("Rewriting…").font(.system(size: 12)).foregroundStyle(PinpointTheme.inkSecondary)
+                    if model.isTranscribing || !model.polishQueue.isEmpty {
+                        Text(model.isTranscribing ? "Transcribing…" : "Rewriting…").font(.system(size: 12)).foregroundStyle(PinpointTheme.inkSecondary)
                     }
                 }
                 Text("\(PinpointTheme.highlightCount(model.session.pins.count)) in \(PinpointTheme.clock(model.session.durationSeconds))")
@@ -931,7 +979,8 @@ private struct PinHeader: View {
             }
             .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
             .accessibilityLabel(didCopy ? "Copied" : "Copy Highlight")
-            .help("Copy only this highlight")
+            .help(model.isTranscribing ? "Ready once what you said is transcribed" : "Copy only this highlight")
+            .disabled(model.isTranscribing)
             OpenFolderButton(action: onOpenFolder)
             Button(action: onDelete) { HeaderLabel("Delete") }
                 .buttonStyle(TactileButtonStyle(.destructive, fontSize: 12))
@@ -1511,10 +1560,13 @@ private struct ReviewActionBar: View {
 
     private var shipHelp: String {
         if model.canShip { return "Create Linear issues" }
+        if model.isTranscribing { return "Ready once what you said is transcribed" }
         return model.selectedCount == 0 && !model.session.pins.isEmpty
             ? "Check a highlight to ship it"
             : "Everything here already has an issue"
     }
+
+    private var copyTitle: String { model.isTranscribing ? "Transcribing…" : "Copy \(model.copySubject)" }
 
     private var copyButton: some View {
         Button {
@@ -1530,7 +1582,7 @@ private struct ReviewActionBar: View {
             // Both labels take up the space, so the button keeps its width.
             ZStack {
                 HStack(spacing: 8) {
-                    Text("Copy \(model.copySubject)").monospacedDigit()
+                    Text(copyTitle).monospacedDigit()
                     ShortcutBadge("⌘⇧C", fontSize: 11, opacity: 0.6)
                 }
                 .opacity(copied == nil ? 1 : 0)
@@ -1548,7 +1600,7 @@ private struct ReviewActionBar: View {
         .fixedSize()
         .keyboardShortcut("c", modifiers: [.command, .shift])
         .disabled(!model.canCopy)
-        .accessibilityLabel(copied ?? "Copy \(model.copySubject)")
+        .accessibilityLabel(copied ?? copyTitle)
         .help(model.session.exportsWalkthrough
             ? "Copy the whole session for your AI agent"
             : "Copy only the checked highlights for your AI agent")

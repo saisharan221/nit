@@ -19,6 +19,7 @@ public struct MenuBarView: View {
     @ObservedObject private var permissions: PermissionsManager
     private let liveSession: LiveSessionStatus?
     private let recentSessions: [SessionSummary]
+    private let transcribingSessionIDs: Set<String>
     private let errorMessage: String?
     private let shortcuts: HotKeyBindings
     private let onStartSession: () -> Void
@@ -34,6 +35,7 @@ public struct MenuBarView: View {
     /// - Parameters:
     ///   - liveSession: Nil when idle.
     ///   - recentSessions: Finished sessions, newest first. Only the first five are shown.
+    ///   - transcribingSessionIDs: Those that can't be copied yet.
     ///   - errorMessage: The last thing that went wrong, if it hasn't been resolved.
     ///   - onPinIssue: Also the idle "Quick Pin".
     ///   - onCopyBrief: The value is whether the brief reached the clipboard; only then is "Copied" shown.
@@ -41,6 +43,7 @@ public struct MenuBarView: View {
         permissions: PermissionsManager,
         liveSession: LiveSessionStatus?,
         recentSessions: [SessionSummary],
+        transcribingSessionIDs: Set<String> = [],
         errorMessage: String? = nil,
         shortcuts: HotKeyBindings = HotKeyBindings(),
         onStartSession: @escaping () -> Void,
@@ -56,6 +59,7 @@ public struct MenuBarView: View {
         self.permissions = permissions
         self.liveSession = liveSession
         self.recentSessions = recentSessions
+        self.transcribingSessionIDs = transcribingSessionIDs
         self.errorMessage = errorMessage
         self.shortcuts = shortcuts
         self.onStartSession = onStartSession
@@ -161,6 +165,7 @@ public struct MenuBarView: View {
                 ForEach(recentSessions.prefix(Self.recentLimit)) { session in
                     RecentSessionRow(
                         session: session,
+                        isTranscribing: transcribingSessionIDs.contains(session.id),
                         onReview: { onOpenReview(session.id) },
                         onCopy: { onCopyBrief(session.id) },
                         onDelete: { onDeleteSession(session.id) }
@@ -284,6 +289,7 @@ private struct PermissionsSection: View {
 
 private struct RecentSessionRow: View {
     let session: SessionSummary
+    let isTranscribing: Bool
     let onReview: () -> Void
     let onCopy: () -> Task<Bool, Never>
     let onDelete: () -> Void
@@ -301,7 +307,7 @@ private struct RecentSessionRow: View {
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(session.title == nil && session.pinTitles.isEmpty ? PinpointTheme.inkSecondary : PinpointTheme.ink)
                             .lineLimit(1)
-                        Text(PinpointTheme.relativeDate(session.startedAt))
+                        Text(isTranscribing ? "Transcribing…" : PinpointTheme.relativeDate(session.startedAt))
                             .font(.system(size: 11))
                             .foregroundStyle(PinpointTheme.inkSecondary)
                     }
@@ -322,7 +328,7 @@ private struct RecentSessionRow: View {
         }
         .contextMenu {
             Button("Review", action: onReview)
-            Button("Copy Brief", action: copy)
+            Button("Copy Brief", action: copy).disabled(isTranscribing)
             Divider()
             Button("Delete", role: .destructive, action: onDelete)
         }
@@ -344,6 +350,7 @@ private struct RecentSessionRow: View {
                 Button("Copy Brief", systemImage: didCopy ? "checkmark" : "doc.on.doc", action: copy)
                     .foregroundStyle(didCopy ? PinpointTheme.success : PinpointTheme.ink)
                     .help("Copy Brief")
+                    .disabled(isTranscribing)
                 Button("Delete", systemImage: "trash") { isConfirmingDelete = true }.help("Delete")
             }
             .labelStyle(.iconOnly)

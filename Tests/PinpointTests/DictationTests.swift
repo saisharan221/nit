@@ -7,13 +7,11 @@ import Testing
 
 /// Records what the overlay asks of the microphone.
 @MainActor
-private final class FakeVoice: VoiceTranscribing {
+private final class FakeVoice: VoiceRecording {
     @Published var isRecording = false
     var isContinuous = false
-    @Published var transcript = ""
     @Published var errorMessage: String?
     let levelMeter = AudioLevelMeter()
-    var localModel: WhisperModelManager? { nil }
     private(set) var startCount = 0
     private(set) var stopRequests: [UUID?] = []
     private var current: UUID?
@@ -43,34 +41,13 @@ private final class FakeVoice: VoiceTranscribing {
     }
 }
 
-private func tone(seconds: Double, amplitude: Float, sampleRate: Int = AudioBufferStore.sampleRate) -> [Float] {
+private func tone(seconds: Double, amplitude: Float, sampleRate: Int = PCMResampler.sampleRate) -> [Float] {
     (0..<Int(seconds * Double(sampleRate))).map { amplitude * sin(Float($0) * 2 * .pi * 220 / Float(sampleRate)) }
 }
 
-// MARK: - Audio buffer and level
+// MARK: - Audio level
 
 @Suite struct AudioCaptureTests {
-    @Test func keepsTheNewestTwoMinutesWithStableIndices() {
-        let store = AudioBufferStore(maxSeconds: 2)
-        let second = AudioBufferStore.sampleRate
-        store.append([Float](repeating: 0.1, count: second * 2))
-        store.append([Float](repeating: 0.2, count: second * 2))
-
-        #expect(store.endIndex == second * 4)
-        #expect(store.startIndex == second * 2)
-        // Asking for audio that was dropped starts at the oldest sample still kept.
-        let (start, samples) = store.samples(from: 0)
-        #expect(start == second * 2)
-        #expect(samples.count == second * 2)
-        #expect(samples.allSatisfy { $0 == 0.2 })
-        #expect(store.samples(from: second * 3, to: second * 3 + 10).samples.count == 10)
-    }
-
-    @Test func twoMinutesStayUnderEightMegabytes() {
-        let store = AudioBufferStore()
-        #expect(store.capacity * MemoryLayout<Float>.size < 8_000_000)
-    }
-
     @Test func levelFollowsLoudnessOnADecibelScale() {
         #expect(AudioLevel.normalized(rms: 0) == 0)
         #expect(AudioLevel.normalized(rms: 0.0005) == 0)
@@ -82,13 +59,11 @@ private func tone(seconds: Double, amplitude: Float, sampleRate: Int = AudioBuff
     }
 
     @Test func tellsSpeechFromSilence() {
-        let silence = [Float](repeating: 0.0005, count: AudioBufferStore.sampleRate)
+        let silence = [Float](repeating: 0.0005, count: PCMResampler.sampleRate)
         let speech = tone(seconds: 0.2, amplitude: 0.1)
         #expect(!AudioLevel.containsSpeech(silence[...]))
         // One short word in a long pause still counts.
         #expect(AudioLevel.containsSpeech((silence + speech + silence)[...]))
-        #expect(AudioLevel.endsInSilence(speech + silence, seconds: 0.9))
-        #expect(!AudioLevel.endsInSilence(silence + speech, seconds: 0.9))
     }
 
     @MainActor
@@ -110,13 +85,19 @@ private func tone(seconds: Double, amplitude: Float, sampleRate: Int = AudioBuff
         for channel in 0..<2 {
             for frame in 0..<4800 { buffer.floatChannelData![channel][frame] = 0.2 }
         }
-        let store = AudioBufferStore()
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let writer = AudioClipWriter { folder.appending(path: "audio.tmp-\($0).wav") }
+        writer.open()
         let levels = LevelLog()
-        let sink = AudioTapSink(inputFormat: input, store: store) { levels.append($0) }
+        let sink = AudioTapSink(inputFormat: input, writer: writer, onLevel: { levels.append($0) })
         for _ in 0..<10 { sink.receive(buffer) }
 
         // One second of audio, less the converter's filter delay of a few milliseconds.
-        #expect(abs(store.endIndex - 16_000) < 320)
+        let clips = writer.finish()
+        #expect(clips.count == 1)
+        #expect(try abs(clips[0].samples().count - 16_000) < 320)
         // Ten buffers in a burst are reported once, not ten times.
         #expect(levels.values.count == 1)
         #expect((levels.values.first ?? 0) > 0.5)
@@ -145,43 +126,6 @@ private final class LevelLog: @unchecked Sendable {
         #expect(WhisperTextFilter.clean(WhisperRunner.vocabulary, hadSpeech: true).isEmpty)
     }
 
-    @Test func commitsAtAPause() {
-        let decode = WhisperDecode(segments: [.init(start: 0, text: " The sidebar is broken.")])
-        let plan = LiveSegmentPlanner.plan(decode, hadSpeech: true, start: 1000, end: 33_000, endsInPause: true)
-        #expect(plan == .init(committed: "The sidebar is broken.", open: "", nextStart: 33_000))
-    }
-
-    @Test func keepsShortSpeechOpen() {
-        let decode = WhisperDecode(segments: [.init(start: 0, text: " The sidebar")])
-        let plan = LiveSegmentPlanner.plan(decode, hadSpeech: true, start: 0, end: 32_000, endsInPause: false)
-        #expect(plan == .init(committed: nil, open: "The sidebar", nextStart: 0))
-    }
-
-    @Test func splitsALongSegmentBeforeItsLastSentence() {
-        let rate = AudioBufferStore.sampleRate
-        let decode = WhisperDecode(segments: [
-            .init(start: 0, text: " First point."),
-            .init(start: 9, text: " Second point."),
-            .init(start: 18.5, text: " And then"),
-        ])
-        let plan = LiveSegmentPlanner.plan(decode, hadSpeech: true, start: rate, end: rate * 22, endsInPause: false)
-        #expect(plan.committed == "First point. Second point.")
-        #expect(plan.open == "And then")
-        #expect(plan.nextStart == rate + Int(18.5 * Double(rate)))
-    }
-
-    @Test func revisedTextReplacesRatherThanRepeats() {
-        var buffer = DictationBuffer()
-        buffer.replaceUtterance("The side")
-        buffer.replaceUtterance("The sidebar is")
-        #expect(buffer.text == "The sidebar is")
-        // Whisper may reword the start of a segment; nothing is duplicated.
-        buffer.replaceUtterance("This sidebar is broken")
-        #expect(buffer.text == "This sidebar is broken")
-        buffer.endUtterance()
-        buffer.replaceUtterance("On staging")
-        #expect(buffer.text == "This sidebar is broken On staging")
-    }
 }
 
 // MARK: - Overlay auto-listen
@@ -333,76 +277,30 @@ private final class LevelLog: @unchecked Sendable {
     }
 }
 
-// MARK: - Live Whisper, end to end
+// MARK: - Whisper, end to end
 
 /// Opt-in: set `PINPOINT_WHISPER_BASE` to a folder holding `models/…` as Pinpoint lays it out, and
-/// `PINPOINT_WHISPER_AUDIO` to a 16 kHz speech recording.
+/// `PINPOINT_WHISPER_AUDIO` to a speech recording longer than 30 seconds.
 @MainActor
-@Suite struct LiveWhisperIntegrationTests {
+@Suite struct WhisperIntegrationTests {
     private nonisolated static let environment = ProcessInfo.processInfo.environment
 
     @Test(.enabled(if: environment["PINPOINT_WHISPER_BASE"] != nil && environment["PINPOINT_WHISPER_AUDIO"] != nil))
-    func streamsWordsWhileSpeakingAndKeepsTheLastOnes() async throws {
+    func readsALongRecordingInOnePass() async throws {
         let base = URL(fileURLWithPath: try #require(Self.environment["PINPOINT_WHISPER_BASE"]))
-        let file = try AVAudioFile(forReading: URL(fileURLWithPath: try #require(Self.environment["PINPOINT_WHISPER_AUDIO"])))
-        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)))
-        try file.read(into: buffer)
-
+        let clip = AudioClip(
+            startedAt: Date(timeIntervalSince1970: 0), url: URL(fileURLWithPath: try #require(Self.environment["PINPOINT_WHISPER_AUDIO"]))
+        )
         let model = WhisperModelManager(variant: .accurate, baseURL: base)
-        model.prepare()
-        let loadStart = Date()
-        while !model.isReady, Date().timeIntervalSince(loadStart) < 120 {
-            if case .failed(let message) = model.status { Issue.record("\(message)"); return }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        let runner = try #require(model.runner)
-
-        let store = AudioBufferStore()
-        var dictation = DictationBuffer()
-        var updates = 0
-        let live = WhisperLiveTranscription(store: store, runner: runner) { update in
-            updates += 1
-            switch update {
-            case .open(let text): dictation.replaceUtterance(text)
-            case .committed(let text):
-                dictation.replaceUtterance(text)
-                dictation.endUtterance()
-            }
-        }
-        live.start()
-
-        // Played in at real time, 100 ms at a time, like the microphone tap.
-        let sink = AudioTapSink(inputFormat: file.processingFormat, store: store) { _ in }
-        let chunk = AVAudioFrameCount(file.processingFormat.sampleRate / 10)
-        var heardWhileSpeaking = ""
-        var offset: AVAudioFrameCount = 0
-        while offset < buffer.frameLength {
-            let length = min(chunk, buffer.frameLength - offset)
-            let piece = try #require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: length))
-            piece.frameLength = length
-            for channel in 0..<Int(file.processingFormat.channelCount) {
-                piece.floatChannelData![channel].update(from: buffer.floatChannelData![channel] + Int(offset), count: Int(length))
-            }
-            sink.receive(piece)
-            offset += length
-            try await Task.sleep(for: .milliseconds(100))
-            if offset > buffer.frameLength / 2, heardWhileSpeaking.isEmpty { heardWhileSpeaking = dictation.text }
-        }
-        // Stop right after the last word: the tail decode must still catch it.
-        let finishStart = Date()
-        await live.finish(timeout: .seconds(2))
-        let finishTime = Date().timeIntervalSince(finishStart)
-        let text = dictation.text.lowercased()
-        print("live whisper: load \(loadStart.distance(to: finishStart)) s, tail \(finishTime) s, \(updates) updates")
-        print("live whisper mid-speech: \(heardWhileSpeaking)")
-        print("live whisper final: \(dictation.text)")
-
-        #expect(!heardWhileSpeaking.isEmpty)
-        #expect(text.contains("sidebar"))
-        #expect(text.contains("github"))
-        #expect(text.contains("linear"))
-        #expect(!text.contains("blank_audio"))
-        #expect(finishTime < 2.5)
+        let began = Date()
+        let runner = try await model.loadedRunner()
+        let loaded = Date()
+        let speech = try await runner.transcribe(clip.samples())
+        print("whisper: load \(loaded.timeIntervalSince(began)) s, read \(Date().timeIntervalSince(loaded)) s")
+        for line in speech { print("whisper: [\(line.start)–\(line.end)] \(line.text)") }
+        #expect(speech.contains { $0.start > 30 })
+        #expect(zip(speech, speech.dropFirst()).allSatisfy { $0.start <= $1.start })
+        #expect(speech.allSatisfy { !$0.text.isEmpty || $0.end >= $0.start })
     }
 }
 

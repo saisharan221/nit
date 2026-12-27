@@ -89,8 +89,8 @@ public final class PermissionsManager: ObservableObject {
         if speechRecognition == .denied { return openSettings(for: .speechRecognition) }
         NSApp.activate(ignoringOtherApps: true)
         // One at a time, and refusing the first doesn't skip the second. The outcome is read below.
-        try? await VoiceTranscriber.requestPermissions(speech: false)
-        try? await VoiceTranscriber.requestPermissions(speech: true)
+        try? await VoicePermissions.requestMicrophone()
+        try? await VoicePermissions.requestSpeechRecognition()
         refresh()
     }
 

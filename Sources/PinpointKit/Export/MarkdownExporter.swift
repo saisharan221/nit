@@ -19,6 +19,8 @@ public enum MarkdownExporter {
             "- **Started:** \(format(session.startedAt, "yyyy-MM-dd HH:mm:ss xxx"))",
             "- **Duration:** \(duration)",
             "- **Highlights:** \(pins.count)\(isPartial ? " selected of \(session.pins.count)" : "")",
+            session.endedAt != nil && !SessionStore.temporaryAudio(in: sessionDirectory).isEmpty
+                ? "- **Transcript:** Still being written. Read this session again in a moment." : nil,
             video.map { "- **Video:** `\($0.path)`" },
             "- **Session JSON:** `\(sessionDirectory.appendingPathComponent("session.json").path)`",
         ].compactMap(\.self).joined(separator: "\n")

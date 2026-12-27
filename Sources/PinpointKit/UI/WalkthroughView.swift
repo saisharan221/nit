@@ -21,6 +21,16 @@ struct WalkthroughView: View {
                         .clipShape(.rect(cornerRadius: PinpointTheme.cardRadius, style: .continuous))
                         .accessibilityLabel("Session recording")
                 }
+                if model.isTranscribing {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Transcribing walkthrough…")
+                    }
+                    .foregroundStyle(PinpointTheme.inkSecondary)
+                    .accessibilityElement(children: .combine)
+                } else if let notice = model.notice {
+                    Note(notice)
+                }
                 if !model.session.exportsWalkthrough {
                     Text(model.selectedCount == 0
                         ? "Every highlight is unchecked, so nothing is copied or shipped."
@@ -28,7 +38,7 @@ struct WalkthroughView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(PinpointTheme.inkSecondary)
                 }
-                if entries.isEmpty, player == nil {
+                if entries.isEmpty, player == nil, !model.isTranscribing {
                     ContentUnavailableView(
                         "Nothing was captured",
                         systemImage: "waveform",

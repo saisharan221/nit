@@ -36,15 +36,15 @@ Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xc
 
 ## Why Pinpoint
 
-- **One walkthrough, not five interrupted bug reports.** Keep browsing and talking naturally — every word is transcribed offline on Apple Silicon and synced to every page, click, and a lightweight local H.265 recording.
+- **One walkthrough, not five interrupted bug reports.** Keep browsing and talking naturally — every word is transcribed on your Mac when you end the session and synced to every page, click, and a lightweight local H.265 recording.
 - **Sketch what you mean — zero forms.** Press `⌘⇧P` to freeze the screen, circle what's broken or draw an arrow to where it should go while still talking, hit `Return`, and keep moving. Nothing to type.
 - **Full context for AI agents *and* non-technical teammates.** Your co-founder connects **Claude Desktop** in one click; engineers connect **Claude Code, Codex, Cursor, Antigravity, VS Code, or T3 Code** over local MCP. No cloud uploads, no browser-extension lock-in, works on any Mac app or browser.
 
 ## How it works
 
-1. **Start** · `⌘⇧R` · Stay in user mode and think out loud. Offline WhisperKit captures your full narration while Pinpoint quietly records clicks, URLs, and a lightweight screen video (`~3.5 MB/min`).
+1. **Start** · `⌘⇧R` · Stay in user mode and think out loud. Pinpoint quietly records your narration, clicks, URLs, and a lightweight screen video (`~3 MB/min`). Nothing is transcribed yet, so your Mac stays cool.
 2. **Sketch & point** · `⌘⇧P` · Screen freezes instantly without stopping your voice. Circle an element (`1`), box it (`2`), or draw an arrow (`3`), hit `Return` (or `Space`), and drop right back into your app.
-3. **Hand it off** · `⌘⇧E` · Review your unified timeline — playable video, editable transcript, and anchored sketches — then let your AI pull it via MCP, copy the brief, or ship structured tickets straight to Linear.
+3. **Hand it off** · `⌘⇧E` · Review opens at once and your words are transcribed in one pass. Check your unified timeline — playable video, editable transcript, and anchored sketches — then let your AI pull it via MCP, copy the brief, or ship structured tickets straight to Linear.
 
 > You don't even have to sketch or pin anything — talking through a session produces a complete, timestamped walkthrough your AI can act on.
 
@@ -132,8 +132,10 @@ pinpoint --show <id>   # specific session as Markdown
 
 <br>
 
-- **Featherweight native Swift:** ~12 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3.5 MB/min for hardware H.265 video (toggleable in Settings).
-- **100% offline speech:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs locally on the Apple Neural Engine (~218 MB one-time model download). Audio never leaves your Mac.
+- **Featherweight native Swift:** ~12 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3 MB/min for 10 fps hardware H.265 video (toggleable in Settings).
+- **Offline speech by default:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs on the Apple Neural Engine (~218 MB one-time model download), once per session, and leaves memory after 5 idle minutes.
+- **Optional cloud speech:** Choose Groq or OpenAI in **Settings → Voice & Capture** and add your own API key, kept in the macOS Keychain. Audio is then sent when you end a session. If the service fails, a downloaded Whisper model takes over.
+- **Your voice isn't kept:** The recording is deleted as soon as it is transcribed, or if that fails, you quit, or the app crashes (at the next launch).
 - **On-device rewrite:** On macOS 26 with Apple Intelligence, dictated highlights become clear tickets, and every session gets a short title, with Apple's local model. No API key, no download, nothing leaves your Mac.
 - **No cloud backend:** Everything lives in `~/.pinpoint/sessions/` until you choose to copy, pull via MCP, or ship to Linear.
 - **Automatic scrubbing:** Recognized tokens, keys, and OAuth redirect parameters are redacted from URLs and transcripts before saving. Raw keystrokes are never logged, and video/keyframes pause automatically during macOS Secure Input (password fields).
@@ -160,7 +162,7 @@ NOTARY_PROFILE=pinpoint VERSION=2.0.0 \
 **Building locally?** Create a self-signed *Code Signing* certificate named `Pinpoint Local Dev` in Keychain Access and trust it for code signing.
 `build-app.sh` picks it up automatically, so macOS keeps your Screen Recording, Accessibility and Mic permissions across rebuilds.
 
-Run the test suite (`339` tests):
+Run the test suite (`391` tests):
 
 ```sh
 D=/Library/Developer/CommandLineTools/Library/Developer

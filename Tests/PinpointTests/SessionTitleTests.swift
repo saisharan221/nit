@@ -89,11 +89,6 @@ private func summary(_ session: QASession) -> SessionSummary {
     @Test(arguments: ["[", "]", "[BLANK_AUDIO", "[BLANK_AUDIO]", "BLANK_AUDIO]", "[ Silence", "[Music", "[Music playing...", "...", "…", "- ?!", "♪ ["])
     func noiseNeverBecomesASegmentOrATitle(noise: String) {
         #expect(WhisperTextFilter.clean(noise, hadSpeech: true).isEmpty)
-        let decode = WhisperDecode(segments: [.init(start: 0, text: noise)])
-        for endsInPause in [true, false] {
-            let plan = LiveSegmentPlanner.plan(decode, hadSpeech: true, start: 0, end: 16_000 * 25, endsInPause: endsInPause)
-            #expect(plan.committed == nil && plan.open.isEmpty)
-        }
         // A session saved before noise was filtered.
         var session = QASession(id: "s", transcriptSegments: [.init(offsetSeconds: 0, text: noise)])
         #expect(summary(session).narrationPreview == nil && summary(session).displayTitle == "Session")

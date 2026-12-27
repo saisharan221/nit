@@ -104,7 +104,7 @@ public enum VoiceFeedbackStructurer {
 }
 
 /// What was said around a pin, split where the screen froze.
-struct PinNarration: Equatable {
+struct PinNarration: Equatable, Sendable {
     private let before: String
     private let during: String
 

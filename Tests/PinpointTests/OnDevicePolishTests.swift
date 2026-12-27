@@ -63,12 +63,8 @@ private func withReview(
         for (offset, text) in sentences.enumerated() {
             let segment = TranscriptSegment(offsetSeconds: Double(offset), text: text)
             try await store.addTranscriptSegment(segment, sessionID: id)
-            let pin = SessionController.makePin(
-                from: PinDraft(note: text, rawVoiceTranscript: text), createdAt: Date(), appName: "Arc",
-                windowTitle: nil, url: nil, reproSteps: []
-            )
+            let pin = dictatedPin(text, from: [segment.id])
             try await store.addPin(pin, annotatedPNG: nil, croppedPNG: nil, sessionID: id)
-            try await store.linkNarration([pin.id: [segment.id]], sessionID: id)
         }
         let session = try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
         let model = SessionReviewModel(
@@ -588,10 +584,7 @@ private func withReview(
         let polisher = FakePolisher(polished, holds: true)
         try await withController(SessionEnvironment(polisher: polisher)) { controller, store, pasteboard in
             let id = try await store.createSession().id
-            let draft = PinDraft(note: "Export is dead.", rawVoiceTranscript: "Export is dead.")
-            let pin = SessionController.makePin(
-                from: draft, createdAt: Date(), appName: "Arc", windowTitle: nil, url: nil, reproSteps: []
-            )
+            let pin = dictatedPin("Export is dead.")
             try await store.addPin(pin, annotatedPNG: nil, croppedPNG: nil, sessionID: id)
             // Holds the copy between the click and reading the session from disk.
             let gate = RenderGate()
@@ -665,12 +658,7 @@ private func withReview(
             if prompt.contains("First") { try await Task.sleep(for: .seconds(60)) }
             return .init(title: "Rewritten", observed: "Rewritten.", expectedBehavior: "", kind: "bug")
         }
-        let session = QASession(id: "s", pins: ["First is broken.", "Second is broken."].map {
-            SessionController.makePin(
-                from: PinDraft(note: $0, rawVoiceTranscript: $0), createdAt: Date(), appName: "Arc",
-                windowTitle: nil, url: nil, reproSteps: []
-            )
-        })
+        let session = QASession(id: "s", pins: ["First is broken.", "Second is broken."].map { dictatedPin($0) })
         let review = SessionReviewModel(
             session: session, directory: URL(fileURLWithPath: "/tmp/s"), totalBytes: 0, groupIssues: false,
             actions: SessionReviewActions(
