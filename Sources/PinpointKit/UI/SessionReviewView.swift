@@ -1183,7 +1183,7 @@ private struct PinHeader: View {
 
     var body: some View {
         DetailHeader(
-            title: "Highlight \(pin.index) in \(pin.appName)",
+            title: pin.placeTitle,
             help: pin.createdAt.formatted(date: .abbreviated, time: .standard)
         ) {
             if model.canPolish, !(pin.rawVoiceTranscript ?? pin.note).isEmpty { polishButton }

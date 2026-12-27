@@ -1095,13 +1095,13 @@ public final class SessionController: ObservableObject {
                     try await Task.detached { try KeychainHelper.deleteLinearAPIKey() }.value
                 },
                 onResolveKeyStatus: {
-                    await Task.detached { APIKeyStatus(KeychainHelper.resolveLinearAPIKey()) }.value
+                    await Task.detached { KeychainHelper.linearAPIKeyStatus() }.value
                 },
                 onSaveCloudKey: { key, api in
                     try await Task.detached { try KeychainHelper.saveKey(key, account: api.keyAccount) }.value
                 },
-                onResolveCloudKeyStatus: { [read = environment.cloudKey] api in
-                    await Task.detached { APIKeyStatus(read(api)) }.value
+                onResolveCloudKeyStatus: { api in
+                    await Task.detached { KeychainHelper.status(account: api.keyAccount) }.value
                 },
                 onMeasureDiskUsage: { [store] in await store.totalDiskUsage() },
                 onPruneSessions: { [weak self] cutoff in

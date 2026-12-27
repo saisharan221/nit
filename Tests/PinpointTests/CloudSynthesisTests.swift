@@ -327,6 +327,20 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(60)) }
 // MARK: - Settings and storage
 
 @Suite struct WritingProviderSettingsTests {
+    @Test func suggestsTheSpeechServiceOnlyWhileTicketsAreWrittenOnThisMac() {
+        var settings = PinpointSettings()
+        #expect(settings.suggestedWritingProvider == nil)
+        for (speech, writing) in [(TranscriptionProvider.openai, WritingProvider.openai), (.groq, .groq)] {
+            settings.transcriptionProvider = speech
+            settings.writingProvider = .appleOnDevice
+            #expect(settings.suggestedWritingProvider == writing)
+            for chosen in [writing, .anthropic] {
+                settings.writingProvider = chosen
+                #expect(settings.suggestedWritingProvider == nil)
+            }
+        }
+    }
+
     @Test func isAppleUnlessChosenAndNeverHoldsAKey() throws {
         let old = try JSONDecoder().decode(PinpointSettings.self, from: Data(#"{"linearTeamKey":"VID"}"#.utf8))
         #expect(old.writingProvider == .appleOnDevice)
@@ -1053,7 +1067,7 @@ extension QASession {
             stored = key
             running -= 1
         }
-        func read() async -> APIKeyStatus { APIKeyStatus(stored.map(KeychainRead.found) ?? .missing) }
+        func read() async -> APIKeyStatus { APIKeyStatus(source: stored == nil ? .none : .keychain, maskedKey: stored) }
 
         // Reads the empty Keychain, and is held up until after the changes below were asked for.
         let early = Task {
@@ -1081,7 +1095,7 @@ extension QASession {
         #expect(stored == nil)
         gate.open()
 
-        let expected = APIKeyStatus(.found("sk-second-key-9876") as KeychainRead)
+        let expected = APIKeyStatus(source: .keychain, maskedKey: "sk-second-key-9876")
         #expect(await early.value == expected)
         #expect(await during.value == expected)
         try await save.value

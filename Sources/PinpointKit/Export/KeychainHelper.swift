@@ -1,8 +1,9 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 public enum KeySource: String, Sendable {
-    /// `keychainDenied`: nothing usable was found, and macOS refused to read the saved key.
+    /// `keychainDenied`: nothing usable was found, and macOS refused to look at the saved key.
     case keychain, environment, keychainDenied, none
 }
 
@@ -26,23 +27,15 @@ public enum LinearKeyResolution: Equatable, Sendable {
     }
 }
 
-/// What Settings shows about a key: where it is, and enough of it to recognize.
+/// What Settings shows about a key. A saved one is never read for this, so there is nothing of it to show.
 public struct APIKeyStatus: Equatable, Sendable {
     public let source: KeySource
-    /// For example "lin_api_••••••••1a2b". Nil when there is no key.
+    /// For example "lin_api_••••••••1a2b". Only for a key from the environment.
     public let maskedKey: String?
 
-    public init(_ resolution: LinearKeyResolution) {
-        source = resolution.source
-        maskedKey = resolution.key.map(Self.mask)
-    }
-
-    init(_ read: KeychainRead) {
-        switch read {
-        case .found(let key): (source, maskedKey) = (.keychain, Self.mask(key))
-        case .denied: (source, maskedKey) = (.keychainDenied, nil)
-        case .missing: (source, maskedKey) = (.none, nil)
-        }
+    init(source: KeySource, maskedKey: String? = nil) {
+        self.source = source
+        self.maskedKey = maskedKey
     }
 
     /// Keeps the last four characters, and nothing at all of a key too short to spare them.
@@ -63,6 +56,34 @@ enum KeychainRead: Equatable {
 public enum KeychainHelper {
     public static let defaultService = "com.videntic.pinpoint"
     public static let linearAccount = "LINEAR_API_KEY"
+
+    // MARK: Status
+
+    /// Whether a key is saved, without reading it: asking for the key itself is what makes macOS show a prompt.
+    static func status(account: String, service: String = defaultService) -> APIKeyStatus {
+        let status = SecItemCopyMatching(statusQuery(account: account, service: service) as CFDictionary, nil)
+        if deniedStatuses.contains(status) { return APIKeyStatus(source: .keychainDenied) }
+        return APIKeyStatus(source: status == errSecSuccess ? .keychain : .none)
+    }
+
+    static func statusQuery(account: String, service: String) -> [String: Any] {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return itemQuery(account, service).merging([
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: context,
+        ]) { $1 }
+    }
+
+    /// Looks in the same order as `resolveLinearAPIKey`.
+    static func linearAPIKeyStatus(
+        service: String = defaultService, environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> APIKeyStatus {
+        let saved = status(account: linearAccount, service: service)
+        guard saved.source == .none, let key = trimmed(environment[linearAccount]) else { return saved }
+        return APIKeyStatus(source: .environment, maskedKey: APIKeyStatus.mask(key))
+    }
 
     // MARK: Keychain
 
@@ -93,12 +114,10 @@ public enum KeychainHelper {
 
     static func saveKey(_ key: String, account: String, service: String = defaultService) throws {
         guard let key = trimmed(key) else { return try deleteKey(account: account, service: service) }
+        // An updated item would still trust only the build that first saved it, and prompt in this one.
+        try deleteKey(account: account, service: service)
         let value = [kSecValueData as String: Data(key.utf8)]
-        var status = SecItemUpdate(itemQuery(account, service) as CFDictionary, value as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(itemQuery(account, service).merging(value) { $1 } as CFDictionary, nil)
-        }
-        try check(status)
+        try check(SecItemAdd(itemQuery(account, service).merging(value) { $1 } as CFDictionary, nil))
     }
 
     /// Succeeds when there is nothing to delete.
@@ -107,8 +126,20 @@ public enum KeychainHelper {
     }
 
     static func deleteKey(account: String, service: String = defaultService) throws {
-        let status = SecItemDelete(itemQuery(account, service) as CFDictionary)
+        var status = SecItemDelete(itemQuery(account, service) as CFDictionary)
+        if status == errSecInvalidOwnerEdit { status = deleteItemOfAnotherBuild(account, service) }
         if status != errSecItemNotFound { try check(status) }
+    }
+
+    /// `SecItemDelete` refuses items that another build saved. The older call deletes them, without a prompt.
+    private static func deleteItemOfAnotherBuild(_ account: String, _ service: String) -> OSStatus {
+        var query = itemQuery(account, service)
+        query[kSecReturnRef as String] = true
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let item else { return status }
+        let legacyItem: any LegacyKeychainItem = item as! SecKeychainItem
+        return legacyItem.delete()
     }
 
     private static func itemQuery(_ account: String, _ service: String) -> [String: Any] {
@@ -146,4 +177,14 @@ public enum KeychainHelper {
         guard let key = key?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
         return key
     }
+}
+
+/// Calls the deprecated API through a protocol, which keeps the build free of warnings. It has no replacement.
+private protocol LegacyKeychainItem {
+    func delete() -> OSStatus
+}
+
+extension SecKeychainItem: LegacyKeychainItem {
+    @available(macOS, deprecated: 10.10)
+    func delete() -> OSStatus { SecKeychainItemDelete(self) }
 }

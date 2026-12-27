@@ -150,7 +150,7 @@ scripts/
 
 ## 7. Linear Ticket Strategy
 - Team key is empty by default: a workspace with one team is picked automatically, otherwise shipping asks for a team key and lists the choices.
-- Key resolution order: macOS Keychain (saved in Settings) → `LINEAR_API_KEY` env var. A denied Keychain read is reported separately from a missing key.
+- Key resolution order: macOS Keychain (saved in Settings) → `LINEAR_API_KEY` env var. A denied Keychain read is reported separately from a missing key. Settings only checks that a key exists, which never prompts; saving replaces the item, so the running build owns it.
 - Optional default status and label (Settings) are matched by name, ignoring case. Linear filters both by name, so long lists are never cut off: the status comes with the team lookup, and one more request finds the label among those of the team, its parent teams and the workspace. A name Linear doesn't have is left out, never an error.
 - Upload flow: `fileUpload` mutation → `PUT` the file to the signed URL with returned headers (at most 4 uploads at once) → `issueCreate` with `![Annotated](<assetUrl>)` embedded in the description → `commentCreate` with the technical context.
 - Two layers (`LinearTicket`): the description holds only what a person needs at a glance (observed, expected, page, one screenshot, recording). The first comment holds the timeline, raw voice, zoomed crop, repro steps, telemetry and window title, and is skipped when there is none of that. The issue is saved before the comment is posted, and a failed comment is logged, never an error. A retry finds the issue by its marker (`pinpoint-id`) and the comment by its own (`pinpoint-context`), and posts only what Linear says is missing.

@@ -24,6 +24,16 @@ private func names(_ places: (app: String, title: String?, url: String?)...) -> 
     }
 
     @Test(arguments: [
+        ("Strawberry", "Project | Videntic", "http://localhost:3000/project", "Highlight 1 in Videntic"),
+        ("Strawberry", "localhost:3000", "http://localhost:3000", "Highlight 1"),
+        ("Google Chrome", nil, nil, "Highlight 1"), ("Unknown", nil, nil, "Highlight 1"),
+        ("Vidcode", "main.swift", nil, "Highlight 1 in Vidcode"),
+    ] as [(String, String?, String?, String)])
+    func aHighlightIsNamedAfterTheProduct(app: String, title: String?, url: String?, expected: String) {
+        #expect(PinItem(index: 1, appName: app, windowTitle: title, url: url).placeTitle == expected)
+    }
+
+    @Test(arguments: [
         ("Project | Videntic", "Videntic"), ("Sira - Videntic", "Videntic"), ("Billing — Acme", "Acme"),
         ("(3) Inbox – Acme", "Acme"), ("Videntic | Dashboard", "Videntic"), ("Project | Videntic - Google Chrome", "Videntic"),
         ("Project", nil), ("New Tab", nil), ("Dashboard | Settings", nil), ("Sign-up flow", "Sign-up flow"),

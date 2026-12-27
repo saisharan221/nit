@@ -1270,7 +1270,7 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
         #expect(KeychainHelper.readKey(account: "groq-api-key", service: service) == .found("gsk_abcdefghijklmnop1a2b"))
         #expect(KeychainHelper.readKey(account: "openai-api-key", service: service) == .missing)
         #expect(KeychainHelper.readLinearAPIKey(service: service) == .missing)
-        #expect(APIKeyStatus(KeychainHelper.readKey(account: "groq-api-key", service: service)).maskedKey == "gsk_••••••••1a2b")
+        #expect(KeychainHelper.status(account: "groq-api-key", service: service) == APIKeyStatus(source: .keychain))
         // Saving nothing clears it.
         try KeychainHelper.saveKey("", account: "groq-api-key", service: service)
         #expect(KeychainHelper.readKey(account: "groq-api-key", service: service) == .missing)

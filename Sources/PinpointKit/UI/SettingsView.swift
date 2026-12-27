@@ -30,7 +30,7 @@ public struct SettingsActions {
         onClearLinearKey: @escaping @MainActor () async throws -> Void,
         onResolveKeyStatus: @escaping @MainActor () async -> APIKeyStatus,
         onSaveCloudKey: @escaping @MainActor (String, CloudAPI) async throws -> Void = { _, _ in },
-        onResolveCloudKeyStatus: @escaping @MainActor (CloudAPI) async -> APIKeyStatus = { _ in APIKeyStatus(.missing as KeychainRead) },
+        onResolveCloudKeyStatus: @escaping @MainActor (CloudAPI) async -> APIKeyStatus = { _ in APIKeyStatus(source: .none) },
         onMeasureDiskUsage: @escaping @MainActor () async -> Int,
         onPruneSessions: @escaping @MainActor (_ cutoff: Date) async throws -> Int,
         onOpenDataFolder: @escaping @MainActor () -> Void
@@ -448,11 +448,15 @@ private struct APIKeyRow: View {
     @Binding var key: String
     @FocusState private var isFocused: Bool
 
+    private var prompt: String {
+        status?.source == .keychain ? "Saved in Keychain" : status?.maskedKey ?? placeholder
+    }
+
     private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         SettingsRow(title: "API key") {
-            SecureField("API key", text: $key, prompt: Text(status?.maskedKey ?? placeholder))
+            SecureField("API key", text: $key, prompt: Text(prompt))
                 .labelsHidden()
                 .font(.system(size: 12, design: .monospaced))
                 .focused($isFocused)
@@ -806,6 +810,13 @@ private struct VoiceSettings: View {
                     revision: $keyRevision, actions: actions, keychain: actions.keychain
                 )
                 .id(api.keyAccount)
+                if let provider = settings.suggestedWritingProvider {
+                    RowDivider()
+                    SettingsButton("Use \(provider.label) for ticket summaries too", .ghost) { settings.writingProvider = provider }
+                        .help("Uses the same key. Sends redacted text, never audio or screenshots.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 8)
+                }
             } else {
                 localRows
             }

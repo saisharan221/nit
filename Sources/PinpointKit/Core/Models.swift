@@ -474,6 +474,13 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         return "\(type.label) \(index)"
     }
 
+    /// For example "Highlight 1 in Videntic". Names the app or the site, never the browser.
+    var placeTitle: String {
+        let place = AppContextNaming.Place(appName: appName, windowTitle: windowTitle, url: url)
+        let product = AppContextNaming.productNames(in: [place]).first
+        return "Highlight \(index)" + (product.map { " in \($0)" } ?? "")
+    }
+
     /// Takes what the review window may change. Issue links and asset paths stay as stored. A raw transcript, a
     /// generated-title flag or a link to the transcript can be cleared but never brought back, except that a pin
     /// without a title can get a generated one.
@@ -975,6 +982,16 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         webBridgePort = try values.decodeIfPresent(UInt16.self, forKey: .webBridgePort) ?? defaults.webBridgePort
         hasCompletedOnboarding = try values.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)
             ?? defaults.hasCompletedOnboarding
+    }
+
+    /// The service already used for speech, while tickets are still written on this Mac.
+    var suggestedWritingProvider: WritingProvider? {
+        guard writingProvider == .appleOnDevice else { return nil }
+        return switch transcriptionProvider {
+        case .local: nil
+        case .groq: .groq
+        case .openai: .openai
+        }
     }
 }
 
