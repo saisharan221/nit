@@ -70,6 +70,10 @@ func withController(
     environment.pasteboard = pasteboard
     // Never this Mac's Keychain.
     environment.legacyKeychain = FakeKeychain().legacy
+    // Never this Mac's AI apps.
+    environment.agentConnector = AgentConnector(
+        homeURL: base.appending(path: "home"), executablePath: "/nowhere/Nit", applicationDirectories: []
+    )
     try await body(SessionController(store: store, settingsStore: settingsStore, environment: environment), store, pasteboard)
 }
 

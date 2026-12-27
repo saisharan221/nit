@@ -14,6 +14,7 @@ public struct SettingsActions {
     var onResolveCloudKeyStatus: @MainActor (CloudAPI) async -> APIKeyStatus
     /// Outlives the window, so reopening it can't overtake a change still under way.
     let keychain: KeychainAccounts
+    let connections: AgentConnections
     public var onMeasureDiskUsage: @MainActor () async -> Int
     public var onPruneSessions: @MainActor (_ cutoff: Date) async throws -> Int
     public var onOpenDataFolder: @MainActor () -> Void
@@ -26,6 +27,7 @@ public struct SettingsActions {
     @MainActor
     init(
         keychain: KeychainAccounts = KeychainAccounts(),
+        connections: AgentConnections,
         onSaveSettings: @escaping @MainActor (NitSettings) throws -> Void,
         onRecordingShortcut: @escaping @MainActor (Bool) -> Void,
         onSaveLinearKey: @escaping @MainActor (String) async throws -> Void,
@@ -39,6 +41,7 @@ public struct SettingsActions {
         onOpenDataFolder: @escaping @MainActor () -> Void
     ) {
         self.keychain = keychain
+        self.connections = connections
         self.onSaveSettings = onSaveSettings
         self.onRecordingShortcut = onRecordingShortcut
         self.onSaveLinearKey = onSaveLinearKey
@@ -155,7 +158,7 @@ public struct SettingsView: View {
     @State private var keyStatus: APIKeyStatus?
     @State private var saveError: String?
     @State private var isRestoringShortcuts = false
-    @StateObject private var connections: AgentConnections
+    @ObservedObject private var connections: AgentConnections
     @ObservedObject private var permissions: PermissionsManager
     @ObservedObject private var voiceModel: WhisperModelManager
     @State private var polishAvailability: OnDeviceAvailability
@@ -175,7 +178,6 @@ public struct SettingsView: View {
             voiceModel: voiceModel,
             polisher: polisher,
             actions: actions,
-            connector: .forCurrentUser(),
             section: .aiApps
         )
     }
@@ -186,12 +188,11 @@ public struct SettingsView: View {
         voiceModel: WhisperModelManager,
         polisher: any TicketPolishing,
         actions: SettingsActions,
-        connector: AgentConnector,
         section: SettingsSection
     ) {
         _settings = State(initialValue: settings)
         _section = State(initialValue: section)
-        _connections = StateObject(wrappedValue: AgentConnections(connector: connector))
+        connections = actions.connections
         self.permissions = permissions
         self.voiceModel = voiceModel
         self.polisher = polisher
@@ -484,64 +485,153 @@ private struct APIKeyRow: View {
 
 // MARK: - AI Apps
 
-/// Which AI apps are here and connected. Reads and writes their settings off the main thread.
+/// Which AI apps are here and connected. Reads and writes their settings off the main thread, one change at a time, so
+/// connecting at launch can't undo what the user clicks meanwhile. Settings and the welcome guide share it.
 @MainActor
 final class AgentConnections: ObservableObject {
     /// Empty until the first `refresh()`.
     @Published private(set) var statuses: [AgentApp: AgentConnectionStatus] = [:]
-    @Published private(set) var isBusy = false
     @Published private(set) var errorMessage: String?
     /// Claude Desktop reads its settings only when it opens.
     @Published private(set) var needsClaudeRestart = false
+    @Published private var pending = 0
 
     let connector: AgentConnector
+    private let settingsStore: SettingsStore
+    /// When the Claude Desktop that is open now was opened. Nil when it isn't.
+    private let claudeOpenedAt: @MainActor () -> Date?
+    private var claudeChangedAt: Date?
+    private var lastChange: Task<Void, Never>?
 
-    init(connector: AgentConnector) {
+    init(
+        connector: AgentConnector,
+        settingsStore: SettingsStore,
+        claudeOpenedAt: @escaping @MainActor () -> Date? = AgentConnections.claudeOpenedAt
+    ) {
         self.connector = connector
+        self.settingsStore = settingsStore
+        self.claudeOpenedAt = claudeOpenedAt
     }
+
+    var isBusy: Bool { pending > 0 }
 
     var connectedCount: Int { statuses.values.count { $0 == .connected } }
 
+    var installedApps: [AgentApp] { AgentApp.allCases.filter { statuses[$0] ?? .notInstalled != .notInstalled } }
+
     /// Claude Desktop is always offered; the rest only when they are here.
-    var visibleApps: [AgentApp] {
-        AgentApp.allCases.filter { $0 == .claudeDesktop || statuses[$0] ?? .notInstalled != .notInstalled }
-    }
+    var visibleApps: [AgentApp] { AgentApp.allCases.filter { $0 == .claudeDesktop || installedApps.contains($0) } }
+
+    var canConnectMore: Bool { statuses.values.contains { $0 == .available || $0 == .needsUpdate } }
 
     func refresh() {
-        run { _ in }
+        enqueue { [self] in await perform { _ in } }
     }
 
-    func connect(_ app: AgentApp) { change(app) { try $0.connect(app) } }
-
-    func disconnect(_ app: AgentApp) { change(app) { try $0.disconnect(app) } }
-
-    private func change(_ app: AgentApp, _ work: @escaping @Sendable (AgentConnector) throws -> Void) {
-        guard !isBusy else { return }
-        errorMessage = nil
-        run(work) { [weak self] in
-            if app == .claudeDesktop { self?.needsClaudeRestart = true }
+    /// At launch: everything that is here, except what the user disconnected. Only looks when this copy of Nit isn't
+    /// installed for good, or when what the user disconnected can't be known.
+    @discardableResult
+    func connectDetected() -> Task<Void, Never> {
+        enqueue { [self] in
+            guard connector.isInstalledForGood, settingsStore.knowsUserChoices else { return await perform { _ in } }
+            let disconnected = Set(settingsStore.load().disconnectedAgentApps.compactMap(AgentApp.init))
+            report(await perform { $0.connectAtLaunch(disconnected: disconnected) })
         }
     }
 
-    private func run(
-        _ work: @escaping @Sendable (AgentConnector) throws -> Void,
-        onSuccess: @escaping @MainActor () -> Void = {}
-    ) {
-        isBusy = true
-        Task { [connector] in
-            let (failure, statuses) = await Task.detached(priority: .userInitiated) {
-                var failure: String?
-                do { try work(connector) } catch { failure = error.localizedDescription }
-                return (failure, Self.statuses(connector))
-            }.value
-            self.statuses = statuses
-            isBusy = false
-            if let failure { errorMessage = failure } else { onSuccess() }
+    /// Returns once no app's settings are being changed.
+    func finishChanges() async {
+        while isBusy, let lastChange { await lastChange.value }
+    }
+
+    /// The user asked for all of them, including those they disconnected before.
+    @discardableResult
+    func connectAll() -> Task<Void, Never> {
+        enqueue { [self] in
+            report(await perform { $0.connectAllDetected() })
+            allowConnecting(AgentApp.allCases.filter { statuses[$0] == .connected })
         }
     }
 
-    private nonisolated static func statuses(_ connector: AgentConnector) -> [AgentApp: AgentConnectionStatus] {
-        Dictionary(uniqueKeysWithValues: AgentApp.allCases.map { ($0, connector.status(of: $0)) })
+    @discardableResult
+    func connect(_ app: AgentApp) -> Task<Void, Never> {
+        enqueue { [self] in
+            let failure = await perform { connector in Self.failure { try connector.connect(app) } }
+            if statuses[app] == .connected { allowConnecting([app]) }
+            finish(failure, changed: failure == nil ? [app] : [])
+        }
+    }
+
+    /// Remembered first, so whatever happens next, Nit doesn't connect it again on its own.
+    @discardableResult
+    func disconnect(_ app: AgentApp) -> Task<Void, Never> {
+        enqueue { [self] in
+            do { try updateDisconnected { $0.insert(app.rawValue) } } catch {
+                return finish(error.localizedDescription, changed: [])
+            }
+            let failure = await perform { connector in Self.failure { try connector.disconnect(app) } }
+            finish(failure, changed: failure == nil ? [app] : [])
+        }
+    }
+
+    private func allowConnecting(_ apps: [AgentApp]) {
+        do { try updateDisconnected { $0.subtract(apps.map(\.rawValue)) } } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func updateDisconnected(_ change: (inout Set<String>) -> Void) throws {
+        var settings = settingsStore.load()
+        let before = settings.disconnectedAgentApps
+        change(&settings.disconnectedAgentApps)
+        if settings.disconnectedAgentApps != before { try settingsStore.save(settings) }
+    }
+
+    private func report(_ result: AgentConnectionResult) {
+        var failures = AgentApp.allCases.compactMap { result.failed[$0]?.localizedDescription }
+        if let skillError = result.skillError { failures.append(skillError.localizedDescription) }
+        finish(failures.isEmpty ? nil : failures.joined(separator: "\n"), changed: result.connected)
+    }
+
+    private func finish(_ failure: String?, changed: [AgentApp]) {
+        errorMessage = failure
+        if changed.contains(.claudeDesktop) { claudeChangedAt = Date() }
+        updateClaudeRestart()
+    }
+
+    private func updateClaudeRestart() {
+        guard let claudeChangedAt, let openedAt = claudeOpenedAt() else { return needsClaudeRestart = false }
+        needsClaudeRestart = openedAt < claudeChangedAt
+    }
+
+    @discardableResult
+    private func enqueue(_ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        pending += 1
+        let previous = lastChange
+        let change = Task {
+            await previous?.value
+            await work()
+            pending -= 1
+        }
+        lastChange = change
+        return change
+    }
+
+    private func perform<Value: Sendable>(_ work: @escaping @Sendable (AgentConnector) -> Value) async -> Value {
+        let (value, statuses) = await Task.detached(priority: .userInitiated) { [connector] in
+            (work(connector), Dictionary(uniqueKeysWithValues: AgentApp.allCases.map { ($0, connector.status(of: $0)) }))
+        }.value
+        self.statuses = statuses
+        updateClaudeRestart()
+        return value
+    }
+
+    private nonisolated static func failure(_ work: () throws -> Void) -> String? {
+        do { try work(); return nil } catch { return error.localizedDescription }
+    }
+
+    /// An open Claude Desktop that doesn't say when it was opened counts as opened before any change.
+    private static func claudeOpenedAt() -> Date? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").first
+            .map { $0.launchDate ?? .distantPast }
     }
 }
 
@@ -552,6 +642,10 @@ private struct AIAppsSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             SettingsGroup(title: "Let your AI read your sessions") {
+                if connections.canConnectMore {
+                    SettingsButton("Connect All", .strong) { connections.connectAll() }.disabled(connections.isBusy)
+                }
+            } rows: {
                 ForEach(connections.visibleApps) { app in
                     AgentAppRow(app: app, connections: connections) {
                         Note("Connected")
@@ -602,12 +696,11 @@ private struct AIAppsSettings: View {
     }
 }
 
-/// An AI app and whether it can read sessions, with a button to connect it.
+/// An AI app and whether it can read sessions, with a button to connect it where `canConnect` says so.
 struct AgentAppRow<Connected: View>: View {
     let app: AgentApp
     @ObservedObject var connections: AgentConnections
-    /// Shown while the app is waiting to be connected.
-    var badge: String?
+    var canConnect = true
     var height: CGFloat = 52
     /// Shown once the app is connected.
     @ViewBuilder let connected: Connected
@@ -616,7 +709,6 @@ struct AgentAppRow<Connected: View>: View {
         HStack(spacing: 12) {
             AppIcon(app: app, bundleURL: connections.connector.bundleURL(for: app))
             Text(app.name).fontWeight(.medium)
-            if let badge, connections.statuses[app] == .available { QuietBadge(badge) }
             Spacer(minLength: 0)
             switch connections.statuses[app] {
             case nil:
@@ -627,8 +719,15 @@ struct AgentAppRow<Connected: View>: View {
                 Note("Another MCP server named nit already exists")
                     .multilineTextAlignment(.trailing)
                     .padding(.trailing, 12)
+            case .disabled:
+                Note("Turned off in \(app.name)").padding(.trailing, canConnect ? 0 : 12)
+                if canConnect {
+                    SettingsButton("Connect") { connections.connect(app) }.accessibilityLabel("Connect \(app.name)")
+                }
+            case .available where !canConnect, .needsUpdate where !canConnect:
+                Note("Not connected").padding(.trailing, 12)
             case .available:
-                SettingsButton("Connect", app == .claudeDesktop ? .strong : .quiet) { connections.connect(app) }
+                SettingsButton("Connect") { connections.connect(app) }
                     .accessibilityLabel("Connect \(app.name)")
             case .needsUpdate:
                 SettingsButton("Update") { connections.connect(app) }
@@ -801,7 +900,7 @@ private struct VoiceSettings: View {
             toggle("Record lightweight H.265 video", $settings.recordSessionVideo)
                 .help("The active display, without sound, about 3 MB a minute. It pauses while you type a password.")
             SettingsRow(title: "Speech engine") {
-                Picker("Speech engine", selection: $settings.transcriptionProvider) {
+                Picker("Speech engine", selection: Binding { settings.transcriptionProvider } set: { settings.chooseTranscriptionProvider($0) }) {
                     ForEach(TranscriptionProvider.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .labelsHidden()

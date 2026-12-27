@@ -12,10 +12,11 @@ public struct LiveSessionStatus: Equatable, Sendable {
     }
 }
 
-/// The 320pt menubar popover. Host it in `MenuBarExtra { … }.menuBarExtraStyle(.window)`.
+/// The 320pt menubar popover, as tall as what it shows. `MenuBarPanelController` hosts it.
 public struct MenuBarView: View {
     private static let recentLimit = 5
 
+    @Environment(\.menuBarMaxHeight) private var maxHeight
     @ObservedObject private var permissions: PermissionsManager
     private let liveSession: LiveSessionStatus?
     private let recentSessions: [SessionSummary]
@@ -73,7 +74,31 @@ public struct MenuBarView: View {
         self.onQuit = onQuit
     }
 
+    /// On a screen too short for all of it, what is above the footer scrolls.
     public var body: some View {
+        HeightCap(maxHeight: maxHeight) {
+            ViewThatFits(in: .vertical) {
+                VStack(spacing: 0) {
+                    main
+                    footerBar
+                }
+                VStack(spacing: 0) {
+                    ScrollView { main }
+                    footerBar
+                }
+            }
+        }
+        .frame(width: 320)
+        .fixedSize(horizontal: false, vertical: true)
+        .foregroundStyle(NitTheme.ink)
+        .background(NitTheme.canvas)
+        .onAppear { permissions.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            permissions.refresh()
+        }
+    }
+
+    private var main: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 header
@@ -87,15 +112,13 @@ public struct MenuBarView: View {
 
             RowDivider()
             recents
+        }
+    }
+
+    private var footerBar: some View {
+        VStack(spacing: 0) {
             RowDivider()
             footer
-        }
-        .frame(width: 320)
-        .foregroundStyle(NitTheme.ink)
-        .background(NitTheme.canvas)
-        .onAppear { permissions.refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            permissions.refresh()
         }
     }
 

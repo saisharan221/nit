@@ -10,6 +10,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         step: OnboardingStep,
         shortcuts: HotKeyBindings,
         permissions: PermissionsManager,
+        connections: AgentConnections,
         onFinish: @escaping @MainActor () -> Void
     ) {
         if window == nil {
@@ -23,7 +24,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
                 step: step,
                 shortcuts: shortcuts,
                 permissions: permissions,
-                connector: .forCurrentUser(),
+                connections: connections,
                 onFinish: onFinish
             ))
             host.sizingOptions = []
@@ -51,7 +52,7 @@ struct OnboardingView: View {
     static let size = NSSize(width: 540, height: 520)
 
     @State private var step: OnboardingStep
-    @StateObject private var connections: AgentConnections
+    @ObservedObject private var connections: AgentConnections
     private let shortcuts: HotKeyBindings
     private let permissions: PermissionsManager
     private let onFinish: () -> Void
@@ -61,11 +62,11 @@ struct OnboardingView: View {
         step: OnboardingStep,
         shortcuts: HotKeyBindings,
         permissions: PermissionsManager,
-        connector: AgentConnector,
+        connections: AgentConnections,
         onFinish: @escaping () -> Void
     ) {
         _step = State(initialValue: step)
-        _connections = StateObject(wrappedValue: AgentConnections(connector: connector))
+        self.connections = connections
         self.shortcuts = shortcuts
         self.permissions = permissions
         self.onFinish = onFinish
@@ -390,25 +391,48 @@ private struct SuccessMark: View {
 
 // MARK: - AI apps
 
+/// Nit connects what is here on its own at launch, so this shows the result rather than a list of chores.
 private struct AIAppsStep: View {
     @ObservedObject var connections: AgentConnections
 
+    private var apps: [AgentApp] { connections.installedApps }
+
     var body: some View {
         VStack(spacing: 0) {
-            StepHeading(title: "Connect your AI app", detail: "It can then read every session you record.")
-            VStack(spacing: 0) {
-                ForEach(AgentApp.allCases) { app in
-                    if app != AgentApp.allCases.first { RowDivider() }
-                    AgentAppRow(
-                        app: app,
-                        connections: connections,
-                        badge: app == .claudeDesktop ? "Easiest to start with" : nil,
-                        height: 46
-                    ) { SuccessMark("Connected").padding(.trailing, 4) }
+            heading
+            if !apps.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(apps) { app in
+                        if app != apps.first { RowDivider() }
+                        AgentAppRow(app: app, connections: connections, canConnect: false, height: 44) {
+                            SuccessMark("Connected").padding(.trailing, 4)
+                        }
+                    }
+                }
+                .modifier(CardChrome())
+            }
+            // One row, no taller than the button: with every app listed there is no room for more.
+            HStack(spacing: 12) {
+                note.lineLimit(2)
+                if connections.canConnectMore {
+                    Spacer(minLength: 0)
+                    SettingsButton("Connect All") { connections.connectAll() }.disabled(connections.isBusy)
                 }
             }
-            .modifier(CardChrome())
-            note.padding(.top, 14)
+            .frame(minHeight: 32)
+            .padding(.top, 10)
+        }
+    }
+
+    private var heading: StepHeading {
+        if connections.connectedCount > 0 {
+            StepHeading(title: "Connected to your AI apps", detail: "They can read every session you record.")
+        } else if connections.statuses.isEmpty || connections.isBusy {
+            StepHeading(title: "Connecting your AI apps", detail: "This takes a moment.")
+        } else if apps.isEmpty {
+            StepHeading(title: "Ready for your AI apps", detail: "None found on this Mac yet.")
+        } else {
+            StepHeading(title: "Connect your AI apps", detail: "They can then read every session you record.")
         }
     }
 
@@ -416,12 +440,12 @@ private struct AIAppsStep: View {
     private var note: some View {
         if let message = connections.errorMessage {
             InlineError(message: message)
-        } else if connections.statuses[.claudeDesktop] == .connected {
-            Note(connections.needsClaudeRestart
-                ? "Restart Claude Desktop once, then ask: “Grab my latest Nit session.”"
-                : "Ask Claude Desktop: “Grab my latest Nit session.”")
-        } else {
-            Note("Change this anytime in Settings. Nit lives in your menu bar.")
+        } else if connections.needsClaudeRestart {
+            Note("Restart Claude Desktop once, then ask: “Grab my latest Nit session.”")
+        } else if connections.connectedCount > 0 {
+            Note("Just ask: “Grab my latest Nit session.” Change this anytime in Settings.")
+        } else if apps.isEmpty, !connections.isBusy {
+            Note("Install one, and Nit connects to it the next time Nit opens.")
         }
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 public enum NitAppEntry {
@@ -12,22 +13,32 @@ public enum NitAppEntry {
 struct NitApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
 
+    /// `MenuBarPanelController` shows the menubar item. This scene is only here for the standard menus, whose Settings
+    /// item opens Nit's own window.
     var body: some Scene {
-        MenuBarExtra {
-            MenuBarContent(controller: delegate.controller)
-        } label: {
-            MenuBarIcon(controller: delegate.controller)
-        }
-        .menuBarExtraStyle(.window)
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") { delegate.controller.openSettings() }.keyboardShortcut(",")
+                }
+            }
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let controller = SessionController()
+    private lazy var menuBar = MenuBarPanelController(
+        onOpen: { [controller] in controller.permissions.refresh() },
+        content: { [controller] in AnyView(MenuBarContent(controller: controller, dismiss: $0)) }
+    )
+    private var iconUpdates: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        iconUpdates = controller.$liveSession.map { $0 != nil }.removeDuplicates().sink { [menuBar] isLive in
+            menuBar.setIcon(symbol: isLive ? "record.circle.fill" : "dot.viewfinder", label: isLive ? "Nit, recording" : "Nit")
+        }
         controller.activate()
     }
 
@@ -43,19 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-private struct MenuBarIcon: View {
-    @ObservedObject var controller: SessionController
-
-    var body: some View {
-        let isLive = controller.liveSession != nil
-        Image(systemName: isLive ? "record.circle.fill" : "dot.viewfinder")
-            .accessibilityLabel(isLive ? "Nit, recording" : "Nit")
-    }
-}
-
 private struct MenuBarContent: View {
     @ObservedObject var controller: SessionController
-    @Environment(\.dismiss) private var dismiss
+    let dismiss: () -> Void
 
     var body: some View {
         MenuBarView(

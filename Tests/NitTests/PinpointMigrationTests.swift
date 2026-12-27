@@ -97,3 +97,234 @@ import Testing
         }
     }
 }
+
+/// Preferences live in throwaway suites. No test may touch the real ones of either app.
+@Suite struct PinpointSettingsMigrationTests {
+    private func withDefaults(_ body: (_ old: UserDefaults, _ new: UserDefaults) throws -> Void) throws {
+        let names = ["old", "new"].map { "nit.tests.\($0).\(UUID().uuidString)" }
+        let suites = try names.map { try #require(UserDefaults(suiteName: $0)) }
+        defer { for (suite, name) in zip(suites, names) { suite.removePersistentDomain(forName: name) } }
+        try body(suites[0], suites[1])
+    }
+
+    private func pinpoint(_ configure: (inout NitSettings) -> Void = { _ in }) -> NitSettings {
+        var settings = NitSettings()
+        settings.transcriptionProvider = .openai
+        settings.writingProvider = .openai
+        settings.linearTeamKey = "VID"
+        settings.linearDefaultStateName = "Triage"
+        settings.groupLinearIssues = true
+        settings.whisperModel = .fast
+        settings.hotKeys.pinIssue = HotKeyBinding(keyCode: 40, modifiers: 768, key: "K")
+        settings.hasCompletedOnboarding = true
+        configure(&settings)
+        return settings
+    }
+
+    private func save(_ settings: NitSettings, in old: UserDefaults) throws {
+        try SettingsStore(defaults: old, key: "pinpoint.settings").save(settings)
+    }
+
+    @Test(arguments: [true, false])
+    func aFreshNitStartsWithPinpointsSettings(sendsScreenshots: Bool) throws {
+        try withDefaults { old, new in
+            let former = pinpoint { $0.sendScreenshotsToCloudLLM = sendsScreenshots }
+            try save(former, in: old)
+            PinpointMigration.migrateSettings(from: old, to: new)
+            #expect(SettingsStore(defaults: new).load() == former)
+            #expect(SettingsStore(defaults: old, key: "pinpoint.settings").load() == former)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func fillsInANitThatWasOpenedBefore(sendsScreenshots: Bool) throws {
+        try withDefaults { old, new in
+            let former = pinpoint { $0.sendScreenshotsToCloudLLM = sendsScreenshots }
+            try save(former, in: old)
+            var opened = NitSettings()
+            opened.hasCompletedOnboarding = true
+            opened.linearDefaultLabelName = "Bug"
+            opened.disconnectedAgentApps = ["cursor"]
+            try SettingsStore(defaults: new).save(opened)
+            PinpointMigration.migrateSettings(from: old, to: new)
+
+            var expected = former
+            expected.linearDefaultLabelName = "Bug"
+            expected.disconnectedAgentApps = ["cursor"]
+            #expect(SettingsStore(defaults: new).load() == expected)
+        }
+    }
+
+    @Test func neverReplacesWhatWasChosenInNit() throws {
+        try withDefaults { old, new in
+            try save(pinpoint(), in: old)
+            var chosen = NitSettings()
+            chosen.transcriptionProvider = .groq
+            chosen.writingProvider = .anthropic
+            chosen.sendScreenshotsToCloudLLM = false
+            chosen.linearTeamKey = "ENG"
+            chosen.linearDefaultStateName = "Backlog"
+            chosen.recordSessionVideo = false
+            chosen.hotKeys.endSession = HotKeyBinding(keyCode: 38, modifiers: 768, key: "J")
+            try SettingsStore(defaults: new).save(chosen)
+            PinpointMigration.migrateSettings(from: old, to: new)
+
+            var expected = chosen
+            expected.groupLinearIssues = true
+            expected.whisperModel = .fast
+            expected.hasCompletedOnboarding = true
+            #expect(SettingsStore(defaults: new).load() == expected)
+        }
+    }
+
+    /// Looks like the default, but moving the user's words to a cloud service would undo their choice.
+    @Test func keepsWritingOnThisMacWhenChosenInNit() throws {
+        try withDefaults { old, new in
+            try save(pinpoint(), in: old)
+            var chosen = NitSettings()
+            chosen.chooseWritingProvider(.appleOnDevice)
+            try SettingsStore(defaults: new).save(chosen)
+            PinpointMigration.migrateSettings(from: old, to: new)
+            let settings = SettingsStore(defaults: new).load()
+            #expect(settings.writingProvider == .appleOnDevice && settings.keepsWritingOnDevice)
+        }
+    }
+
+    /// Pinpoint from before the screenshot switch only ever had consent for text.
+    @Test func aMissingScreenshotConsentIsNotAYes() throws {
+        try withDefaults { old, new in
+            old.set(["writingProvider": "openai"], forKey: "pinpoint.settings")
+            try SettingsStore(defaults: new).save(NitSettings())
+            PinpointMigration.migrateSettings(from: old, to: new)
+            let settings = SettingsStore(defaults: new).load()
+            #expect(settings.writingProvider == .openai && !settings.sendScreenshotsToCloudLLM)
+        }
+    }
+
+    @Test func runsOnlyOnce() throws {
+        try withDefaults { old, new in
+            try save(pinpoint(), in: old)
+            PinpointMigration.migrateSettings(from: old, to: new)
+            #expect(new.bool(forKey: "nit.migratedPinpointSettings"))
+            try SettingsStore(defaults: new).save(NitSettings())
+            PinpointMigration.migrateSettings(from: old, to: new)
+            #expect(SettingsStore(defaults: new).load() == NitSettings())
+        }
+    }
+
+    @Test func leavesNitAloneWithoutReadablePinpointSettings() throws {
+        try withDefaults { old, new in
+            PinpointMigration.migrateSettings(from: old, to: new)
+            old.set(["linearTeamKey": 1], forKey: "pinpoint.settings")
+            PinpointMigration.migrateSettings(from: old, to: new)
+            #expect(new.dictionary(forKey: "nit.settings") == nil && !new.bool(forKey: "nit.migratedPinpointSettings"))
+        }
+    }
+
+    /// Audio must not start going to a cloud service because this Mac is also the default.
+    @Test func keepsTranscribingOnThisMacWhenChosenInNit() throws {
+        try withDefaults { old, new in
+            try save(pinpoint(), in: old)
+            var chosen = NitSettings()
+            chosen.chooseTranscriptionProvider(.openai)
+            #expect(!chosen.keepsTranscriptionLocal)
+            chosen.chooseTranscriptionProvider(.local)
+            try SettingsStore(defaults: new).save(chosen)
+            PinpointMigration.migrateSettings(from: old, to: new)
+            let settings = SettingsStore(defaults: new).load()
+            #expect(settings.transcriptionProvider == .local && settings.keepsTranscriptionLocal)
+            #expect(settings.linearTeamKey == "VID")
+        }
+    }
+
+    @Test func settingsFromBeforeTheLocalChoiceStillLoad() throws {
+        let older = try JSONDecoder().decode(NitSettings.self, from: Data(#"{"transcriptionProvider":"local"}"#.utf8))
+        #expect(!older.keepsTranscriptionLocal)
+    }
+
+    @Test(arguments: [true, false])
+    func neverReplacesNitSettingsItCannotRead(isDictionary: Bool) throws {
+        try withDefaults { old, new in
+            try save(pinpoint(), in: old)
+            let damaged: Any = isDictionary
+                ? ["sendScreenshotsToCloudLLM": false, "keepsWritingOnDevice": true, "webBridgePort": "x"] as [String: Any] : "damaged"
+            new.set(damaged, forKey: "nit.settings")
+            let store = SettingsStore(defaults: new)
+            #expect(store.stored == .unreadable)
+            PinpointMigration.migrateSettings(from: old, to: new)
+            #expect(new.object(forKey: "nit.settings") as? NSObject == damaged as? NSObject)
+            #expect(!new.bool(forKey: "nit.migratedPinpointSettings"))
+
+            // Finishing the guide saves over it. The next launch must not take that for the user's choices.
+            var recovered = store.load()
+            #expect(!recovered.sendScreenshotsToCloudLLM && recovered.keepsTranscriptionLocal && recovered.keepsWritingOnDevice)
+            recovered.hasCompletedOnboarding = true
+            try store.save(recovered)
+            PinpointMigration.migrateSettings(from: old, to: new)
+            #expect(store.load() == recovered && !new.bool(forKey: "nit.migratedPinpointSettings"))
+        }
+    }
+
+    /// One damaged setting, and then a save of something unrelated, as finishing the guide does.
+    @Test func privacyChoicesSurviveAnotherSettingBeingDamaged() throws {
+        try withDefaults { old, new in
+            try save(pinpoint(), in: old)
+            let store = SettingsStore(defaults: new)
+            var chosen = NitSettings()
+            chosen.sendScreenshotsToCloudLLM = false
+            chosen.keepsTranscriptionLocal = true
+            chosen.keepsWritingOnDevice = true
+            chosen.disconnectedAgentApps = ["cursor"]
+            try store.save(chosen)
+            var raw = try #require(new.dictionary(forKey: "nit.settings"))
+            raw["linearTeamKey"] = 123
+            new.set(raw, forKey: "nit.settings")
+            #expect(store.stored == .unreadable)
+
+            var settings = store.load()
+            settings.hasCompletedOnboarding = true
+            try store.save(settings)
+            PinpointMigration.migrateSettings(from: old, to: new)
+
+            settings = store.load()
+            #expect(settings.hasCompletedOnboarding && settings.transcriptionProvider == .local)
+            #expect(!settings.sendScreenshotsToCloudLLM && settings.keepsTranscriptionLocal && settings.keepsWritingOnDevice)
+            #expect(settings.disconnectedAgentApps == ["cursor"] && !store.knowsUserChoices)
+
+            // A key saved for OpenAI speech has OpenAI write the tickets too, unless the user said no.
+            settings.chooseTranscriptionProvider(.openai)
+            settings.useSpeechServiceForWriting(keyAccount: try #require(settings.transcriptionProvider.cloudAPI?.keyAccount))
+            #expect(settings.writingProvider == .appleOnDevice && !settings.sendScreenshotsToCloudLLM)
+        }
+    }
+
+    /// A yes that is still readable stays a yes, and what is damaged counts as a no.
+    @Test func recoversOnlyChoicesItCanRead() throws {
+        try withDefaults { _, new in
+            new.set([
+                "linearTeamKey": 123, "sendScreenshotsToCloudLLM": true, "keepsWritingOnDevice": "x",
+                "transcriptionProvider": "openai", "disconnectedAgentApps": ["cursor", 1],
+            ] as [String: Any], forKey: "nit.settings")
+            let settings = SettingsStore(defaults: new).load()
+            #expect(settings.sendScreenshotsToCloudLLM && settings.keepsWritingOnDevice && settings.keepsTranscriptionLocal)
+            #expect(settings.transcriptionProvider == .local && settings.disconnectedAgentApps == ["cursor"])
+        }
+    }
+
+    /// Preferences can hold dates and data, which JSON can't; trying took the whole app down.
+    @Test func readsSettingsNextToDatesAndData() throws {
+        try withDefaults { old, new in
+            try save(pinpoint(), in: old)
+            var former = try #require(old.dictionary(forKey: "pinpoint.settings"))
+            former["lastOpened"] = Date()
+            former["blob"] = Data([1, 2])
+            former["nested"] = ["when": [Date()]]
+            old.set(former, forKey: "pinpoint.settings")
+            PinpointMigration.migrateSettings(from: old, to: new)
+            #expect(SettingsStore(defaults: new).load() == pinpoint())
+
+            old.set(["linearTeamKey": Date()], forKey: "pinpoint.settings")
+            #expect(SettingsStore(defaults: old, key: "pinpoint.settings").stored == .unreadable)
+        }
+    }
+}

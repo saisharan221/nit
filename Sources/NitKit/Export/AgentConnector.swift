@@ -29,19 +29,8 @@ public enum AgentApp: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Paths in the home folder that exist once the app has been used.
-    fileprivate var traces: [String] {
-        switch self {
-        case .claudeDesktop: ["Library/Application Support/Claude"]
-        case .claudeCode: [".claude.json", ".claude"]
-        case .codex: [".codex"]
-        case .cursor: [".cursor"]
-        case .antigravity: [".gemini/antigravity"]
-        case .vsCode: ["Library/Application Support/Code"]
-        }
-    }
-
-    fileprivate var bundleName: String? {
+    /// Nil for command line tools.
+    var bundleName: String? {
         switch self {
         case .claudeDesktop: "Claude.app"
         case .claudeCode: nil
@@ -74,6 +63,8 @@ public enum AgentConnectionStatus: Equatable, Sendable {
     /// Connected to a copy of Nit somewhere else.
     case needsUpdate
     case connected
+    /// Nit's entry is there, but the user turned it off in the app. Only connecting that app by hand turns it on again.
+    case disabled
     /// Someone else's server has the name `nit`. It is never changed or removed.
     case conflict
 }
@@ -95,6 +86,18 @@ public enum AgentConnectorError: LocalizedError, Equatable {
         case .writeFailed(let path): "Couldn’t save \(path)."
         }
     }
+}
+
+/// What `AgentConnector.connectAllDetected` did.
+public struct AgentConnectionResult: Equatable, Sendable {
+    /// Newly connected, or moved over from another copy of Nit.
+    public var connected: [AgentApp] = []
+    /// Left alone because someone else's server has the name `nit`.
+    public var skippedConflict: [AgentApp] = []
+    /// Left alone because their settings couldn't be read or saved.
+    public var failed: [AgentApp: AgentConnectorError] = [:]
+    /// The apps are connected, but agents weren't taught when to use Nit.
+    public var skillError: AgentConnectorError?
 }
 
 /// Adds and removes Nit's MCP server in other apps' settings. Edits only its own entry, so other servers, unknown
@@ -136,24 +139,79 @@ public struct AgentConnector: Sendable {
     }
 
     public func status(of app: AgentApp) -> AgentConnectionStatus {
-        let isInstalled = app.traces.contains { Self.exists(homeURL.appending(path: $0)) } || bundleURL(for: app) != nil
-        guard isInstalled else { return .notInstalled }
+        guard isInstalled(app) else { return .notInstalled }
         guard let url = safeURL(configURL(for: app)), let text = try? Self.read(url), let entry = try? app.entry(in: text)
         else { return .available }
         guard isOwn(entry) else { return .conflict }
+        guard entry.isEnabled else { return .disabled }
         return entry == server ? .connected : .needsUpdate
+    }
+
+    /// Its folder alone says nothing: uninstalling an app leaves that behind.
+    private func isInstalled(_ app: AgentApp) -> Bool {
+        if Self.exists(configURL(for: app)) || bundleURL(for: app) != nil { return true }
+        return app == .claudeCode && Self.exists(homeURL.appending(path: ".claude"))
     }
 
     /// Whether some copy of Nit wrote the entry, rather than another server that happens to share its name.
     private func isOwn(_ entry: ServerEntry) -> Bool {
         !entry.isRemote && entry.arguments == Self.arguments
-            && (entry.command == executablePath || entry.command.split(separator: "/").last == "Nit")
+            && (entry.command == executablePath || entry.command.hasSuffix("/Nit.app/Contents/MacOS/Nit"))
     }
 
     /// Also teaches agents when to use Nit, through a small skill.
     public func connect(_ app: AgentApp) throws {
         try update(app, .connect(server))
         try installSkill()
+    }
+
+    /// What happens at launch, without being asked. Also finishes a Disconnect that was cut short.
+    func connectAtLaunch(disconnected: Set<AgentApp>) -> AgentConnectionResult {
+        var failed: [AgentApp: AgentConnectorError] = [:]
+        for app in AgentApp.allCases where disconnected.contains(app) && [.connected, .needsUpdate].contains(status(of: app)) {
+            do { try disconnect(app) } catch { failed[app] = error as? AgentConnectorError ?? unreadable(app) }
+        }
+        var result = connectAllDetected(excluding: disconnected)
+        result.failed.merge(failed) { current, _ in current }
+        return result
+    }
+
+    /// Connects every installed app that isn't yet, except where the user turned Nit off. One app's trouble never keeps
+    /// the others from being connected, and apps that aren't installed get no files or folders.
+    public func connectAllDetected(excluding: Set<AgentApp> = []) -> AgentConnectionResult {
+        var result = AgentConnectionResult()
+        var isUsed = false
+        for app in AgentApp.allCases where !excluding.contains(app) {
+            switch status(of: app) {
+            case .notInstalled, .disabled: continue
+            case .connected: isUsed = true
+            case .conflict: result.skippedConflict.append(app)
+            case .available, .needsUpdate:
+                do {
+                    try update(app, .connect(server))
+                    result.connected.append(app)
+                } catch AgentConnectorError.conflict {
+                    result.skippedConflict.append(app)
+                } catch {
+                    result.failed[app] = error as? AgentConnectorError ?? unreadable(app)
+                }
+            }
+        }
+        // Also for apps connected before, in case the skill couldn't be saved then.
+        if isUsed || !result.connected.isEmpty {
+            do { try installSkill() } catch {
+                result.skillError = error as? AgentConnectorError ?? .writeFailed(path: "~/.agents/skills")
+            }
+        }
+        return result
+    }
+
+    /// Whether this copy is installed where it will stay. Launching a build, or a copy not yet moved to Applications,
+    /// must not point other apps at it.
+    var isInstalledForGood: Bool {
+        FileManager.default.isExecutableFile(atPath: executablePath) && applicationDirectories.contains {
+            executablePath == $0.appending(path: "Nit.app/Contents/MacOS/Nit").path(percentEncoded: false)
+        }
     }
 
     public func disconnect(_ app: AgentApp) throws {
@@ -232,7 +290,7 @@ public struct AgentConnector: Sendable {
     func installSkill() throws {
         for folder in skillFolders {
             guard let url = safeURL(folder.appending(path: "SKILL.md")) else { continue }
-            if Self.exists(url), !Self.isManaged(url) { continue }
+            if Self.exists(url), !Self.isManaged(url) || (try? Self.read(url)) == Self.skill { continue }
             try Self.write(Data(Self.skill.utf8), to: url, permissions: 0o644)
         }
     }
@@ -316,6 +374,8 @@ struct ServerEntry: Equatable {
     var arguments: [String]
     /// Has a URL or a transport other than stdio, even if it names a command too.
     var isRemote = false
+    /// False when the user turned it off without removing it.
+    var isEnabled = true
 }
 
 enum ConfigChange: Equatable {
@@ -633,7 +693,8 @@ enum TOMLServerEditor {
             command: value("command").flatMap(string) ?? "",
             arguments: arguments == rendered(AgentConnector.arguments) || arguments == "['--mcp']" ? AgentConnector.arguments : [],
             isRemote: ServerEntry.remoteKeys.contains { value($0) != nil }
-                || value("type").map { string($0) != "stdio" } ?? false
+                || value("type").map { string($0) != "stdio" } ?? false,
+            isEnabled: value("enabled") != "false"
         )
     }
 
@@ -642,10 +703,13 @@ enum TOMLServerEditor {
         try checkForm(of: document)
         switch change {
         case .connect(let server):
-            let values = [("command", quoted(server.command)), ("args", rendered(server.arguments))]
+            var values = [("command", quoted(server.command)), ("args", rendered(server.arguments))]
             guard let existing = document.tables.first(where: { $0.path == table }) else {
                 document.append(["[\(table.joined(separator: "."))]"] + values.map { "\($0) = \($1)" })
                 return document.text
+            }
+            if existing.statements.contains(where: { $0.key == ["enabled"] && $0.value == "false" }) {
+                values.append(("enabled", "true"))
             }
             // Bottom up, so line numbers above stay valid.
             let current = values.compactMap { key, value in existing.statements.first { $0.key == [key] }.map { ($0, key, value) } }

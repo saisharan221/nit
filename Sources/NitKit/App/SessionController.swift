@@ -28,6 +28,7 @@ struct SessionEnvironment {
     /// For speech and for writing. Nil reads the user's saved keys.
     var cloudKey: (@Sendable (CloudAPI) -> KeychainRead)?
     var cloudSession = CloudSpeechClient.ephemeralSession
+    var agentConnector = AgentConnector.forCurrentUser()
 }
 
 /// Runs a QA session end to end. Everything the user can do from a hotkey, the HUD, the menubar or a window goes
@@ -61,6 +62,7 @@ public final class SessionController: ObservableObject {
     let voice = SessionAudioRecorder()
     private let overlay: PinOverlayController<SessionAudioRecorder>
     let review = SessionReviewWindowController()
+    let agents: AgentConnections
     private let settingsWindow = SettingsWindowController()
     private let onboardingWindow = OnboardingWindowController()
     private lazy var hud = FloatingHUDController(
@@ -141,6 +143,7 @@ public final class SessionController: ObservableObject {
         self.store = store
         self.settingsStore = settingsStore
         keys = KeychainHelper(credentials: CredentialsStore(baseURL: store.baseURL), legacy: environment.legacyKeychain)
+        agents = AgentConnections(connector: environment.agentConnector, settingsStore: settingsStore)
         let settings = settingsStore.load()
         shortcuts = settings.hotKeys
         whisperModel = WhisperModelManager(
@@ -181,6 +184,7 @@ public final class SessionController: ObservableObject {
         hud.levelMeter = voice.levelMeter
         hud.shortcuts = shortcuts
         preloadWhisper()
+        agents.connectDetected()
         voice.$isRecording.sink { [weak self] isRecording in
             guard let self else { return }
             if isRecording { fetchWhisperIfNeeded() }
@@ -240,6 +244,8 @@ public final class SessionController: ObservableObject {
             isQuitting = false
             return false
         }
+        // A Disconnect cut short would leave the app connected.
+        await agents.finishChanges()
         hotKeys.unregisterAll()
         return true
     }
@@ -1109,6 +1115,7 @@ public final class SessionController: ObservableObject {
             step: step,
             shortcuts: shortcuts,
             permissions: permissions,
+            connections: agents,
             onFinish: { [weak self] in self?.completeOnboarding() }
         )
     }
@@ -1130,6 +1137,7 @@ public final class SessionController: ObservableObject {
             polisher: environment.polisher,
             actions: SettingsActions(
                 keychain: keychain,
+                connections: agents,
                 onSaveSettings: { [weak self] in try self?.applySettings($0) },
                 onRecordingShortcut: { [weak self] isRecording in
                     self?.isRecordingShortcut = isRecording
@@ -1190,6 +1198,8 @@ public final class SessionController: ObservableObject {
         settings.whisperModelRemoved = whisperModel.isRemovedByUser
         // The guide can be finished while Settings is open, too.
         settings.hasCompletedOnboarding = settings.hasCompletedOnboarding || settingsStore.load().hasCompletedOnboarding
+        // Changed by Connect and Disconnect, which don't go through the window's copy either.
+        settings.disconnectedAgentApps = settingsStore.load().disconnectedAgentApps
         try settingsStore.save(settings)
         if let model = review.model {
             let isAutomaticOver = automaticWriter(for: model.session.id, settings) == nil && model.cancelAutomaticSynthesis()

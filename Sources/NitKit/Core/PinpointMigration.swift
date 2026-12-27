@@ -2,20 +2,84 @@ import Foundation
 import os
 
 /// Nit was called Pinpoint. The first launch copies the API keys and the Whisper models from `~/.pinpoint`, so nobody
-/// has to add or download them again. Everything there stays, and recorded sessions aren't copied.
+/// has to add or download them again, and brings the settings over. Everything there stays, and recorded sessions aren't
+/// copied.
 enum PinpointMigration {
     static let formerBaseURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".pinpoint", isDirectory: true)
     private static let logger = Logger(subsystem: "com.nit", category: "migration")
 
+    private static let settingsMigratedKey = "nit.migratedPinpointSettings"
+
+    /// Call before anything reads the settings, and never for `--mcp`.
+    static func run() {
+        run(from: formerBaseURL, to: SessionStore.defaultBaseURL)
+        if let former = UserDefaults(suiteName: "com.videntic.pinpoint") { migrateSettings(from: former, to: .standard) }
+    }
+
     /// Never replaces what Nit already has. What fails is tried again at the next launch.
-    static func run(from old: URL = formerBaseURL, to new: URL = SessionStore.defaultBaseURL) {
+    static func run(from old: URL, to new: URL) {
         do { try CredentialsStore(baseURL: new).adopt(CredentialsStore(baseURL: old)) } catch {
             logger.error("Copying the API keys failed: \(error.localizedDescription)")
         }
         do { try copyModels(from: old, to: new) } catch {
             logger.error("Copying the Whisper models failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Once only, so going back to a default in Nit later isn't undone. Not at all when Nit's own can't be read: they
+    /// may hold a no that this would turn into a yes.
+    static func migrateSettings(from old: UserDefaults, to new: UserDefaults) {
+        let store = SettingsStore(defaults: new)
+        guard !new.bool(forKey: settingsMigratedKey), store.knowsUserChoices,
+              case .valid(let former) = SettingsStore(defaults: old, key: "pinpoint.settings").stored else { return }
+        do {
+            if case .valid(let current) = store.stored {
+                try store.save(merge(former, into: current))
+            } else {
+                try store.save(former)
+            }
+            new.set(true, forKey: settingsMigratedKey)
+        } catch {
+            logger.error("Copying the settings failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Fills in what is still at its default in Nit. Anything else was chosen there and stays.
+    static func merge(_ former: NitSettings, into current: NitSettings) -> NitSettings {
+        let defaults = NitSettings()
+        var merged = current
+        func adopt<Value: Equatable>(_ setting: WritableKeyPath<NitSettings, Value>) {
+            if current[keyPath: setting] == defaults[keyPath: setting] { merged[keyPath: setting] = former[keyPath: setting] }
+        }
+        adopt(\.linearTeamKey)
+        adopt(\.linearDefaultStateName)
+        adopt(\.linearDefaultLabelName)
+        adopt(\.groupLinearIssues)
+        adopt(\.maxUnpinnedKeyframes)
+        adopt(\.keyframeMinIntervalSeconds)
+        adopt(\.maxKeyframeWidth)
+        adopt(\.jpegQuality)
+        adopt(\.autoListenOnPin)
+        adopt(\.autoNarrateOnStart)
+        adopt(\.recordSessionVideo)
+        adopt(\.structureTicketsOnDevice)
+        adopt(\.whisperModel)
+        adopt(\.whisperModelRemoved)
+        adopt(\.webBridgeEnabled)
+        adopt(\.webBridgePort)
+        adopt(\.hasCompletedOnboarding)
+        // The same keys can carry another label on another keyboard layout.
+        if current.hotKeys.customizedCount == 0 { merged.hotKeys = former.hotKeys }
+        // Choosing this Mac in Nit looks like the default too, since every save writes every setting. The flags tell.
+        if !current.keepsTranscriptionLocal { adopt(\.transcriptionProvider) }
+        if current.writingProvider == defaults.writingProvider, !current.keepsWritingOnDevice {
+            merged.writingProvider = former.writingProvider
+            merged.keepsWritingOnDevice = former.keepsWritingOnDevice
+        }
+        // Consent to send screenshots: a no in either app stays a no.
+        merged.sendScreenshotsToCloudLLM = current.sendScreenshotsToCloudLLM && former.sendScreenshotsToCloudLLM
+        return merged
     }
 
     /// Prepared in a folder of its own and then moved into place, so half a copy never counts. On APFS the copy is a

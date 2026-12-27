@@ -43,7 +43,7 @@ Browse `app.acme.dev` (or any Mac app) normally → press `⌘⇧R` and think ou
         pin-001-crop.png
   models/                    # Whisper models
 ```
-- **Coming from Pinpoint:** Nit was called Pinpoint. `PinpointMigration` runs before the menubar app starts, never for `--mcp` or the CLI, and copies `credentials.json` and `models/` from `~/.pinpoint/` when Nit has none of its own. It changes and deletes nothing there, and sessions stay where they are.
+- **Coming from Pinpoint:** Nit was called Pinpoint. `PinpointMigration` runs before the menubar app starts, never for `--mcp` or the CLI, and copies `credentials.json` and `models/` from `~/.pinpoint/` when Nit has none of its own. It changes and deletes nothing there, and sessions stay where they are. Settings come over once too, from the `com.videntic.pinpoint` preferences, filling in only what is still at its default in Nit; a no to sending screenshots in either app stays a no, and `keepsTranscriptionLocal` and `keepsWritingOnDevice` mark this Mac as a choice rather than the default. If Nit's own settings can't be read, nothing is migrated or connected at launch.
 
 ## 4. Module Ownership & File Structure
 ```text
@@ -72,6 +72,7 @@ Sources/Nit/
     CloudTicketSynthesizer.swift # Whole session -> title, summary and highlights in one request: Anthropic, OpenAI or Groq
     TelemetryBridge.swift       # Loopback HTTP listener for web/nit-bridge.js, live only during a session
   UI/                           # Wave 2B (Craft macOS UI)
+    MenuBarPanel.swift          # Menubar item and its panel, always sized to MenuBarView
     MenuBarView.swift           # Menubar popover (Start/End, Pin, Permissions badges, Recent sessions)
     FloatingHUDController.swift # Non-activating floating pill (LIVE dot, timer, pin count, Pin/End)
     PinOverlayController.swift  # Fullscreen freeze-frame overlay + dock (Sketch, Box, Arrow, Undo, mic, Done)
@@ -91,7 +92,7 @@ Sources/Nit/
     AgentConnector.swift        # Connects AI apps: edits only the `nit` entry in their config, installs a skill
   App/                          # Wave 3 (Wiring)
     SessionController.swift     # @MainActor coordinator tying Capture + Store + HUD + Overlay + Export
-    NitApp.swift           # @main entry: checks CLI/MCP flags (`--mcp`, `--latest`, `--list`) BEFORE launching NSApplication, else MenuBarExtra + AppDelegate + hotkeys
+    NitApp.swift           # @main entry: checks CLI/MCP flags (`--mcp`, `--latest`, `--list`) BEFORE launching NSApplication, else MenuBarPanelController + AppDelegate + hotkeys
 Tests/NitTests/
   CoreTests.swift
   CaptureTests.swift
@@ -153,7 +154,7 @@ scripts/
   3. `nit_get_session` (sessionId: String, includeImages: Bool = true) — fetches a specific session by ID.
 - **Built-in CLI mode:** `Nit --latest` prints the latest session's `bundle.md` to stdout; `Nit --list` prints recent sessions as JSON.
 - **`Copy Walkthrough`** in the Review window (and **Copy Brief** in the menubar) copies the clean Markdown brief (with absolute image and video paths) straight to the clipboard for pasting into any AI chat. With only some highlights checked it reads **`Copy N Highlights`**. **Copy Highlight** copies only the open one.
-- **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Codex, Cursor, Antigravity or VS Code. It changes only the `nit` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. Symlinks are followed only to regular files inside the home folder (Antigravity links to `~/.gemini/config`). A config it can't read is never written, and a `nit` entry some other server owns is never changed or removed.
+- **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Codex, Cursor, Antigravity or VS Code. It changes only the `nit` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. Symlinks are followed only to regular files inside the home folder (Antigravity links to `~/.gemini/config`). A config it can't read is never written, and a `nit` entry some other server owns is never changed or removed. At launch, never for `--mcp`, `connectAtLaunch` connects every installed app except those in `NitSettings.disconnectedAgentApps`, which it disconnects if a Disconnect was cut short, and a Codex server with `enabled = false`. Only a Nit in `/Applications` or `~/Applications` does this, so launching a build never redirects anyone.
 
 ## 7. Linear Ticket Strategy
 - Team key is empty by default: a workspace with one team is picked automatically, otherwise shipping asks for a team key and lists the choices.

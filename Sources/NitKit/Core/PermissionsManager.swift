@@ -43,7 +43,16 @@ public final class PermissionsManager: ObservableObject {
     @Published public private(set) var microphone = PermissionStatus.notDetermined
     @Published public private(set) var speechRecognition = PermissionStatus.notDetermined
 
-    public init() {
+    private let hasScreenRecording: () -> Bool
+    private let hasAccessibility: () -> Bool
+
+    public convenience init() {
+        self.init(hasScreenRecording: CGPreflightScreenCaptureAccess, hasAccessibility: AXIsProcessTrusted)
+    }
+
+    init(hasScreenRecording: @escaping () -> Bool, hasAccessibility: @escaping () -> Bool) {
+        self.hasScreenRecording = hasScreenRecording
+        self.hasAccessibility = hasAccessibility
         refresh()
     }
 
@@ -55,8 +64,8 @@ public final class PermissionsManager: ObservableObject {
 
     /// Call when the menubar popover opens or the app becomes active. Poll only while the user is granting permissions.
     public func refresh() {
-        screenRecording = CGPreflightScreenCaptureAccess() ? .granted : .denied
-        accessibility = AXIsProcessTrusted() ? .granted : .denied
+        screenRecording = hasScreenRecording() ? .granted : .denied
+        accessibility = hasAccessibility() ? .granted : .denied
         microphone = switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: .granted
         case .notDetermined: .notDetermined

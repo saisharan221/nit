@@ -995,6 +995,8 @@ public struct NitSettings: Codable, Equatable, Sendable {
     public var structureTicketsOnDevice = true
     /// What turns narration into words when a session ends.
     public var transcriptionProvider = TranscriptionProvider.local
+    /// The user picked this Mac for that themselves, so nothing else changes it.
+    public var keepsTranscriptionLocal = false
     /// What turns those words into tickets.
     public var writingProvider = WritingProvider.appleOnDevice
     /// Whether OpenAI and Anthropic, which can look at them, also get the highlights' annotated screenshots.
@@ -1010,6 +1012,8 @@ public struct NitSettings: Codable, Equatable, Sendable {
     public var webBridgePort: UInt16 = 47892
     /// The user finished the welcome guide.
     public var hasCompletedOnboarding = false
+    /// `AgentApp` raw values the user disconnected. Nit never connects these again on its own.
+    public var disconnectedAgentApps: Set<String> = []
 
     public init() {}
 
@@ -1038,6 +1042,8 @@ public struct NitSettings: Codable, Equatable, Sendable {
             ?? defaults.structureTicketsOnDevice
         transcriptionProvider = try values.decodeIfPresent(TranscriptionProvider.self, forKey: .transcriptionProvider)
             ?? defaults.transcriptionProvider
+        keepsTranscriptionLocal = try values.decodeIfPresent(Bool.self, forKey: .keepsTranscriptionLocal)
+            ?? defaults.keepsTranscriptionLocal
         writingProvider = try values.decodeIfPresent(WritingProvider.self, forKey: .writingProvider) ?? defaults.writingProvider
         // Whoever chose one of these services before it was sent screenshots only agreed to text.
         sendScreenshotsToCloudLLM = try values.decodeIfPresent(Bool.self, forKey: .sendScreenshotsToCloudLLM)
@@ -1052,6 +1058,8 @@ public struct NitSettings: Codable, Equatable, Sendable {
         webBridgePort = try values.decodeIfPresent(UInt16.self, forKey: .webBridgePort) ?? defaults.webBridgePort
         hasCompletedOnboarding = try values.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)
             ?? defaults.hasCompletedOnboarding
+        disconnectedAgentApps = try values.decodeIfPresent(Set<String>.self, forKey: .disconnectedAgentApps)
+            ?? defaults.disconnectedAgentApps
     }
 
     /// The service already used for speech, while tickets are still written on this Mac.
@@ -1070,6 +1078,12 @@ public struct NitSettings: Codable, Equatable, Sendable {
               writingProvider == .openai || (suggestedWritingProvider == .openai && !keepsWritingOnDevice)
         else { return nil }
         return "OpenAI also writes ticket summaries, \(sendScreenshotsToCloudLLM ? "with annotated" : "without") screenshots."
+    }
+
+    /// The user's own choice. Staying on this Mac is remembered as one, since it is also the default.
+    mutating func chooseTranscriptionProvider(_ provider: TranscriptionProvider) {
+        transcriptionProvider = provider
+        keepsTranscriptionLocal = provider == .local
     }
 
     /// The user's own choice, which `useSpeechServiceForWriting` respects from then on.

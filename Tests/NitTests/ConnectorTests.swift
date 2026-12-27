@@ -12,7 +12,18 @@ private struct Home {
     }
 
     func connector(_ executable: String = Home.executable) -> AgentConnector {
-        AgentConnector(homeURL: url, executablePath: executable, applicationDirectories: [])
+        AgentConnector(homeURL: url, executablePath: executable, applicationDirectories: [url.appending(path: "Applications")])
+    }
+
+    /// As if dragged to Applications, but never opened.
+    func install(_ app: AgentApp) throws { try makeFolder("Applications/\(try #require(app.bundleName))") }
+
+    /// Nit itself, installed for good.
+    func installNit() throws -> AgentConnector {
+        try makeFolder("Applications/Nit.app/Contents/MacOS")
+        let executable = url.appending(path: "Applications/Nit.app/Contents/MacOS/Nit").path(percentEncoded: false)
+        FileManager.default.createFile(atPath: executable, contents: Data(), attributes: [.posixPermissions: 0o755])
+        return connector(executable)
     }
 
     func write(_ text: String, to app: AgentApp) throws {
@@ -95,7 +106,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 
     @Test func createsAMissingFileAndItsFolder() throws {
         try withHome { home in
-            try home.makeFolder("Library/Application Support/Code")
+            try home.install(.vsCode)
             let connector = home.connector()
             try connector.connect(.vsCode)
             // VS Code names the list differently.
@@ -147,7 +158,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 
     @Test func updatesAnotherCopyKeepingItsOtherSettings() throws {
         try withHome { home in
-            try home.write(#"{"mcpServers": {"nit": {"args": ["--mcp"], "command": "/old/Nit", "env": {"A": "1"}}}}"#, to: .cursor)
+            try home.write(#"{"mcpServers": {"nit": {"args": ["--mcp"], "command": "/old/Nit.app/Contents/MacOS/Nit", "env": {"A": "1"}}}}"#, to: .cursor)
             #expect(home.connector().status(of: .cursor) == .needsUpdate)
             try home.connector().connect(.cursor)
             #expect(home.connector().status(of: .cursor) == .connected)
@@ -191,14 +202,20 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
                 "Claude Desktop", "Claude Code", "Codex", "Cursor", "Antigravity", "VS Code",
             ])
             #expect(AgentApp.allCases.allSatisfy { home.connector().status(of: $0) == .notInstalled })
-            try home.makeFolder(".cursor")
-            #expect(home.connector().status(of: .cursor) == .available)
-            #expect(home.connector().status(of: .antigravity) == .notInstalled)
-            // Gemini CLI alone shares the parent folder.
-            try home.makeFolder(".gemini")
-            #expect(home.connector().status(of: .antigravity) == .notInstalled)
-            try home.makeFolder(".gemini/antigravity")
-            #expect(home.connector().status(of: .antigravity) == .available)
+            try home.makeFolder(".claude")
+            #expect(home.connector().status(of: .claudeCode) == .available)
+            for app in AgentApp.allCases where app != .claudeCode {
+                // What an uninstalled app leaves behind isn't the app.
+                try FileManager.default.createDirectory(
+                    at: home.connector().configURL(for: app).deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                #expect(home.connector().status(of: app) == .notInstalled)
+                try home.write("", to: app)
+                #expect(home.connector().status(of: app) == .available)
+                try FileManager.default.removeItem(at: home.connector().configURL(for: app))
+                try home.install(app)
+                #expect(home.connector().status(of: app) == .available)
+            }
         }
     }
 
@@ -321,7 +338,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             default: break
             }
             try link(".gemini/antigravity/mcp_config.json", to: target, in: home)
-            #expect(home.connector().status(of: .antigravity) == .available)
+            #expect(home.connector().status(of: .antigravity) == (kind == "nowhere" ? .notInstalled : .available))
             guard case .unreadableConfig = connectError(home, .antigravity) else {
                 Issue.record("expected unreadableConfig")
                 return
@@ -382,7 +399,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
                 args = [
                   "--mcp",
                 ]
-                command = '/old/Nit'
+                command = '/old/Nit.app/Contents/MacOS/Nit'
                 startup_timeout_sec = 20
 
                 [mcp_servers.nit.env]
@@ -423,7 +440,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 
     @Test func escapesUnusualPaths() throws {
         try withHome { home in
-            try home.makeFolder(".codex")
+            try home.install(.codex)
             let connector = home.connector("/Users/a \"b\"/c\\d/Nit")
             try connector.connect(.codex)
             #expect(connector.status(of: .codex) == .connected)
@@ -446,6 +463,9 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
         (.vsCode, #"{"servers": {"nit": {"type": "sse", \#(mixed)}}}"#),
         (.codex, "[mcp_servers.nit]\ncommand = \"\(Home.executable)\"\nargs = [\"--mcp\"]\nurl = \"https://a.example.com\"\n"),
         (.cursor, #"{"mcpServers": {"nit": {"command": "/opt/Nit", "args": ["--serve"]}}}"#),
+        (.cursor, #"{"mcpServers": {"nit": {"command": "/opt/tools/Nit", "args": ["--mcp"]}}}"#),
+        (.codex, "[mcp_servers.nit]\ncommand = \"/opt/tools/Nit\"\nargs = [\"--mcp\"]\n"),
+        (.cursor, #"{"mcpServers": {"nit": {"command": "/x/NotNit.app/Contents/MacOS/Nit", "args": ["--mcp"]}}}"#),
         // Neither does another program that is only called something similar.
         (.cursor, #"{"mcpServers": {"nit": {"command": "/usr/local/bin/nit", "args": ["--mcp"]}}}"#),
         (.claudeDesktop, #"{"mcpServers": {"nit": 1}}"#),
@@ -456,6 +476,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             try home.write(text, to: app)
             let connector = home.connector()
             #expect(connector.status(of: app) == .conflict)
+            #expect(connector.connectAllDetected(excluding: [.claudeCode]).skippedConflict == [app])
             #expect(throws: AgentConnectorError.conflict(app: app.name)) { try connector.connect(app) }
             #expect(try home.text(app) == text)
             #expect(throws: AgentConnectorError.conflict(app: app.name)) { try connector.disconnect(app) }
@@ -467,7 +488,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     /// Settings still shows Connected when the entry was replaced a moment ago.
     @Test func disconnectChecksAgainWhoOwnsTheEntry() throws {
         try withHome { home in
-            try home.makeFolder(".cursor")
+            try home.install(.cursor)
             let connector = home.connector()
             try connector.connect(.cursor)
             #expect(connector.status(of: .cursor) == .connected)
@@ -491,9 +512,10 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     @Test func settingsReadsConfigsOnlyWhenAsked() async throws {
         let home = try Home()
         defer { home.remove() }
-        try home.makeFolder(".cursor")
+        try home.install(.cursor)
         try home.connector().connect(.cursor)
-        let connections = AgentConnections(connector: home.connector())
+        let defaults = try #require(UserDefaults(suiteName: home.url.lastPathComponent))
+        let connections = AgentConnections(connector: home.connector(), settingsStore: SettingsStore(defaults: defaults))
         #expect(connections.statuses.isEmpty)
         connections.refresh()
         #expect(connections.statuses.isEmpty)
@@ -510,7 +532,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
         try withHome { home in
             try home.makeFolder(".agents")
             try home.makeFolder(".claude")
-            try home.makeFolder(".cursor")
+            try home.install(.cursor)
             try home.connector().connect(.claudeCode)
             try home.connector().connect(.cursor)
             for path in [Self.agents, Self.claude] {
@@ -529,7 +551,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 
     @Test func skipsMissingFoldersAndSomeoneElsesSkill() throws {
         try withHome { home in
-            try home.makeFolder(".cursor")
+            try home.install(.cursor)
             try home.makeFolder(".claude/skills/nit")
             let mine = "---\nname: nit\n---\nMy own notes"
             try Data(mine.utf8).write(to: home.url.appending(path: Self.claude))
@@ -538,6 +560,311 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             #expect(try home.text(Self.claude) == mine)
             try home.connector().disconnect(.cursor)
             #expect(try home.text(Self.claude) == mine)
+        }
+    }
+}
+
+@Suite struct ConnectAllDetectedTests {
+    private static let conflict = #"{"mcpServers": {"nit": {"command": "npx", "args": ["nit-mcp"]}}}"#
+
+    @Test func connectsWhatIsHereAndCreatesNothingForTheRest() throws {
+        try withHome { home in
+            try home.makeFolder(".claude")
+            try home.install(.codex)
+            try home.write(#"{"mcpServers": {"nit": {"command": "/old/Nit.app/Contents/MacOS/Nit", "args": ["--mcp"]}}}"#, to: .cursor)
+            #expect(home.connector().status(of: .cursor) == .needsUpdate)
+
+            let result = home.connector().connectAllDetected()
+            #expect(result == AgentConnectionResult(connected: [.claudeCode, .codex, .cursor]))
+            for app in result.connected { #expect(home.connector().status(of: app) == .connected) }
+            #expect(try permissions(of: home.connector().configURL(for: .codex)) == 0o600)
+            #expect(home.exists(".claude/skills/nit/SKILL.md"))
+            for app in [AgentApp.claudeDesktop, .antigravity, .vsCode] { #expect(home.connector().status(of: app) == .notInstalled) }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: home.url.path).sorted()
+                == [".claude", ".claude.json", ".codex", ".cursor", "Applications"])
+
+            // Nothing is left to do, so nothing is written.
+            let text = try home.text(.cursor)
+            #expect(home.connector().connectAllDetected() == AgentConnectionResult())
+            #expect(try home.text(.cursor) == text)
+        }
+    }
+
+    @Test func leavesAnEmptyHomeEmpty() throws {
+        try withHome { home in
+            #expect(home.connector().connectAllDetected() == AgentConnectionResult())
+            let files = try FileManager.default.contentsOfDirectory(atPath: home.url.path)
+            #expect(files.isEmpty)
+        }
+    }
+
+    @Test func troubleWithOneAppNeverStopsTheOthers() throws {
+        try withHome { home in
+            try home.write("{\"mcpServers\": ", to: .claudeDesktop)
+            try home.write("a = [1,\n", to: .codex)
+            try home.write(Self.conflict, to: .cursor)
+            try home.install(.antigravity)
+            try home.install(.vsCode)
+
+            let result = home.connector().connectAllDetected()
+            #expect(result.connected == [.antigravity, .vsCode])
+            #expect(result.skippedConflict == [.cursor])
+            #expect(Set(result.failed.keys) == [.claudeDesktop, .codex])
+            #expect(try home.text(.claudeDesktop) == "{\"mcpServers\": ")
+            #expect(try home.text(.codex) == "a = [1,\n")
+            #expect(try home.text(.cursor) == Self.conflict)
+        }
+    }
+
+    @Test func installsNoSkillWhenNothingWasConnected() throws {
+        try withHome { home in
+            try home.makeFolder(".agents")
+            try home.write(Self.conflict, to: .cursor)
+            #expect(home.connector().connectAllDetected().connected.isEmpty)
+            #expect(!home.exists(".agents/skills"))
+        }
+    }
+
+    @Test func leavesExcludedAppsAlone() throws {
+        try withHome { home in
+            try home.install(.cursor)
+            try home.install(.codex)
+            #expect(home.connector().connectAllDetected(excluding: [.cursor]).connected == [.codex])
+            #expect(!home.exists(".cursor/mcp.json"))
+        }
+    }
+}
+
+/// What Settings, the welcome guide and every launch share.
+@MainActor
+@Suite struct AgentConnectionsTests {
+    private func withConnections(
+        claudeOpenedAt: @escaping @MainActor () -> Date? = { nil },
+        _ body: @MainActor (Home, SettingsStore, _ launch: @MainActor () -> AgentConnections) async throws -> Void
+    ) async throws {
+        let home = try Home()
+        let suite = home.url.lastPathComponent
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            home.remove()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = SettingsStore(defaults: defaults)
+        let connector = try home.installNit()
+        try await body(home, store) {
+            AgentConnections(connector: connector, settingsStore: store, claudeOpenedAt: claudeOpenedAt)
+        }
+    }
+
+    @Test func aDisconnectedAppStaysThatWayUntilTheUserConnectsIt() async throws {
+        try await withConnections { home, store, launch in
+            try home.install(.cursor)
+            try home.install(.codex)
+            var connections = launch()
+            await connections.connectDetected().value
+            #expect(connections.connectedCount == 2 && !connections.canConnectMore)
+
+            await connections.disconnect(.cursor).value
+            #expect(store.load().disconnectedAgentApps == ["cursor"])
+
+            connections = launch()
+            await connections.connectDetected().value
+            #expect(connections.statuses[.cursor] == .available && connections.statuses[.codex] == .connected)
+            #expect(connections.canConnectMore)
+
+            await connections.connect(.cursor).value
+            #expect(store.load().disconnectedAgentApps.isEmpty)
+
+            // Another copy of Nit took over; the next launch takes it back, since the user reconnected it.
+            try home.connector("/old/Nit.app/Contents/MacOS/Nit").connect(.cursor)
+            connections = launch()
+            await connections.connectDetected().value
+            #expect(connections.statuses[.cursor] == .connected)
+        }
+    }
+
+    @Test func connectAllIncludesDisconnectedAppsButForgetsOnlyWhatItConnected() async throws {
+        try await withConnections { home, store, launch in
+            try home.install(.cursor)
+            try home.write("a = [1,\n", to: .codex)
+            var settings = NitSettings()
+            settings.disconnectedAgentApps = ["cursor", "codex", "someFutureApp"]
+            try store.save(settings)
+            let connections = launch()
+            await connections.connectAll().value
+            #expect(connections.statuses[.cursor] == .connected)
+            #expect(store.load().disconnectedAgentApps == ["codex", "someFutureApp"])
+            #expect(connections.errorMessage?.contains("Codex") == true)
+        }
+    }
+
+    /// Clicked while the launch is still connecting.
+    @Test func disconnectingWinsOverALaunchUnderWay() async throws {
+        try await withConnections { home, store, launch in
+            try home.install(.cursor)
+            let connections = launch()
+            connections.connectDetected()
+            #expect(connections.isBusy)
+            connections.connect(.cursor)
+            await connections.disconnect(.cursor).value
+            #expect(!connections.isBusy && connections.statuses[.cursor] == .available)
+            #expect(store.load().disconnectedAgentApps == ["cursor"])
+        }
+    }
+
+    @Test func asksToRestartClaudeOnlyWhileTheOldOneIsOpen() async throws {
+        var openedAt: Date? = .distantPast
+        try await withConnections(claudeOpenedAt: { openedAt }) { home, _, launch in
+            try home.install(.claudeDesktop)
+            let connections = launch()
+            await connections.connectDetected().value
+            #expect(connections.needsClaudeRestart)
+            openedAt = Date()
+            connections.refresh()
+            while connections.isBusy { await Task.yield() }
+            #expect(!connections.needsClaudeRestart)
+        }
+    }
+
+    /// Settings saves its own copy, from before the click.
+    @Test func anOpenSettingsWindowDoesNotUndoADisconnect() async throws {
+        try await withController(SessionEnvironment()) { controller, _, _ in
+            var stale = controller.settingsStore.load()
+            await controller.agents.disconnect(.cursor).value
+            stale.linearTeamKey = "ENG"
+            try controller.applySettings(stale)
+            #expect(controller.settingsStore.load().disconnectedAgentApps == ["cursor"])
+            #expect(controller.settingsStore.load().linearTeamKey == "ENG")
+        }
+    }
+
+    @Test func settingsFromBeforeLoadWithNothingDisconnected() throws {
+        let older = try JSONDecoder().decode(NitSettings.self, from: Data(#"{"linearTeamKey":"ENG"}"#.utf8))
+        #expect(older.disconnectedAgentApps.isEmpty && older.linearTeamKey == "ENG")
+        var settings = older
+        settings.disconnectedAgentApps = ["cursor"]
+        #expect(try JSONDecoder().decode(NitSettings.self, from: JSONEncoder().encode(settings)) == settings)
+    }
+
+    // MARK: Launch
+
+    /// A build folder, a mounted disk image, or a copy still in Downloads.
+    @Test func onlyAnInstalledNitConnectsAppsByItself() async throws {
+        try await withConnections { home, store, launch in
+            try home.install(.cursor)
+            try home.connector().connect(.cursor)
+            let before = try home.text(.cursor)
+            for path in ["dist/Nit.app", "Applications/tools/Nit.app", "Applications/../dist/Nit.app"] {
+                try home.makeFolder("\(path)/Contents/MacOS")
+                let executable = home.url.path(percentEncoded: false) + "/\(path)/Contents/MacOS/Nit"
+                FileManager.default.createFile(atPath: executable, contents: Data(), attributes: [.posixPermissions: 0o755])
+                let build = AgentConnections(connector: home.connector(executable), settingsStore: store, claudeOpenedAt: { nil })
+                await build.connectDetected().value
+                #expect(try home.text(.cursor) == before)
+                #expect(build.statuses[.cursor] == .needsUpdate)
+            }
+            let missing = AgentConnector(
+                homeURL: home.url, executablePath: Home.executable, applicationDirectories: [home.url.appending(path: "Elsewhere")]
+            )
+            #expect(!missing.isInstalledForGood)
+            let connections = launch()
+            await connections.connectDetected().value
+            #expect(connections.statuses[.cursor] == .connected)
+        }
+    }
+
+    /// Quit, or crashed, between remembering the choice and changing the app's settings.
+    @Test(arguments: [true, false])
+    func launchFinishesADisconnectThatWasCutShort(fromAnotherCopy: Bool) async throws {
+        try await withConnections { home, store, launch in
+            try home.install(.cursor)
+            try home.install(.codex)
+            try (fromAnotherCopy ? home.connector() : launch().connector).connect(.cursor)
+            var settings = NitSettings()
+            settings.disconnectedAgentApps = ["cursor"]
+            try store.save(settings)
+            let connections = launch()
+            await connections.connectDetected().value
+            #expect(connections.statuses[.cursor] == .available && connections.statuses[.codex] == .connected)
+            #expect(try !home.text(.cursor).contains("Nit.app"))
+            #expect(store.load().disconnectedAgentApps == ["cursor"])
+        }
+    }
+
+    @Test func quittingWaitsForADisconnectUnderWay() async throws {
+        try await withController(SessionEnvironment()) { controller, _, _ in
+            let connector = controller.agents.connector
+            let config = connector.configURL(for: .cursor)
+            try FileManager.default.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: config)
+            try connector.connect(.cursor)
+            controller.agents.disconnect(.cursor)
+            #expect(await controller.prepareToQuit())
+            #expect(!controller.agents.isBusy && connector.status(of: .cursor) == .available)
+            #expect(controller.settingsStore.load().disconnectedAgentApps == ["cursor"])
+        }
+    }
+
+    /// Whatever the user had disconnected is in there, so nothing is connected, not even after a later save replaced it.
+    @Test func unreadableSettingsConnectNothingAtLaunch() async throws {
+        try await withConnections { home, store, launch in
+            try home.install(.cursor)
+            let defaults = try #require(UserDefaults(suiteName: home.url.lastPathComponent))
+            defaults.set(["disconnectedAgentApps": ["cursor"], "webBridgePort": "not a number"], forKey: "nit.settings")
+            var connections = launch()
+            await connections.connectDetected().value
+            #expect(connections.statuses[.cursor] == .available)
+            #expect(defaults.dictionary(forKey: "nit.settings")?["webBridgePort"] as? String == "not a number")
+
+            try store.save(store.load())
+            connections = launch()
+            await connections.connectDetected().value
+            #expect(connections.statuses[.cursor] == .available)
+            // Still theirs to connect by hand.
+            await connections.connectAll().value
+            #expect(connections.statuses[.cursor] == .connected)
+        }
+    }
+
+    @Test func onlyConnectingByHandTurnsADisabledCodexServerOn() async throws {
+        try await withConnections { home, _, launch in
+            for command in [Home.executable, launch().connector.executablePath] {
+                let text = "[mcp_servers.nit]\nenabled = false # not now\ncommand = \"\(command)\"\nargs = [\"--mcp\"]\nstartup_timeout_sec = 9\n"
+                try home.write(text, to: .codex)
+                let connections = launch()
+                await connections.connectDetected().value
+                #expect(connections.statuses[.codex] == .disabled && connections.connectedCount == 0)
+                #expect(!connections.canConnectMore)
+                await connections.connectAll().value
+                #expect(try home.text(.codex) == text)
+
+                await connections.connect(.codex).value
+                #expect(connections.statuses[.codex] == .connected && connections.errorMessage == nil)
+                let on = try home.text(.codex)
+                #expect(on.contains("enabled = true") && !on.contains("false") && on.contains("startup_timeout_sec = 9"))
+            }
+        }
+    }
+
+    @Test func aSkillThatCouldNotBeSavedIsSavedAtTheNextLaunch() async throws {
+        try await withConnections { home, _, launch in
+            try home.makeFolder(".agents")
+            try home.install(.cursor)
+            // A file where the folder should go.
+            let blocker = home.url.appending(path: ".agents/skills/nit")
+            try home.makeFolder(".agents/skills")
+            try Data().write(to: blocker)
+            #expect(launch().connector.connectAllDetected().connected == [.cursor])
+            #expect(!home.exists(".agents/skills/nit/SKILL.md"))
+
+            try FileManager.default.removeItem(at: blocker)
+            await launch().connectDetected().value
+            #expect(try home.text(".agents/skills/nit/SKILL.md") == AgentConnector.skill)
+            // From then on it is left as it is.
+            let path = home.url.appending(path: ".agents/skills/nit/SKILL.md").path
+            let saved = try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int
+            await launch().connectDetected().value
+            #expect(try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int == saved)
         }
     }
 }

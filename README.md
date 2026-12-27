@@ -44,7 +44,7 @@ Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xc
 
 - **One walkthrough, not five interrupted bug reports.** Keep browsing and talking naturally — every word is transcribed on your Mac when you end the session and synced to every page, click, and a lightweight local H.265 recording.
 - **Sketch what you mean — zero forms.** Press `⌘⇧P` to freeze the screen, circle what's broken or draw an arrow to where it should go while still talking, hit `Return`, and keep moving. Nothing to type.
-- **Full context for AI agents *and* non-technical teammates.** Your co-founder connects **Claude Desktop** in one click; engineers connect **Claude Code, Codex, Cursor, Antigravity, VS Code, or T3 Code** over local MCP. No cloud uploads, no browser-extension lock-in, works on any Mac app or browser.
+- **Full context for AI agents *and* non-technical teammates.** Your co-founder uses **Claude Desktop**, which Nit connects on its own; engineers use **Claude Code, Codex, Cursor, Antigravity, VS Code, or T3 Code** over local MCP. No cloud uploads, no browser-extension lock-in, works on any Mac app or browser.
 
 ## How it works
 
@@ -70,7 +70,7 @@ Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xc
   <img src="docs/badges/vs-code.svg" height="32" alt="VS Code">
 </p>
 
-Click **Connect** once in **Settings → AI Apps** (or during the first-launch Welcome Guide), then ask your agent:
+Once Nit is in your Applications folder, it connects the AI apps it finds each time it opens. **Settings → AI Apps** lets you disconnect any of them, and Nit won't connect those again unless you ask. Then ask your agent:
 
 > *"Pull my latest Nit session and fix the bugs I walked through."*
 
