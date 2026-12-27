@@ -39,7 +39,7 @@ private func countPixels(in image: CGImage, area: CGRect, where matches: ([UInt8
     return stride(from: 0, to: bytes.count, by: 4).count { matches(Array(bytes[$0..<$0 + 3])) }
 }
 
-private func isCoral(_ pixel: [UInt8]) -> Bool { pixel[0] > 245 && pixel[1] < 75 && pixel[2] < 65 }
+private func isEmber(_ pixel: [UInt8]) -> Bool { pixel[0] > 245 && (75..<105).contains(pixel[1]) && (56..<86).contains(pixel[2]) }
 private func isWhite(_ pixel: [UInt8]) -> Bool { pixel.allSatisfy { $0 > 235 } }
 private func isUntouched(_ pixel: [UInt8]) -> Bool { pixel == [0, 0, 255] }
 
@@ -144,15 +144,6 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         #expect(feedback.title.isEmpty)
         #expect(feedback.rawVoiceTranscript == raw)
     }
-
-    @Test func noticesWhenDictationWasReplacedByTyping() {
-        let speech = "I was talking to Bob, then the save button broke"
-        #expect(VoiceFeedbackStructurer.isSpoken("The save button broke!", in: speech))
-        #expect(!VoiceFeedbackStructurer.isSpoken("Row hover is too faint", in: speech))
-        #expect(!VoiceFeedbackStructurer.isSpoken("", in: speech))
-        #expect(!VoiceFeedbackStructurer.isSpoken("Anything", in: ""))
-        #expect(VoiceFeedbackStructurer.isSpoken("Broken", in: "broken"))
-    }
 }
 
 // MARK: - Live narration
@@ -165,21 +156,21 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         buffer.update("Old chatter", at: start)
         buffer.update("Old chatter the button", at: start + 30)
         buffer.update("Old chatter. The button broke", at: start + 32)
-        #expect(buffer.text(since: start + 17) == "The button broke")
-        #expect(buffer.text(since: start + 40) == "")
+        #expect(buffer.text(from: start + 17) == "The button broke")
+        #expect(buffer.text(from: start + 40) == "")
         #expect(buffer.text == "Old chatter. The button broke")
     }
 
-    @Test func clearingHidesWordsTheRecognizerRepeats() {
+    /// A recognizer that restarts its running text after a pause hands over the finished passage exactly once.
+    @Test func handsOverEachPassageWithWhenItBegan() {
         var buffer = DictationBuffer()
-        buffer.update("This page is slow", at: start)
-        buffer.clear()
-        #expect(buffer.text.isEmpty)
-        buffer.update("This page is slow and the chart is empty", at: start + 1)
-        #expect(buffer.text == "and the chart is empty")
-        buffer.endUtterance()
-        buffer.update("Next thought", at: start + 5)
-        #expect(buffer.text == "and the chart is empty Next thought")
+        #expect(buffer.update("This page", at: start) == nil)
+        #expect(buffer.update("This page is slow", endsUtterance: true, at: start + 1) == nil)
+        #expect(buffer.update("Next", at: start + 5) == SpokenPassage(startedAt: start, text: "This page is slow"))
+        buffer.update("Next thought", at: start + 6)
+        #expect(buffer.endUtterance() == SpokenPassage(startedAt: start + 5, text: "Next thought"))
+        #expect(buffer.endUtterance() == nil)
+        #expect(buffer.text == "This page is slow Next thought")
     }
 
     @Test func startsOverAfterAPauseEvenWithTheSameFirstWord() {
@@ -220,9 +211,9 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         for box in [first, second] {
             let inside = box.insetBy(dx: 3, dy: 3)
             #expect(try countPixels(in: annotated, area: inside, where: isUntouched) == Int(inside.width * inside.height))
-            // The badge above the box's top-left corner: mostly coral, with white digits.
+            // The badge above the box's top-left corner: mostly ember, with white digits.
             let badge = CGRect(x: box.minX, y: box.minY - 22, width: 26, height: 16)
-            #expect(try countPixels(in: annotated, area: badge, where: isCoral) > 150)
+            #expect(try countPixels(in: annotated, area: badge, where: isEmber) > 150)
             #expect(try countPixels(in: annotated, area: badge, where: isWhite) > 15)
         }
         let between = CGRect(x: 280, y: 220, width: 60, height: 40)

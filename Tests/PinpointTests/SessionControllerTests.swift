@@ -34,8 +34,9 @@ private actor RenderGate {
 
 /// A controller on a temporary folder, its own settings and its own clipboard.
 @MainActor
-private func withController(
+func withController(
     _ environment: SessionEnvironment,
+    recordsVideo: Bool = false,
     _ body: @MainActor (SessionController, SessionStore, NSPasteboard) async throws -> Void
 ) async throws {
     let name = "pinpoint.tests.\(UUID().uuidString)"
@@ -50,6 +51,9 @@ private func withController(
     let settingsStore = SettingsStore(defaults: defaults)
     var settings = PinpointSettings()
     settings.webBridgeEnabled = false
+    // Never this Mac's microphone or screen.
+    settings.autoNarrateOnStart = false
+    settings.recordSessionVideo = recordsVideo
     // No background screenshots, and no shortcut anyone uses.
     settings.keyframeMinIntervalSeconds = .greatestFiniteMagnitude
     for (action, keyCode) in zip(HotKeyAction.allCases, [kVK_F13, kVK_F14, kVK_F15, kVK_F16]) {
@@ -105,8 +109,12 @@ private func withController(
 
 // MARK: - Quick Pin
 
+/// One at a time: live sessions claim the same global shortcuts.
+@Suite(.serialized) enum LiveSessionTests {}
+
+extension LiveSessionTests {
 @MainActor
-@Suite(.serialized) struct QuickPinTests {
+@Suite struct QuickPinTests {
     @Test func aFailedCaptureLeavesNoSessionBehind() async throws {
         let environment = SessionEnvironment(
             hasScreenRecording: true,
@@ -136,4 +144,5 @@ private func withController(
             await controller.prepareToQuit()
         }
     }
+}
 }

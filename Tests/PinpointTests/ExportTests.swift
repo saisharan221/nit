@@ -93,7 +93,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
         ]
         let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: directory)
 
-        #expect(markdown.hasPrefix("## Pin #1 [UX Polish] — Save button does nothing\n"))
+        #expect(markdown.hasPrefix("## Highlight #1 [UX Polish] — Save button does nothing\n"))
         #expect(markdown.contains("**Note / Observed:** Clicked Save twice."))
         #expect(markdown.contains("**Expected:** A toast confirms the save."))
         #expect(markdown.contains("- App: Google Chrome"))
@@ -158,14 +158,14 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
         let selected = MarkdownExporter.renderSession(session, sessionDirectory: directory)
         #expect(selected.hasPrefix("# Pinpoint QA Session `20260528-abc`\n"))
         #expect(selected.contains("- **Duration:** 4m 12s"))
-        #expect(selected.contains("- **Pins:** 1 selected of 2"))
+        #expect(selected.contains("- **Highlights:** 1 selected of 2"))
         #expect(selected.contains("- **Session JSON:** `\(directory.path)/session.json`"))
         #expect(selected.contains("Kept"))
         #expect(!selected.contains("Skipped"))
 
         let all = MarkdownExporter.renderSession(session, sessionDirectory: directory, selectedOnly: false)
-        #expect(all.contains("- **Pins:** 2\n"))
-        #expect(all.contains("## Pin #2 [Bug] — Skipped"))
+        #expect(all.contains("- **Highlights:** 2\n"))
+        #expect(all.contains(/### Highlight #2 \[[\d:]+\] \[Bug\] — Skipped/))
     }
 }
 
@@ -263,7 +263,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             let markdown = try #require(content[0]["text"] as? String)
             let path = store.directory(for: session.id).appendingPathComponent("pins/pin-001-annotated.png").path
             #expect(markdown.contains("![Annotated](\(path))"))
-            #expect(markdown.contains("**Attached images, in order:** Pin #1\n"))
+            #expect(markdown.contains("**Attached images, in order:** Highlight #1\n"))
 
             #expect(content[1]["type"] as? String == "image")
             #expect(content[1]["mimeType"] as? String == "image/jpeg")
@@ -282,10 +282,10 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             let (content, _) = try await callTool(store, "pinpoint_get_session", ["sessionId": session.id])
             #expect(content.count == 7)
             let text = try #require(content[0]["text"] as? String)
-            #expect(text.contains("**Attached images, in order:** Pin #1, Pin #2, Pin #3, Pin #4, Pin #5, Pin #6\n"))
+            #expect(text.contains("**Attached images, in order:** Highlight #1, Highlight #2, Highlight #3, Highlight #4, Highlight #5, Highlight #6\n"))
             #expect(text.contains("**2 more annotated screenshots are not attached (limit 6)."))
             let seventh = store.directory(for: session.id).appendingPathComponent("pins/pin-007-annotated.png").path
-            #expect(text.contains("- Pin #7: `\(seventh)`"))
+            #expect(text.contains("- Highlight #7: `\(seventh)`"))
             let image = try decodeJPEG(content[1])
             #expect((image.width, image.height) == (20, 60))
         }
@@ -794,6 +794,118 @@ extension [LinearStub.Call] {
             )
             #expect(results.count == 1)
             #expect(calls().using("PUT").count == 18)
+        }
+    }
+
+    // MARK: Walkthroughs
+
+    private static let narration = TranscriptSegment(offsetSeconds: 3, text: "The loader is really choppy.")
+
+    /// A narrated session with a recording of `videoBytes`, and one highlight per title.
+    private func withWalkthrough(
+        _ titles: [String], videoBytes: Int = 64,
+        _ body: (SessionStore, QASession, URL) async throws -> Void
+    ) async throws {
+        try await withStore { store in
+            let id = try await store.createSession().id
+            for title in titles {
+                try await store.addPin(
+                    makePin(title: title, annotated: nil),
+                    annotatedPNG: try makePNG(width: 4, height: 4), croppedPNG: nil, sessionID: id
+                )
+            }
+            try await store.addTranscriptSegment(Self.narration, sessionID: id)
+            let video = try await store.videoURL(sessionID: id)
+            try Data([1]).write(to: video)
+            // Sparse, so a large one costs nothing.
+            let file = try FileHandle(forWritingTo: video)
+            try file.truncate(atOffset: UInt64(videoBytes))
+            try file.close()
+            try await store.attachVideo(sessionID: id)
+            try await body(store, try await store.loadSession(id: id), store.directory(for: id))
+        }
+    }
+
+    @Test func aGroupedIssueCarriesTheRecordingAndTheStory() async throws {
+        try await withWalkthrough(["First", "Second"]) { store, session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            let client = LinearClient(urlSession: urlSession)
+            _ = try await client.shipSession(
+                LinearClient.unshipped(session, pinIDs: session.pins.map(\.id)), directory: directory,
+                apiKey: "k", teamKey: "VID", grouped: true, onProgress: persisting(to: store, sessionID: session.id)
+            )
+            let upload = try #require(calls().operations("fileUpload").first { $0.variables["filename"] as? String == "recording.mp4" })
+            #expect(upload.variables["contentType"] as? String == "video/mp4")
+            #expect(upload.variables["size"] as? Int == 64)
+            let put = try #require(calls().using("PUT").first { $0.url.contains("recording.mp4") })
+            #expect(put.headers["Content-Type"] == "video/mp4")
+            #expect(put.body.count == 64)
+            let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
+            #expect(description.contains("https://uploads.linear.app/recording.mp4"))
+            #expect(description.contains("## Walkthrough Timeline\n\n"))
+            #expect(description.contains("- [00:03] “The loader is really choppy.”"))
+            #expect(description.contains("## Highlight #2"))
+            #expect(!description.contains(directory.path))
+            #expect(try await store.loadSession(id: session.id).uploadedVideoURL == "https://uploads.linear.app/recording.mp4")
+        }
+    }
+
+    @Test func separateIssuesAndPartialSelectionsLeaveTheRecordingOut() async throws {
+        try await withWalkthrough(["First", "Second"]) { _, session, directory in
+            var partial = session
+            partial.pins[1].isSelectedForExport = false
+            for (session, grouped) in [(session, false), (partial, true)] {
+                let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+                let pinIDs = session.pins.filter(\.isSelectedForExport).map(\.id)
+                _ = try await LinearClient(urlSession: urlSession).shipSession(
+                    LinearClient.unshipped(session, pinIDs: pinIDs), directory: directory,
+                    apiKey: "k", teamKey: "VID", grouped: grouped
+                )
+                #expect(!uploadedFilenames(calls()).contains("recording.mp4"))
+                for issue in calls().operations("issueCreate") {
+                    #expect((issue.input["description"] as? String)?.contains("choppy") == false)
+                }
+            }
+        }
+    }
+
+    @Test func aRecordingTooLargeForLinearIsMentionedInstead() async throws {
+        try await withWalkthrough(["First"], videoBytes: LinearClient.maxVideoBytes + 1) { _, session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: true
+            )
+            #expect(uploadedFilenames(calls()) == ["pin-001-annotated.png"])
+            let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
+            #expect(description.contains("_The recording (45 MB) was too large to attach._"))
+        }
+    }
+
+    /// Filing the issue worked but saving that didn't: the retry finds it, and uploads nothing again.
+    @Test func aWalkthroughWithoutHighlightsIsFiledExactlyOnce() async throws {
+        try await withWalkthrough([]) { store, session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.findingFiledIssues)
+            let client = LinearClient(urlSession: urlSession)
+            let save = persisting(to: store, sessionID: session.id)
+            await #expect(throws: PinpointError.self) {
+                try await client.shipSession(
+                    LinearClient.unshipped(session, pinIDs: []), directory: directory, apiKey: "k", teamKey: "VID",
+                    grouped: false, onProgress: failingToSaveCreatedIssues(save)
+                )
+            }
+            let retried = try await client.shipSession(
+                LinearClient.unshipped(try await store.loadSession(id: session.id), pinIDs: []), directory: directory,
+                apiKey: "k", teamKey: "VID", grouped: false, onProgress: save
+            )
+            #expect(retried.map(\.identifier) == ["VID-1"])
+            #expect(uploadedFilenames(calls()) == ["recording.mp4"])
+            let issues = calls().operations("issueCreate").map(\.input)
+            #expect(issues.count == 1)
+            #expect(issues[0]["title"] as? String == "Walkthrough: The loader is really choppy")
+            #expect((issues[0]["description"] as? String)?.contains("uploads.linear.app/recording.mp4") == true)
+            let shipped = try await store.loadSession(id: session.id)
+            #expect(shipped.walkthroughIssueIdentifier == "VID-1")
+            #expect(shipped.groupedLinearSubmissionKey == nil)
         }
     }
 

@@ -11,7 +11,11 @@ public final class EventTracker: EventTracking {
     static let capacity = 60
     typealias URLLookup = @Sendable (_ bundleID: String, _ fresh: Bool) async -> String?
 
+    private static let journeyCapacity = 1000
+
     private var events: [ActionEvent] = []
+    /// Navigations and app switches, kept long after `events` has moved on, since they tell the session's story.
+    private var journey: [ActionEvent] = []
     private var observations: [MainActorCleanup] = []
     private(set) var settleTask: Task<Void, Never>?
     private let lookUpURL: URLLookup
@@ -39,6 +43,7 @@ public final class EventTracker: EventTracking {
     public func start() {
         stop()
         events.removeAll()
+        journey.removeAll()
         lastURLs.removeAll()
         currentApp = NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
 
@@ -115,6 +120,12 @@ public final class EventTracker: EventTracking {
         Array(events.suffix(max(0, limit)))
     }
 
+    /// The latest events plus every page and app visited since `start()`, however long ago. Oldest first.
+    func sessionEvents() -> [ActionEvent] {
+        let recent = Set(events.map(\.id))
+        return (journey.filter { !recent.contains($0.id) } + events).sorted { $0.timestamp < $1.timestamp }
+    }
+
     /// The trail up to `date`, after giving a click that is still being inspected up to `timeout` to land.
     public func settledEvents(before date: Date, limit: Int, timeout: Duration = .milliseconds(150)) async -> [ActionEvent] {
         if pendingSignals > 0 {
@@ -183,6 +194,10 @@ public final class EventTracker: EventTracking {
             elementTitle: title,
             summary: Self.summary(kind, appName: appName, url: url, role: elementRole, title: title)
         )
+        if kind == .navigation || kind == .appSwitch {
+            journey.append(event)
+            if journey.count > Self.journeyCapacity { journey.removeFirst(journey.count - Self.journeyCapacity) }
+        }
         events.append(event)
         if events.count > Self.capacity { events.removeFirst(events.count - Self.capacity) }
         if capturesKeyframe, title != ElementInspector.sensitiveLabel { onSignificantAction?(event) }

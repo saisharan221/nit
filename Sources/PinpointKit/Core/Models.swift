@@ -46,6 +46,63 @@ public struct NormalizedRect: Codable, Equatable, Sendable {
     }
 }
 
+/// A point in `0...1` image space with a **top-left** origin, independent of display scale.
+public struct NormalizedPoint: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+
+    /// Clamps to the unit square.
+    public init(x: Double, y: Double) {
+        self.x = min(max(x, 0), 1)
+        self.y = min(max(y, 0), 1)
+    }
+
+    /// Normalizes a top-left-origin `point` against its container. Nil if `size` is empty.
+    public init?(_ point: CGPoint, in size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return nil }
+        self.init(x: point.x / size.width, y: point.y / size.height)
+    }
+
+    /// Top-left-origin point scaled to `size` (pixels or points).
+    public func point(in size: CGSize) -> CGPoint {
+        CGPoint(x: x * size.width, y: y * size.height)
+    }
+}
+
+/// One freehand pen stroke, in drawing order.
+public struct SketchStroke: Codable, Equatable, Sendable {
+    public let points: [NormalizedPoint]
+
+    public init(points: [NormalizedPoint]) {
+        self.points = points
+    }
+}
+
+/// An arrow whose head is at `end`.
+public struct ArrowAnnotation: Codable, Equatable, Sendable {
+    public let start: NormalizedPoint
+    public let end: NormalizedPoint
+
+    public init(start: NormalizedPoint, end: NormalizedPoint) {
+        self.start = start
+        self.end = end
+    }
+}
+
+/// Something said during a session, placed on its timeline.
+public struct TranscriptSegment: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    /// Seconds from `QASession.startedAt` to the first word.
+    public let offsetSeconds: TimeInterval
+    public var text: String
+
+    public init(id: UUID = UUID(), offsetSeconds: TimeInterval, text: String) {
+        self.id = id
+        self.offsetSeconds = offsetSeconds
+        self.text = text
+    }
+}
+
 public enum ActionKind: String, Codable, Sendable {
     case click, rightClick, appSwitch, navigation, textEdit, pin
 }
@@ -135,7 +192,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     /// 1-based. Assigned by `SessionStore.addPin`.
     public var index: Int
-    /// The freeze-frame moment, not the moment the composer was submitted.
+    /// The freeze-frame moment, not the moment the drawing was done.
     public let createdAt: Date
     public var type: PinType
     public var title: String
@@ -152,6 +209,10 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     }
     /// Always the first box. Stored so it stays in the JSON for readers that predate `selectionRects`.
     public private(set) var selectionRect: NormalizedRect?
+    public var sketchStrokes: [SketchStroke]
+    public var arrows: [ArrowAnnotation]
+    /// Seconds from the session's start to the freeze-frame. Nil in sessions saved before walkthroughs.
+    public var sessionOffsetSeconds: TimeInterval?
     /// Exactly what was dictated, before any cleanup. Nil when the pin was typed.
     public var rawVoiceTranscript: String?
     /// Asset paths are relative to the session directory.
@@ -187,6 +248,9 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         url: String? = nil,
         selectionRect: NormalizedRect? = nil,
         selectionRects: [NormalizedRect] = [],
+        sketchStrokes: [SketchStroke] = [],
+        arrows: [ArrowAnnotation] = [],
+        sessionOffsetSeconds: TimeInterval? = nil,
         rawVoiceTranscript: String? = nil,
         annotatedImagePath: String? = nil,
         croppedImagePath: String? = nil,
@@ -214,6 +278,9 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         self.url = url
         self.selectionRects = selectionRects.isEmpty ? [selectionRect].compactMap(\.self) : selectionRects
         self.selectionRect = self.selectionRects.first
+        self.sketchStrokes = sketchStrokes
+        self.arrows = arrows
+        self.sessionOffsetSeconds = sessionOffsetSeconds
         self.rawVoiceTranscript = rawVoiceTranscript
         self.annotatedImagePath = annotatedImagePath
         self.croppedImagePath = croppedImagePath
@@ -229,7 +296,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         self.isSelectedForExport = isSelectedForExport
     }
 
-    /// By hand only because sessions saved before `selectionRects` existed have just `selectionRect`.
+    /// By hand so sessions saved by an older version load, with defaults for whatever they lack.
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
@@ -246,6 +313,9 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
             url: try values.decodeIfPresent(String.self, forKey: .url),
             selectionRect: try values.decodeIfPresent(NormalizedRect.self, forKey: .selectionRect),
             selectionRects: try values.decodeIfPresent([NormalizedRect].self, forKey: .selectionRects) ?? [],
+            sketchStrokes: try values.decodeIfPresent([SketchStroke].self, forKey: .sketchStrokes) ?? [],
+            arrows: try values.decodeIfPresent([ArrowAnnotation].self, forKey: .arrows) ?? [],
+            sessionOffsetSeconds: try values.decodeIfPresent(TimeInterval.self, forKey: .sessionOffsetSeconds),
             rawVoiceTranscript: try values.decodeIfPresent(String.self, forKey: .rawVoiceTranscript),
             annotatedImagePath: try values.decodeIfPresent(String.self, forKey: .annotatedImagePath),
             croppedImagePath: try values.decodeIfPresent(String.self, forKey: .croppedImagePath),
@@ -296,11 +366,21 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
     public var endedAt: Date?
     public var pins: [PinItem]
     public var keyframes: [KeyframeRef]
+    /// The latest actions, plus every page navigation and app switch of the session.
     public var recentEvents: [ActionEvent]
+    /// Everything said during the session, in order.
+    public var transcriptSegments: [TranscriptSegment]
+    /// The screen recording, relative to the session directory. Nil when there is none.
+    public var videoPath: String?
     /// Relative to the session directory; set once finalized.
     public var bundleMarkdownPath: String?
     /// The key of a grouped Linear issue that was requested but not yet saved as created.
     public var groupedLinearSubmissionKey: String?
+    /// The Linear-hosted recording, so a retried ship never uploads it twice.
+    public var uploadedVideoURL: String?
+    /// The issue filed for the walkthrough itself, when it was shipped without highlights.
+    public var walkthroughIssueIdentifier: String?
+    public var walkthroughIssueURL: String?
 
     public init(
         id: String,
@@ -309,6 +389,8 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
         pins: [PinItem] = [],
         keyframes: [KeyframeRef] = [],
         recentEvents: [ActionEvent] = [],
+        transcriptSegments: [TranscriptSegment] = [],
+        videoPath: String? = nil,
         bundleMarkdownPath: String? = nil
     ) {
         self.id = id
@@ -317,7 +399,42 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
         self.pins = pins
         self.keyframes = keyframes
         self.recentEvents = recentEvents
+        self.transcriptSegments = transcriptSegments
+        self.videoPath = videoPath
         self.bundleMarkdownPath = bundleMarkdownPath
+    }
+
+    /// By hand so sessions saved by an older version load, with defaults for whatever they lack.
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        startedAt = try values.decode(Date.self, forKey: .startedAt)
+        endedAt = try values.decodeIfPresent(Date.self, forKey: .endedAt)
+        pins = try values.decode([PinItem].self, forKey: .pins)
+        keyframes = try values.decode([KeyframeRef].self, forKey: .keyframes)
+        recentEvents = try values.decode([ActionEvent].self, forKey: .recentEvents)
+        transcriptSegments = try values.decodeIfPresent([TranscriptSegment].self, forKey: .transcriptSegments) ?? []
+        videoPath = try values.decodeIfPresent(String.self, forKey: .videoPath)
+        bundleMarkdownPath = try values.decodeIfPresent(String.self, forKey: .bundleMarkdownPath)
+        groupedLinearSubmissionKey = try values.decodeIfPresent(String.self, forKey: .groupedLinearSubmissionKey)
+        uploadedVideoURL = try values.decodeIfPresent(String.self, forKey: .uploadedVideoURL)
+        walkthroughIssueIdentifier = try values.decodeIfPresent(String.self, forKey: .walkthroughIssueIdentifier)
+        walkthroughIssueURL = try values.decodeIfPresent(String.self, forKey: .walkthroughIssueURL)
+    }
+
+    /// Whether anything was said or recorded, so the session is worth keeping even without a highlight.
+    public var hasNarrationOrVideo: Bool { !transcriptSegments.isEmpty || videoPath != nil }
+
+    /// Whether exports tell the whole story or only the chosen highlights. Leaving a highlight out leaves out the
+    /// speech and video too, since they cover the same moment. With none chosen, the walkthrough is all there is.
+    public var exportsWalkthrough: Bool {
+        let selected = pins.count(where: \.isSelectedForExport)
+        return selected == pins.count || selected == 0
+    }
+
+    /// When `pin` was taken, in seconds from the start of the session.
+    public func offset(of pin: PinItem) -> TimeInterval {
+        pin.sessionOffsetSeconds ?? max(0, pin.createdAt.timeIntervalSince(startedAt))
     }
 
     /// Elapsed so far while the session is still live.
@@ -334,6 +451,7 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
     public mutating func record(_ event: LinearShipEvent) {
         switch event {
         case .uploaded(let path, let assetURL):
+            if path == videoPath { uploadedVideoURL = assetURL }
             for index in pins.indices where [pins[index].annotatedImagePath, pins[index].croppedImagePath].contains(path) {
                 pins[index].uploadedAssetURLs[path] = assetURL
             }
@@ -341,6 +459,10 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
             for index in pins.indices where pinIDs.contains(pins[index].id) { pins[index].linearSubmissionKey = key }
             if grouped { groupedLinearSubmissionKey = key }
         case .created(let pinIDs, let issue):
+            if pinIDs.isEmpty {
+                walkthroughIssueIdentifier = issue.identifier
+                walkthroughIssueURL = issue.url
+            }
             for index in pins.indices where pinIDs.contains(pins[index].id) {
                 pins[index].linearIssueIdentifier = issue.identifier
                 pins[index].linearIssueURL = issue.url
@@ -361,6 +483,9 @@ public struct SessionSummary: Codable, Identifiable, Equatable, Sendable {
     public let endedAt: Date?
     public let pinCount: Int
     public let pinTitles: [String]
+    /// The first words of the narration, so a walkthrough without highlights can be told apart. Nil when nothing was
+    /// said, or when exports leave the narration out.
+    public let narrationPreview: String?
     /// Absolute paths, so agents can open them directly.
     public let directoryPath: String
     public let bundleMarkdownPath: String?
@@ -372,6 +497,9 @@ public struct SessionSummary: Codable, Identifiable, Equatable, Sendable {
         endedAt = session.endedAt
         pinCount = session.pins.count
         pinTitles = session.pins.filter(\.isSelectedForExport).map(\.displayTitle)
+        narrationPreview = session.exportsWalkthrough
+            ? session.transcriptSegments.first.map { String(SecretRedactor.redact($0.text).prefix(120)) }
+            : nil
         directoryPath = directory.path
         bundleMarkdownPath = session.bundleMarkdownPath.map { directory.appendingPathComponent($0).path }
         self.totalBytes = totalBytes
@@ -386,8 +514,12 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
     public var maxKeyframeWidth = 1280
     public var jpegQuality = 0.55
     public var groupLinearIssues = false
-    /// Pinning starts listening right away, so the note fills in while you drag.
+    /// With narration off, pinning listens while you draw.
     public var autoListenOnPin = true
+    /// Narration runs from the moment a session starts.
+    public var autoNarrateOnStart = true
+    /// Record the screen, without sound, for the whole session.
+    public var recordSessionVideo = true
     public var whisperModel = WhisperModelVariant.accurate
     /// The user removed the local model, so dictation must not download it again on its own.
     public var whisperModelRemoved = false
@@ -411,6 +543,10 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         jpegQuality = try values.decodeIfPresent(Double.self, forKey: .jpegQuality) ?? defaults.jpegQuality
         groupLinearIssues = try values.decodeIfPresent(Bool.self, forKey: .groupLinearIssues) ?? defaults.groupLinearIssues
         autoListenOnPin = try values.decodeIfPresent(Bool.self, forKey: .autoListenOnPin) ?? defaults.autoListenOnPin
+        autoNarrateOnStart = try values.decodeIfPresent(Bool.self, forKey: .autoNarrateOnStart)
+            ?? defaults.autoNarrateOnStart
+        recordSessionVideo = try values.decodeIfPresent(Bool.self, forKey: .recordSessionVideo)
+            ?? defaults.recordSessionVideo
         whisperModel = try values.decodeIfPresent(WhisperModelVariant.self, forKey: .whisperModel) ?? defaults.whisperModel
         whisperModelRemoved = try values.decodeIfPresent(Bool.self, forKey: .whisperModelRemoved)
             ?? defaults.whisperModelRemoved

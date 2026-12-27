@@ -23,14 +23,23 @@ public protocol ScreenCapturing: Sendable {
     func captureFreezeFrame() async throws -> CGImage
     /// Downscaled JPEG, encoded off the main thread.
     func captureKeyframeData(maxWidth: Int, quality: Double) async throws -> Data
-    /// CPU-bound; call off the main actor. Boxes are numbered in order. `croppedPNG` is nil when there are none.
+    /// CPU-bound; call off the main actor. Boxes are numbered in order. `croppedPNG` is nil when nothing was drawn.
     func renderPinAssets(
         from image: CGImage,
-        selectionRects: [NormalizedRect]
+        selectionRects: [NormalizedRect],
+        sketchStrokes: [SketchStroke],
+        arrows: [ArrowAnnotation]
     ) throws -> (annotatedPNG: Data, croppedPNG: Data?)
 }
 
 extension ScreenCapturing {
+    public func renderPinAssets(
+        from image: CGImage,
+        selectionRects: [NormalizedRect]
+    ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
+        try renderPinAssets(from: image, selectionRects: selectionRects, sketchStrokes: [], arrows: [])
+    }
+
     public func renderPinAssets(
         from image: CGImage,
         selectionRect: NormalizedRect?
@@ -58,7 +67,7 @@ public protocol VoiceTranscribing: ObservableObject {
     var isRecording: Bool { get }
     /// True while live narration runs from the HUD, which outlives any single pin.
     var isContinuous: Bool { get }
-    /// Everything heard since recording started or `clearTranscript()`.
+    /// The latest words heard since recording started.
     var transcript: String { get }
     var errorMessage: String? { get }
     /// The live microphone level for waveforms, updated about 30 times a second while recording.
@@ -66,20 +75,11 @@ public protocol VoiceTranscribing: ObservableObject {
     /// The local Whisper model, when this transcriber can use one.
     var localModel: WhisperModelManager? { get }
     /// Returns a token naming this recording, or the one already running.
-    @discardableResult func start() async throws -> UUID
+    /// - Parameter continuous: Live narration, which outlives any single pin.
+    @discardableResult func start(continuous: Bool) async throws -> UUID
     /// Stops the recording `token` names; nil stops whatever is recording. A stale token does nothing, so closing
     /// one pin can never cut off a newer recording.
     func stop(token: UUID?)
-    /// Brings `transcript` up to what was just said, waiting a moment at most. Recording carries on.
-    func finishPendingSpeech() async
-    /// Only what was said in the last `seconds`.
-    func recentTranscript(within seconds: TimeInterval) -> String
-    /// Forgets what was heard so far without interrupting recording. Words still being decoded carry over, for a
-    /// pin that continues narration.
-    func clearTranscript()
-    /// Forgets everything heard so far, including words still being decoded, so speech from a closed or cancelled
-    /// pin can never reach the next one. Recording carries on.
-    func discardTranscript()
 }
 
 extension VoiceTranscribing {
@@ -104,14 +104,15 @@ public struct LinearIssueResult: Codable, Equatable, Sendable {
 /// One step of a Linear ship that must be saved immediately, so a failure later in the same ship can't lose it.
 public enum LinearShipEvent: Equatable, Sendable {
     case uploaded(relativePath: String, assetURL: String)
-    /// About to call `issueCreate` for `pinIDs`; the key is in the description so a retry can find the issue.
+    /// About to call `issueCreate` for `pinIDs`, or for the walkthrough itself when empty; the key is in the description so a retry can find the issue.
     case submitting(pinIDs: [PinItem.ID], key: String, grouped: Bool)
     case created(pinIDs: [PinItem.ID], issue: LinearIssueResult)
 }
 
 public protocol LinearShipping: Sendable {
     /// Ships pins where `isSelectedForExport` is true. Returns one result per selected pin in pin order,
-    /// or exactly one result when `grouped`. Screenshots already in a pin's `uploadedAssetURLs` are reused.
+    /// or exactly one result when `grouped`, or when there are no pins and the walkthrough itself is shipped.
+    /// Files already uploaded are reused.
     /// `onProgress` runs after every upload and every created issue; persist what it reports before returning.
     func shipSession(
         _ session: QASession,

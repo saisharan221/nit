@@ -77,14 +77,14 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         #expect(annotated.width == 400 && annotated.height == 300)
 
         let pixels = Pixels(annotated)
-        let coral = [255, 59, 48]
+        let ember = [255, 90, 71]
         // The whole selection stays untouched, corners aside.
         for point in [(140, 70), (101, 70), (178, 70), (140, 41), (140, 98)] {
             #expect(close(pixels[point.0, point.1], blue), "selection at \(point)")
         }
         // The 4px border sits just outside each edge.
         for point in [(98, 70), (181, 70), (140, 38), (140, 101)] {
-            #expect(close(pixels[point.0, point.1], coral), "border at \(point)")
+            #expect(close(pixels[point.0, point.1], ember), "border at \(point)")
         }
         // Far away: dimmed by 18%, including where a vertically flipped box would be.
         for point in [(5, 5), (395, 295), (140, 230)] {
@@ -96,7 +96,7 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         let full = NormalizedRect(x: 0, y: 0, width: 1, height: 1)
         let pixels = Pixels(try ScreenCapturer.annotatedImage(from: image, selectionRects: [full]))
         for point in [(3, 150), (396, 150), (200, 3), (200, 296)] {
-            #expect(close(pixels[point.0, point.1], [255, 59, 48]), "border at \(point)")
+            #expect(close(pixels[point.0, point.1], [255, 90, 71]), "border at \(point)")
         }
     }
 

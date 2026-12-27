@@ -19,6 +19,7 @@ final class AudioBufferStore: @unchecked Sendable {
     private var count = 0
     /// Samples ever appended.
     private var total = 0
+    private var appendedAt = Date()
 
     convenience init(maxSeconds: Double = 120) {
         self.init(capacity: Int(maxSeconds * Double(Self.sampleRate)))
@@ -38,9 +39,16 @@ final class AudioBufferStore: @unchecked Sendable {
     /// The oldest sample still kept.
     var startIndex: Int { lock.withLock { total - count } }
 
+    /// When the sample at `index` was heard. Counted back from the newest one, so time the Mac spent asleep between
+    /// samples doesn't shift it.
+    func date(of index: Int) -> Date {
+        lock.withLock { appendedAt.addingTimeInterval(-Double(total - index) / Double(Self.sampleRate)) }
+    }
+
     func append(_ new: UnsafeBufferPointer<Float>) {
         guard var source = new.baseAddress, !new.isEmpty else { return }
         lock.withLock {
+            appendedAt = Date()
             var length = new.count
             total += length
             // Only the newest `capacity` samples can survive.
@@ -117,6 +125,13 @@ enum AudioLevel {
         peakFrameRMS(samples) >= speechRMS
     }
 
+    /// Where the first frame loud enough to be speech begins, else where `samples` begin.
+    static func speechStart(in samples: ArraySlice<Float>) -> Int {
+        stride(from: samples.startIndex, to: samples.endIndex, by: frameLength).first { start in
+            rms(samples[start..<min(start + frameLength, samples.endIndex)]) >= speechRMS
+        } ?? samples.startIndex
+    }
+
     /// Whether the last `seconds` of `samples` are all below speech level.
     static func endsInSilence(_ samples: [Float], seconds: Double, sampleRate: Int = AudioBufferStore.sampleRate) -> Bool {
         let length = Int(seconds * Double(sampleRate))
@@ -126,7 +141,7 @@ enum AudioLevel {
 }
 
 /// The live microphone level, 0…1, for the waveforms. Its own object so 30 updates a second redraw only the bars,
-/// never the composer around them.
+/// never the views around them.
 @MainActor
 public final class AudioLevelMeter: ObservableObject {
     @Published public private(set) var level: Float = 0

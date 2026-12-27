@@ -80,12 +80,12 @@ public final class FloatingHUDController {
         model.status.pinCount = count
     }
 
-    /// Shows a quiet transient notice above the pill for a few seconds, where the user is already looking.
-    public func showMessage(_ message: String) {
+    /// Shows a quiet transient notice above the pill, where the user is already looking.
+    public func showMessage(_ message: String, for duration: Duration = .seconds(6)) {
         model.message = message
         messageExpiry?.cancel()
         messageExpiry = Task {
-            try? await Task.sleep(for: .seconds(6))
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             model.message = nil
         }
@@ -203,7 +203,7 @@ private struct HUDView: View {
 
             divider
 
-            Text(PinpointTheme.pinCount(model.status.pinCount))
+            Text(PinpointTheme.highlightCount(model.status.pinCount))
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .contentTransition(reduceMotion ? .identity : .numericText(value: Double(model.status.pinCount)))
                 .animation(.snappy(duration: 0.22), value: model.status.pinCount)
@@ -227,7 +227,7 @@ private struct HUDView: View {
                     .frame(height: 24)
                 }
                 .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 12, fontSize: 11.5, onDarkSurface: true))
-                .help("Freeze the screen and pin an issue")
+                .help("Freeze the screen and draw on it")
 
                 Button(action: onEndSession) {
                     Text("End")
@@ -301,7 +301,7 @@ private struct HUDView: View {
     private var voiceHelp: String {
         let action = model.isVoiceActive
             ? "Stop listening"
-            : "Narrate while you browse; your next pin starts with what you just said"
+            : "Narrate while you browse; everything you say goes into the walkthrough"
         return "\(action) (\(model.shortcuts.toggleVoice.displayString))"
     }
 

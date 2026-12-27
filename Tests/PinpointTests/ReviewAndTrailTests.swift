@@ -40,7 +40,7 @@ private func sections(_ pins: [PinItem], selectedOnly: Bool = true) -> [String] 
         #expect(sections[0].contains("**Repro Trail:**"))
         #expect(sections[0].contains("Opened Overview") && sections[0].contains("Clicked Save"))
 
-        #expect(sections[1].contains("**Steps since Pin #1:**\n\n1. "))
+        #expect(sections[1].contains("**Steps since Highlight #1:**\n\n1. "))
         #expect(sections[1].contains("Clicked Menu"))
         #expect(!sections[1].contains("Repro Trail") && !sections[1].contains("Clicked Save") && !sections[1].contains("Pinned"))
 
@@ -62,7 +62,7 @@ private func sections(_ pins: [PinItem], selectedOnly: Bool = true) -> [String] 
 
         pins[0].isSelectedForExport = true
         pins[1].isSelectedForExport = false
-        #expect(sections(pins)[1].contains("**Steps since Pin #1:**\n\n1. "))
+        #expect(sections(pins)[1].contains("**Steps since Highlight #1:**\n\n1. "))
         #expect(sections(pins)[1].contains("Clicked Menu"))
     }
 
@@ -78,7 +78,7 @@ private func sections(_ pins: [PinItem], selectedOnly: Bool = true) -> [String] 
         ])
         #expect(sections[0].components(separatedBy: "Clicked Save").count - 1 == 2)
 
-        let groups = sections[1].components(separatedBy: "**Steps since Pin #1:**")
+        let groups = sections[1].components(separatedBy: "**Steps since Highlight #1:**")
         #expect(groups.count == 2)
         #expect(groups[0].contains("**Earlier steps:**\n\n1. "))
         #expect(groups[0].components(separatedBy: "Clicked Save").count - 1 == 1)
@@ -178,22 +178,24 @@ private final class CopyHost {
     }
 
     @Test(arguments: [
-        (5, 5, "Copy 5 Pins", "Copied 5 Pins"),
-        (5, 3, "Copy 3 of 5 Pins", "Copied 3 Pins"),
-        (5, 1, "Copy 1 of 5 Pins", "Copied Pin"),
-        (1, 1, "Copy Pin", "Copied Pin"),
-        (5, 0, "Copy 0 of 5 Pins", "Copied 0 Pins"),
+        (5, 5, "Walkthrough", true),
+        (5, 3, "3 Highlights", true),
+        (5, 1, "1 Highlight", true),
+        (1, 1, "Walkthrough", true),
+        // Nothing was said or recorded either.
+        (5, 0, "Walkthrough", false),
+        (0, 0, "Walkthrough", false),
     ])
-    func labelsSayHowManyPinsAreCopied(total: Int, selected: Int, label: String, confirmation: String) {
+    func labelsSayExactlyWhatIsCopied(total: Int, selected: Int, subject: String, canCopy: Bool) {
         let model = CopyHost().model(pins(total, selected: selected))
-        #expect(model.copyLabel == label)
-        #expect(SessionReviewModel.copiedLabel(model.selectedCount) == confirmation)
+        #expect(model.copySubject == subject)
+        #expect(model.canCopy == canCopy)
     }
 
     @Test func labelFollowsTheCheckboxes() {
         let model = CopyHost().model(pins(3, selected: 3))
         model.binding(model.session.pins[1].id, \.isSelectedForExport, default: true).wrappedValue = false
-        #expect(model.copyLabel == "Copy 2 of 3 Pins")
+        #expect(model.copySubject == "2 Highlights")
     }
 
     @Test func copyPinCopiesOnlyThatPinAfterSavingEdits() async {

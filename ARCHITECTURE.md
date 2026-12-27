@@ -1,23 +1,24 @@
-# Pinpoint — Architecture & Performance Spec (v1)
+# Pinpoint — Architecture & Performance Spec (v2)
 
 ## 1. Product Goal
 **Pinpoint** is a featherweight native macOS menubar app ("Jam, but built for AI agents and continuous testing").
-Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` to start a live session → press `⌘⇧P` whenever you spot a bug to freeze-frame, highlight a box, and type or speak what is wrong → press `⌘⇧E` (or click **End**) to review every pin and ship them as **Agent-Ready Markdown** or **Linear issues** (with embedded annotated screenshots) in one click.
+Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` and think out loud → press `⌘⇧P` whenever you spot something to freeze the screen, sketch on it and press Return → press `⌘⇧E` (or click **End**) to review the whole walkthrough and ship it as **Agent-Ready Markdown** or **Linear issues** (with embedded annotated screenshots and the recording) in one click. Nothing in between asks for typing: a session without a single pin is still a complete brief.
 
 ## 2. Hard Performance & Simplicity Budgets
-- **One third-party dependency:** WhisperKit, for on-device Whisper dictation. Everything else is Apple frameworks (`SwiftUI`, `AppKit`, `ScreenCaptureKit`, `Carbon`, `AVFoundation`, `Speech`, `Network`, `ImageIO`, `UniformTypeIdentifiers`, `Security`).
+- **One third-party dependency:** WhisperKit, for on-device Whisper dictation. Everything else is Apple frameworks (`SwiftUI`, `AppKit`, `ScreenCaptureKit`, `Carbon`, `AVFoundation`, `AVKit`, `Speech`, `Network`, `ImageIO`, `UniformTypeIdentifiers`, `Security`).
 - **SwiftPM executable (`swift-tools-version: 6.0`, macOS 14+, arm64):** Compiles cleanly in seconds with zero Xcode project files.
 - **Memory:** `< 25 MB` idle, `< 80 MB` active session. Honest exception: annotating a pin on a 5K display briefly peaks around `~120 MB` (one full-resolution frame plus its annotated copy during PNG encoding) and drops back below `65 MB` as soon as the bitmaps are released. The Review window decodes screenshots at display size (`CGImageSourceCreateThumbnailAtIndex`, ≤1600px previews, 160px thumbnails) into one shared `NSCache` capped at `24 MB`, and cancels decodes when a view disappears. **Never retain `CGImage` / `IOSurface` frames** in long-lived arrays or SwiftUI `@State` — immediately encode to JPEG/PNG off the main thread and release bitmaps. Only the single active freeze-frame lives in memory while the pin overlay is open, and is nilled immediately on dismiss.
 - **CPU:** `< 0.5%` idle, `< 3%` active session. **No tight polling loops** — event-driven keyframe capture on clicks and app switches, throttled to `>= 2.5s`.
-- **Disk:** `~1–3 MB` per 10-minute session:
+- **Disk:** `~1–3 MB` per 10-minute session, plus `~4 MB` a minute of video:
+  - `recording.mp4`: HEVC from the media engine, at most `1440px` wide, 15 fps, ~500 kbps, no sound.
   - Background keyframes: downscaled max width `1280px`, JPEG quality `0.55` (~60–120 KB each), rolling cap of `30` unpinned keyframes (oldest unpinned keyframes pruned automatically; pinned keyframes promoted and kept).
   - Pin assets: full-res annotated PNG (with crisp highlight box + callout badge) + tight cropped PNG of the highlighted area + reference to the immediate pre-pin keyframe.
-- **Pin latency:** `< 150ms` from `⌘⇧P` to frozen screen ready to drag-select.
+- **Pin latency:** `< 150ms` from `⌘⇧P` to frozen screen ready to draw on, and back in the app at once on Done: rendering, speech and storage finish in the background.
 - **Non-intrusive HUD:** Floating pill uses `NSPanel` with `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`, `level = .floating`, `sharingType = .none` (never appears in screenshots), `collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`.
 - **Privacy & Redaction:**
   - `SessionStore` redacts every free-text and URL field at its single write boundary (notes, titles, expected behavior, raw transcripts, window titles, repro steps, URLs, including URLs embedded in text and percent-encoded redirect targets), so nothing unscrubbed can reach `session.json`, `bundle.md`, `latest.json`, MCP or Linear. Redaction always runs before any truncation.
   - Asset paths from `session.json` are resolved with `SessionStore.safeAssetURL`, which rejects absolute paths, `..` and symlinks escaping the session folder, before every read, upload or delete.
-  - No background keyframe while Secure Input is on or after a click on a sensitive field.
+  - No video frame and no background keyframe while Secure Input is on, and no keyframe after a click on a sensitive field.
   - Dictation is on-device only (`requiresOnDeviceRecognition`); languages without an on-device model are refused, never sent to Apple's servers. Editing dictated text drops the raw transcript. A raw transcript is exported only when it says something the note doesn't, and Review then shows it with a one-click **Remove**.
   - Never record raw keystrokes in password/secure fields (`IsSecureEventInputEnabled()`, `AXSecureTextField`, or password-like AX attributes).
   - Never record raw typed text at all in v1 — only safe high-level interaction events (click target AX role/title, window title, sanitized URL with query tokens stripped, app switches).
@@ -28,7 +29,8 @@ Browse `app.videntic` (or any Mac app) normally → press `⌘⇧R` to start a l
 ~/.pinpoint/
   sessions/
     <YYYYMMDD-HHmmss>-<shortId>/
-      session.json           # Session metadata, repro trail, pins
+      session.json           # Session metadata, transcript, repro trail, pins
+      recording.mp4          # Screen recording, if on
       keyframes/
         kf-001.jpg           # Rolling compressed JPEG keyframes (max 30 unpinned)
       pins/
@@ -51,18 +53,21 @@ Sources/Pinpoint/
     EventTracker.swift          # Global click/app-switch tracker + AX element label + ring buffer (60 events)
     BrowserURLReader.swift      # Page URL via AppleScript, else Accessibility (never fields inside a page; off during Secure Input)
     HotKeyManager.swift         # Carbon RegisterEventHotKey, user-configurable (defaults ⌘⇧R, ⌘⇧P, ⌘⇧E, ⌘⇧M)
-    VoiceTranscriber.swift      # Native Apple SFSpeechRecognizer dictation + continuous HUD narration
-    VoiceFeedbackStructurer.swift # Dictation -> title / note, plain text rules
+    VideoRecorder.swift         # SCStream -> AVAssetWriter (HEVC), one file per session
+    VoiceTranscriber.swift      # Session-long narration: local Whisper, or Apple's on-device recognizer until it is ready
+    VoiceFeedbackStructurer.swift # Speech -> title / note, plain text rules
     TelemetryBridge.swift       # Loopback HTTP listener for web/pinpoint-bridge.js, live only during a session
   UI/                           # Wave 2B (Craft macOS UI)
     MenuBarView.swift           # Menubar popover (Start/End, Pin, Permissions badges, Recent sessions)
     FloatingHUDController.swift # Non-activating floating pill (LIVE dot, timer, pin count, Pin/End)
-    PinOverlayController.swift  # Fullscreen freeze-frame borderless overlay + drag-to-box selection
-    PinComposerView.swift       # Floating popover next to selection (Note, Type, Mic, ⌘↵)
-    SessionReviewView.swift     # End-session review window (pin sidebar, annotated/crop viewer, repro trail, export bar)
+    PinOverlayController.swift  # Fullscreen freeze-frame overlay + dock (Sketch, Box, Arrow, Undo, mic, Done)
+    AnnotationCanvas.swift      # What has been drawn on one frozen screen
+    SessionReviewView.swift     # End-session review window (walkthrough and highlights, annotated/crop viewer, export bar)
+    WalkthroughView.swift       # Recording + editable timestamped transcript
     SettingsView.swift          # AI Apps, Shortcuts, Voice & Capture, Linear
   Export/                       # Wave 2C (Agent Export, MCP, Linear & Packaging)
     MarkdownExporter.swift      # Clean Agent-Ready Markdown bundle (repro steps, URLs, absolute image paths)
+    WalkthroughTimeline.swift   # Speech, navigation and highlights in order, for exports and Review
     MCPServer.swift             # Zero-daemon stdio JSON-RPC MCP server (`Pinpoint --mcp`) + CLI (`--latest`, `--list`)
     LinearClient.swift          # Linear GraphQL client: fileUpload (multipart/PUT), team lookup, issueCreate
     KeychainHelper.swift        # Linear key: Keychain, then LINEAR_API_KEY
@@ -82,10 +87,14 @@ scripts/
   notarize-dmg.sh               # Developer ID sign + create DMG + notarytool submit + staple (team release)
 ```
 
-## 5. Talk-While-Highlighting (Continuous Voice + Multi-Box Callouts)
-- **Continuous HUD Voice Narration:** Floating HUD pill includes a live **🎙 Mic toggle** so you can narrate naturally while browsing `app.videntic`. `VoiceTranscriber` keeps a rolling timestamped transcript stream; when you press `⌘⇧P`, the last ~15 seconds of live narration automatically pre-fills into the pin (and continues live-listening while you draw boxes!).
-- **Multi-Box Numbered Callouts:** Inside the freeze-frame Pin Overlay, you can drag **1 or more** highlight boxes on the same screen (`selectionRects: [NormalizedRect]`), each drawn with a crisp `#1`, `#2`, `#3` coral badge on both the live overlay and the exported annotated PNG (preserving backwards-compatible `selectionRect` as the first box).
-- **Instant Local Transcript Structuring (Zero Extra API Keys):** `VoiceFeedbackStructurer` cleans filler words (`um`, `uh`, `like`) and derives a clean `title`, skipping openers such as "All right."; expected behavior is only ever typed by hand in Review — while always storing `rawVoiceTranscript` on `PinItem` so speech that says more than the note still reaches agents.
+## 5. Flow-State Walkthrough (Continuous Voice + Video + Sketching)
+- **The transcript belongs to the session, not to a pin.** Narration starts with the session (`autoNarrateOnStart`). `VoiceTranscriber.onSpeech` hands over every finished passage with the moment it began, and `SessionController` writes each to `session.transcriptSegments` at once, so a crash loses at most the sentence being spoken. Ending waits up to 1.5 s for the last words. Without a microphone the session simply goes on muted.
+- **A recording keeps the receiver it started with,** so late words of one session can't land in the next.
+- **Pins borrow from the transcript:** up to 15 seconds before the freeze, plus whatever is said while drawing, minus what an earlier pin already has. The title comes from the sentence that was being said, or the next one.
+- **Video shares one clock with the transcript.** The first frame is timed at the session's start, so second 18 of `recording.mp4` is `[00:18]` in the timeline. `SCStream` never touches audio; the microphone belongs to dictation. Frames the encoder isn't ready for are dropped, never queued. Stopping takes 3 s at most, and any failure leaves a session with screenshots only.
+- **Sketch, box, arrow:** `selectionRects`, `sketchStrokes` and `arrows` are stored in normalized top-left coordinates and drawn from the same paths on the live overlay and in the PNG. Boxes keep their numbered `#1`, `#2` badges; the pen is `#FF5A47` with a dark halo. The crop covers every mark. The frozen `CGImage` is dropped on Done or Esc.
+- **Exports are the whole story or only the chosen highlights.** With every highlight checked (or none), a brief has the timeline and the video. With some unchecked it has neither, since they would give away the moment that was left out (`QASession.exportsWalkthrough`).
+- **Instant Local Transcript Structuring (Zero Extra API Keys):** `VoiceFeedbackStructurer` cleans filler words (`um`, `uh`, `like`) and derives a clean `title`, skipping openers such as "All right."; expected behavior is only ever typed by hand in Review.
 
 ## 6. Web Bridge (Console Errors, Failed Requests, React Components)
 - **Lifecycle:** `TelemetryBridge` opens an `NWListener` on `127.0.0.1:47892` (`webBridgeEnabled`, `webBridgePort`) when a session starts and closes it, with all it received, when the session ends. There is no socket when idle.
@@ -94,7 +103,7 @@ scripts/
 - **Snippet:** off on public sites until opted in with `?pinpoint=1`, because Chrome 142+ asks every visitor for permission when a page calls this device.
 - **Response bodies are never read.** A failed `fetch` is reported at once with its method, URL, status, status text and duration. Logged objects appear as `[Object]`, so the page's getters never run.
 - **Review** shows everything the page reported, and each item can be removed before export.
-- **Session briefs** print the full repro trail for the first pin and only `Steps since Pin #N` after that. A step recorded too late for the pin before it goes under `Earlier steps`. A pin exported on its own keeps its full trail.
+- **Session briefs** print the full repro trail for the first pin and only `Steps since Highlight #N` after that. A step recorded too late for the pin before it goes under `Earlier steps`. A pin exported on its own keeps its full trail.
 
 ## 7. Operational Performance & Safety Notes (Verified in Wave 2A)
 - Register only the session shortcut when idle; register pin, end and voice only while a session is active so shortcuts aren't hijacked in other apps. All registrations pause while Settings records a new shortcut, and saving re-registers immediately.
@@ -110,12 +119,12 @@ scripts/
   2. `pinpoint_get_latest_session` (includeImages: Bool = true) — returns the full agent-ready Markdown brief + absolute paths + optional MCP `image` content blocks (annotated PNGs downscaled <= 1280px JPEG/PNG base64 so models see every pin visually without blowing context).
   3. `pinpoint_get_session` (sessionId: String, includeImages: Bool = true) — fetches a specific session by ID.
 - **Built-in CLI mode:** `Pinpoint --latest` prints the latest session's `bundle.md` to stdout; `Pinpoint --list` prints recent sessions as JSON.
-- **`Copy N Pins`** in the Review window (and **Copy Brief** in the menubar) copies the clean Markdown brief of every checked pin (with absolute image paths) straight to the clipboard for pasting into any AI chat. **Copy Pin** copies only the open one.
+- **`Copy Walkthrough`** in the Review window (and **Copy Brief** in the menubar) copies the clean Markdown brief (with absolute image and video paths) straight to the clipboard for pasting into any AI chat. With only some highlights checked it reads **`Copy N Highlights`**. **Copy Highlight** copies only the open one.
 - **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Codex, Cursor, Antigravity or VS Code. It changes only the `pinpoint` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. Symlinks are followed only to regular files inside the home folder (Antigravity links to `~/.gemini/config`). A config it can't read is never written, and a `pinpoint` entry some other server owns is never changed or removed.
 
 ## 7. Linear Ticket Strategy
 - Team key is empty by default: a workspace with one team is picked automatically, otherwise shipping asks for a team key and lists the choices.
 - Key resolution order: macOS Keychain (saved in Settings) → `LINEAR_API_KEY` env var. A denied Keychain read is reported separately from a missing key.
-- Upload flow: `fileUpload` mutation → `PUT` PNG bytes to signed URL with returned headers (at most 4 uploads at once) → `issueCreate` with `![Annotated screenshot](<assetUrl>)` embedded in Markdown description.
+- Upload flow: `fileUpload` mutation → `PUT` the file to the signed URL with returned headers (at most 4 uploads at once) → `issueCreate` with `![Annotated screenshot](<assetUrl>)` embedded in Markdown description.
 - Idempotent retries: each hosted asset URL (`PinItem.uploadedAssetURLs`) and each created issue is persisted the moment it lands, so a failure partway never re-uploads screenshots or files duplicate issues.
-- Supports **1 issue per selected pin** (default) OR **1 grouped session issue**.
+- Supports **1 issue per selected pin** (default) OR **1 grouped session issue**. A session without highlights ships as one walkthrough issue. Grouped and walkthrough issues include the timeline and upload `recording.mp4` as `video/mp4` up to 45 MB.

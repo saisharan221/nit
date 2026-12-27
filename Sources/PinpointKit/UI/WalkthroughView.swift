@@ -1,0 +1,143 @@
+import AVKit
+import SwiftUI
+
+/// The whole session: its recording, and everything said, line by line, with the highlights where they happened.
+struct WalkthroughView: View {
+    @ObservedObject var model: SessionReviewModel
+    let pinShortcut: String
+    /// Nil when there is no recording.
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        let entries = TimelineEntry.entries(of: model.session, highlights: model.session.pins)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                if let player {
+                    PlayerView(player: player)
+                        .containerRelativeFrame(.vertical) { height, _ in min(max(height * 0.55, 230), 560) }
+                        .clipShape(.rect(cornerRadius: PinpointTheme.cardRadius, style: .continuous))
+                        .accessibilityLabel("Session recording")
+                }
+                if !model.session.exportsWalkthrough {
+                    Text("Only the checked highlights are copied and shipped, without the walkthrough.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(PinpointTheme.inkSecondary)
+                }
+                if entries.isEmpty, player == nil {
+                    ContentUnavailableView(
+                        "Nothing was captured",
+                        systemImage: "waveform",
+                        description: Text("Talk while you use your app, and press \(pinShortcut) to draw on what you see.")
+                            .foregroundStyle(PinpointTheme.inkSecondary)
+                    )
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(entries) { entry in
+                            TimelineRow(model: model, entry: entry, onSeek: player.map { player in { Self.seek(player, to: $0) } })
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+        }
+        .onAppear { player = MarkdownExporter.recording(of: model.session, in: model.directory).map(AVPlayer.init(url:)) }
+        .onDisappear {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            player = nil
+        }
+    }
+
+    private static func seek(_ player: AVPlayer, to offset: TimeInterval) {
+        player.seek(to: CMTime(seconds: offset, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+}
+
+/// AppKit's own player, for the full-screen button SwiftUI's `VideoPlayer` doesn't offer.
+private struct PlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.showsFullScreenToggleButton = true
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) { view.player = player }
+
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player = nil }
+}
+
+private struct TimelineRow: View {
+    @ObservedObject var model: SessionReviewModel
+    let entry: TimelineEntry
+    /// Shows this moment in the recording. Nil without one.
+    let onSeek: ((TimeInterval) -> Void)?
+
+    var body: some View {
+        HoverReader { isHovered in
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                time(isHovered: isHovered)
+                content(isHovered: isHovered)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func content(isHovered: Bool) -> some View {
+        switch entry.moment {
+        case .said(let segment):
+            TextField("Not exported", text: model.transcriptBinding(segment.id), axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineSpacing(3)
+                .accessibilityLabel("Said at \(TimelineEntry.timestamp(entry.offset))")
+            Button("Remove this line", systemImage: "xmark") { model.removeTranscriptSegment(segment.id) }
+                .labelStyle(.iconOnly)
+                .buttonStyle(IconButtonStyle(size: 22))
+                .help("Remove this line")
+                .opacity(isHovered ? 1 : 0)
+        case .went(let event):
+            Text(event.summary)
+                .font(.system(size: 12))
+                .foregroundStyle(PinpointTheme.inkSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(event.summary)
+            Spacer(minLength: 0)
+        case .highlighted(let pin):
+            Button { model.selectedPinID = pin.id } label: {
+                HStack(spacing: 6) {
+                    Text("#\(pin.index)").foregroundStyle(PinpointTheme.ember).monospacedDigit()
+                    Text(pin.displayTitle).lineLimit(1)
+                }
+                .font(.system(size: 12.5, weight: .medium))
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(isHovered ? PinpointTheme.selection : PinpointTheme.hover, in: .capsule)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .help("Open highlight \(pin.index)")
+            .accessibilityLabel("Highlight \(pin.index), \(pin.displayTitle)")
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func time(isHovered: Bool) -> some View {
+        Button { onSeek?(entry.offset) } label: {
+            Text(TimelineEntry.timestamp(entry.offset))
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(isHovered && onSeek != nil ? PinpointTheme.ink : PinpointTheme.inkSecondary)
+                .frame(width: 52, alignment: .leading)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .allowsHitTesting(onSeek != nil)
+        .help(onSeek == nil ? "" : "Show this moment in the recording")
+    }
+}

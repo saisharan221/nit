@@ -65,6 +65,7 @@ private func pin(at seconds: Double, title: String = "Pin") -> PinItem {
 @MainActor
 private final class ReviewHost {
     var saved: [PinItem] = []
+    var savedTranscript: [TranscriptSegment] = []
     var exports = 0
     var failingPinIDs: Set<PinItem.ID> = []
     var failExport = false
@@ -76,6 +77,7 @@ private final class ReviewHost {
                 saved.append(pin)
             },
             onDeletePin: { _ in },
+            onUpdateTranscript: { [self] in savedTranscript = $0 },
             onBeginCopy: { 0 },
             onCopyBrief: { _ in true },
             onCopyPin: { _, _ in true },
@@ -183,17 +185,23 @@ private func type(_ text: String, into keyPath: WritableKeyPath<PinItem, String>
         #expect(model.unsavedPinIDs == [original.id])
     }
 
-    @Test func composerKeepsNoTranscriptOnceDictationWasEdited() {
-        #expect(PinDraft.keptTranscript(of: spoken, editedByHand: true) == nil)
-        #expect(PinDraft.keptTranscript(of: spoken, editedByHand: false) == spoken)
-        #expect(PinDraft.keptTranscript(of: "", editedByHand: false) == nil)
-
-        let draft = PinDraft(note: "The save button broke", rawVoiceTranscript: nil, isDictated: true)
-        let pin = SessionController.makePin(
-            from: draft, createdAt: Date(), appName: "Arc", windowTitle: nil, url: nil, reproSteps: []
+    @Test func editingALineOfTheTranscriptRemovesWhatWasSaid() async {
+        let host = ReviewHost()
+        let segments = [TranscriptSegment(offsetSeconds: 1, text: spoken), TranscriptSegment(offsetSeconds: 5, text: "Bye")]
+        let model = SessionReviewModel(
+            session: QASession(id: "s", transcriptSegments: segments),
+            directory: URL(fileURLWithPath: "/tmp/pinpoint-review"), totalBytes: 0, groupIssues: false, actions: host.actions
         )
-        #expect(pin.title == "The save button broke")
-        #expect(!MarkdownExporter.renderPin(pin, sessionDirectory: URL(fileURLWithPath: "/tmp/s")).contains("hunter2"))
+        model.transcriptBinding(segments[0].id).wrappedValue = "The save button broke"
+        model.removeTranscriptSegment(segments[1].id)
+        await model.saveEdits()
+        #expect(host.savedTranscript.map(\.text) == ["The save button broke"])
+        #expect(host.savedTranscript.map(\.offsetSeconds) == [1])
+        #expect(host.exports == 1)
+        // Nothing left to save.
+        host.savedTranscript = []
+        await model.saveEdits()
+        #expect(host.savedTranscript.isEmpty && host.exports == 1)
     }
 }
 

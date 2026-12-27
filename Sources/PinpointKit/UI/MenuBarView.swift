@@ -104,7 +104,7 @@ public struct MenuBarView: View {
                 HStack(spacing: 8) {
                     RecordingIndicator(diameter: 6)
                     ElapsedTime(since: liveSession.startedAt)
-                    Text(PinpointTheme.pinCount(liveSession.pinCount))
+                    Text(PinpointTheme.highlightCount(liveSession.pinCount))
                         .foregroundStyle(PinpointTheme.inkSecondary)
                         .monospacedDigit()
                 }
@@ -293,7 +293,7 @@ private struct RecentSessionRow: View {
             Button(action: onReview) {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(session.pinTitles.first ?? "No pins")
+                        Text(session.pinTitles.first ?? session.narrationPreview ?? "Walkthrough")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(session.pinTitles.isEmpty ? PinpointTheme.inkSecondary : PinpointTheme.ink)
                             .lineLimit(1)
@@ -345,7 +345,7 @@ private struct RecentSessionRow: View {
             .labelStyle(.iconOnly)
             .buttonStyle(IconButtonStyle())
         } else {
-            Text(PinpointTheme.pinCount(session.pinCount))
+            Text(PinpointTheme.highlightCount(session.pinCount))
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(PinpointTheme.inkSecondary)
                 .fixedSize()

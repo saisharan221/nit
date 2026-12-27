@@ -13,6 +13,7 @@ public actor SessionStore {
     private let fileManager = FileManager.default
 
     private static let bundleName = "bundle.md"
+    private static let videoName = "recording.mp4"
     private nonisolated var sessionsURL: URL { baseURL.appendingPathComponent("sessions", isDirectory: true) }
     private nonisolated var latestJSONURL: URL { baseURL.appendingPathComponent("latest.json") }
     private nonisolated var latestMarkdownURL: URL { baseURL.appendingPathComponent("latest.md") }
@@ -104,6 +105,28 @@ public actor SessionStore {
         session.pins.append(pin)
         try write(session)
         return pin
+    }
+
+    /// Adds something said during the session, keeping the transcript in spoken order: the last words of a muted
+    /// recording can be read after the first words of the next one.
+    public func addTranscriptSegment(_ segment: TranscriptSegment, sessionID: String) throws {
+        try updateSession(sessionID) { session in
+            let index = session.transcriptSegments.lastIndex { $0.offsetSeconds <= segment.offsetSeconds }
+            session.transcriptSegments.insert(segment, at: index.map { $0 + 1 } ?? 0)
+        }
+    }
+
+    /// Where a session's screen recording goes. Throws if that would lead outside its folder.
+    public func videoURL(sessionID: String) throws -> URL {
+        try containedURL(for: Self.videoName, inSession: sessionID)
+    }
+
+    /// Links the recording if there is one on disk with anything in it.
+    @discardableResult
+    public func attachVideo(sessionID: String) throws -> QASession {
+        let url = try videoURL(sessionID: sessionID)
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return try updateSession(sessionID) { $0.videoPath = size > 0 ? Self.videoName : nil }
     }
 
     // MARK: Editing
@@ -297,13 +320,17 @@ public actor SessionStore {
         return session
     }
 
-    /// Refuses a write that a planted symlink would send outside the session folder, or the folder outside `sessions/`.
     private func write(_ data: Data, to relativePath: String, inSession id: String) throws {
+        try write(data, to: containedURL(for: relativePath, inSession: id))
+    }
+
+    /// Refuses a path that a planted symlink would send outside the session folder, or the folder outside `sessions/`.
+    private func containedURL(for relativePath: String, inSession id: String) throws -> URL {
         let directory = try validatedDirectory(for: id)
         guard Self.isContained(directory.path, in: sessionsURL),
               let url = Self.safeAssetURL(relativePath: relativePath, in: directory)
         else { throw PinpointError.storageFailed("\(id)/\(relativePath) leads outside its session folder.") }
-        try write(data, to: url)
+        return url
     }
 
     private func write(_ data: Data, to url: URL) throws {

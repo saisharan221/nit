@@ -600,11 +600,15 @@ final class WhisperLiveTranscription {
     let store: AudioBufferStore
     private let runner: any WhisperTranscribing
     private let deliver: (Update) -> Void
+    /// Receives final words with the sample they began at, including the last ones, read after recording stopped.
+    var onCommit: (_ text: String, _ start: Int) -> Void = { _, _ in }
     /// Where the open segment, and so the next decode, starts.
     private(set) var segmentStart = 0
     /// Everything before this has been decoded or deliberately skipped.
     private(set) var decodedEnd = 0
-    /// Advanced by `clear()`, `discard()` and `cancel()`, so a decode under way can't bring back words.
+    /// The open segment as last read, and where its first word begins.
+    private var open = (text: "", start: 0)
+    /// Advanced by `discard()` and `cancel()`, so a decode under way can't bring back words.
     private let generation = DecodeGeneration()
     private var chain: Task<Void, Never>?
     private var decodes: [UUID: Task<Void, Never>] = [:]
@@ -626,13 +630,6 @@ final class WhisperLiveTranscription {
         }
     }
 
-    /// Carries on into a new pin: words already heard are dropped, but words not decoded yet still reach the
-    /// transcript, after the clear.
-    func clear() {
-        generation.advance()
-        segmentStart = decodedEnd
-    }
-
     /// Forgets everything recorded so far, decoded or not, and drops any decode under way. Nothing said before this
     /// call can reach the transcript again.
     func discard() {
@@ -640,20 +637,33 @@ final class WhisperLiveTranscription {
         let end = store.endIndex
         decodedEnd = end
         segmentStart = end
+        open.text = ""
     }
 
     /// Decodes whatever hasn't been, giving up after `timeout`. Keeps listening. Returns whether it got to the end.
     @discardableResult
     func flush(timeout: Duration) async -> Bool {
-        await Self.wait(for: enqueue(force: true), upTo: timeout)
+        await enqueue(force: true).value(within: timeout) != nil
     }
 
-    /// Stops the periodic decode and reads the tail. Past `timeout` the tail is given up for good, so it neither shows
-    /// up late nor holds up the next recording.
+    /// Stops the periodic decode, reads the tail and commits it. Past `timeout` the unread part of the tail is given up
+    /// for good, so it neither shows up late nor holds up the next recording.
     func finish(timeout: Duration) async {
         loop?.cancel()
         loop = nil
         if await !flush(timeout: timeout) { cancel() }
+        commitOpen()
+    }
+
+    private func commitOpen() {
+        guard !open.text.isEmpty else { return }
+        commit(open.text, start: open.start)
+        open.text = ""
+    }
+
+    private func commit(_ text: String, start: Int) {
+        onCommit(text, start)
+        deliver(.committed(text))
     }
 
     /// Stops listening and cancels every decode, queued or running.
@@ -687,6 +697,7 @@ final class WhisperLiveTranscription {
         segmentStart = start
         let hadSpeech = AudioLevel.containsSpeech(window[...])
         guard hadSpeech else {
+            commitOpen()
             // Nothing said since the segment began: skip the decode, keeping a little audio before what comes next.
             decodedEnd = end
             segmentStart = max(start, end - Self.leadIn)
@@ -705,25 +716,9 @@ final class WhisperLiveTranscription {
         )
         decodedEnd = end
         segmentStart = plan.nextStart
-        if let committed = plan.committed { deliver(.committed(committed)) }
+        if let committed = plan.committed { commit(committed, start: start + AudioLevel.speechStart(in: window[...])) }
+        let tail = window[min(plan.nextStart - start, window.count)...]
+        open = (plan.open, start + AudioLevel.speechStart(in: tail))
         deliver(.open(plan.open))
-    }
-
-    /// Returns whether `task` finished in time.
-    private static func wait(for task: Task<Void, Never>, upTo timeout: Duration) async -> Bool {
-        let (result, continuation) = AsyncStream.makeStream(of: Bool.self)
-        Task {
-            await task.value
-            continuation.yield(true)
-            continuation.finish()
-        }
-        let timer = Task {
-            try? await Task.sleep(for: timeout)
-            continuation.yield(false)
-            continuation.finish()
-        }
-        defer { timer.cancel() }
-        for await finished in result { return finished }
-        return false
     }
 }

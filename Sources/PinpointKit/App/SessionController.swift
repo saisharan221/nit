@@ -10,6 +10,12 @@ struct SessionEnvironment {
     var captureDisplay: @Sendable (CGDirectDisplayID?) async throws -> FreezeFrame = {
         try await ScreenCapturer().captureActiveDisplay(preferring: $0)
     }
+    /// Nil draws on the real screen. Returns what was drawn, or nil when cancelled.
+    var annotate: (@MainActor (CGImage) async -> PinDraft?)?
+    /// Records the screen to a file, timed from the given moment.
+    var startVideo: @Sendable (URL, Date) async throws -> any SessionVideoRecording = {
+        try await VideoRecorder.start(writingTo: $0, sessionStart: $1)
+    }
     var renderBrief: @Sendable (QASession, URL) async -> String = {
         MarkdownExporter.renderSession($0, sessionDirectory: $1)
     }
@@ -41,7 +47,7 @@ public final class SessionController: ObservableObject {
     private let webBridge = TelemetryBridge()
     private let hotKeys = HotKeyManager()
     private let whisperModel: WhisperModelManager
-    private let voice: VoiceTranscriber
+    let voice: VoiceTranscriber
     private let overlay: PinOverlayController<VoiceTranscriber>
     private let review = SessionReviewWindowController()
     private let settingsWindow = SettingsWindowController()
@@ -59,10 +65,18 @@ public final class SessionController: ObservableObject {
     private var isQuitting = false
     /// Ending and quitting share one finalization, so Quit waits for an End already under way.
     private let finalization = FinalizationGate()
-    /// Capturing and composing a pin; cancelled by End or Quit until the user saves it.
+    /// Freezing the screen and drawing on it; over as soon as the user is done, when the app is theirs again.
     private(set) var captureTask: Task<Void, Never>?
-    /// Pins the user already saved that are still being written. Ending and quitting wait for these, and only these.
-    private var activeSaveTasks: [UUID: Task<Bool, Never>] = [:]
+    /// Finished pins still being written, one after the other so they keep their order. Ending and quitting wait.
+    private(set) var pinSaves: Task<Void, Never>?
+    /// Up to here, what was said already belongs to a pin.
+    private var lastSnippetEnd = Date.distantPast
+    /// Turning the microphone on for the session, which can sit behind a permission prompt.
+    private var narrationStart: Task<Void, Never>?
+    /// Speech still being written to the session, in the order it was heard.
+    private var transcriptWrites: Task<Void, Never>?
+    /// Nil when the screen isn't being recorded; its value is nil when recording couldn't start.
+    private var video: Task<(any SessionVideoRecording)?, Never>?
     private var keyframeTask: Task<Void, Never>?
     private var lastKeyframeAt = Date.distantPast
     private var isShipping = false
@@ -102,7 +116,7 @@ public final class SessionController: ObservableObject {
             case .toggleSession: self?.toggleSession()
             case .pinIssue: self?.pinIssue()
             case .endSession: self?.endSession()
-            case .toggleVoice: self?.toggleVoiceFromHotKey()
+            case .toggleVoice: self?.toggleVoice()
             }
         }
         registerHotKeys([.toggleSession])
@@ -124,7 +138,7 @@ public final class SessionController: ObservableObject {
             hud.isVoiceActive = isRecording && voice.isContinuous
         }.store(in: &subscriptions)
         voice.$errorMessage.compactMap(\.self).sink { [weak self] message in
-            // The composer shows its own dictation errors.
+            // The overlay shows its own dictation errors.
             guard let self, !overlay.isPresented else { return }
             hud.showMessage(message)
         }.store(in: &subscriptions)
@@ -140,7 +154,7 @@ public final class SessionController: ObservableObject {
         }
     }
 
-    /// Finishes whatever is in progress. A pin still being captured or composed is dropped; saved pins are kept.
+    /// Finishes whatever is in progress. A pin still being drawn is dropped; finished ones are kept.
     public func prepareToQuit() async {
         isQuitting = true
         invalidatePinFlows()
@@ -157,14 +171,23 @@ public final class SessionController: ObservableObject {
         captureTask?.cancel()
     }
 
-    /// Finalizes sessions a crash or force-quit left open, so their pins can still be reviewed and shipped.
-    private func recoverInterruptedSessions() async {
+    /// Finalizes sessions a crash or force-quit left open, so what they captured can still be reviewed and shipped.
+    func recoverInterruptedSessions() async {
         for summary in await store.listSessions(limit: Self.recentSessionLimit)
-        where summary.endedAt == nil && summary.pinCount > 0 && summary.id != liveSessionID {
-            let lastPin = try? await store.loadSession(id: summary.id).pins.last?.createdAt
+        where summary.endedAt == nil && summary.id != liveSessionID {
+            guard let session = try? await store.attachVideo(sessionID: summary.id),
+                  !session.pins.isEmpty || session.hasNarrationOrVideo
+            else { continue }
+            let recordedUntil = try? await store.videoURL(sessionID: summary.id)
+                .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            let lastSigns = [
+                session.pins.last?.createdAt,
+                session.transcriptSegments.last.map { session.startedAt.addingTimeInterval($0.offsetSeconds) },
+                recordedUntil,
+            ]
             _ = try? await store.finalizeSession(
                 id: summary.id,
-                endedAt: lastPin ?? summary.startedAt,
+                endedAt: lastSigns.compactMap(\.self).max() ?? session.startedAt,
                 markdown: Self.markdown
             )
         }
@@ -197,8 +220,12 @@ public final class SessionController: ObservableObject {
             tracker.start()
             hud.show(status)
             errorMessage = nil
-            applyWebBridge(settingsStore.load())
+            let settings = settingsStore.load()
+            applyWebBridge(settings)
             registerHotKeys(Set(HotKeyAction.allCases))
+            voice.onSpeech = { [weak self] in self?.record($0, sessionID: session.id, startedAt: session.startedAt) }
+            if settings.autoNarrateOnStart { startNarration() }
+            if settings.recordSessionVideo { startVideo(sessionID: session.id, startedAt: session.startedAt) }
             // The first capture is several times slower than the rest, so get it over with before the first pin.
             if capturingWarmup { captureKeyframe(appName: NSWorkspace.shared.frontmostApplication?.localizedName) }
             return true
@@ -208,11 +235,15 @@ public final class SessionController: ObservableObject {
         }
     }
 
+    /// A pin still being drawn is saved as it is.
     public func endSession() {
-        // Ending now would throw away the pin being written; Esc or Save first.
-        guard !overlay.isPresented else { return NSSound.beep() }
         let endedAt = Date()
-        Task { await finishSession(endedAt: endedAt, opensReview: true) }
+        let drawing = overlay.isPresented ? captureTask : nil
+        overlay.submit()
+        Task {
+            await drawing?.value
+            await finishSession(endedAt: endedAt, opensReview: true)
+        }
     }
 
     /// Joins a finalization already under way instead of returning before it is saved.
@@ -224,12 +255,20 @@ public final class SessionController: ObservableObject {
         guard liveSession != nil, !isTransitioning else { return }
         isTransitioning = true
         defer { isTransitioning = false }
-        // A pin still being captured is dropped; one the user already saved is waited for.
+        // A pin still being captured is dropped; a finished one is waited for.
         invalidatePinFlows()
-        for save in activeSaveTasks.values { _ = await save.value }
+        hud.hide()
+        async let hasVideo = stopVideo()
+        // The last sentence before End still counts, for the transcript and for the pin it belongs to.
+        await voice.finishRecording()
+        await pinSaves?.value
+        await transcriptWrites?.value
+        let isRecorded = await hasVideo
         guard let id = liveSessionID else { return }
-        let events = stopCapturing()
+        stopCapturing()
+        let events = tracker.sessionEvents().filter { $0.timestamp <= endedAt }
         do {
+            if isRecorded { try await store.attachVideo(sessionID: id) }
             try await store.updateSession(id) { $0.recentEvents = events }
             try await store.finalizeSession(id: id, endedAt: endedAt, markdown: Self.markdown)
             await refreshRecentSessions()
@@ -239,31 +278,71 @@ public final class SessionController: ObservableObject {
         }
     }
 
-    /// Back to idle. Returns the session's repro trail.
-    private func stopCapturing() -> [ActionEvent] {
+    /// Back to idle.
+    private func stopCapturing() {
         sessionGeneration += 1
         keyframeTask?.cancel()
         tracker.stop()
         webBridge.stop()
         voice.stop()
+        voice.onSpeech = nil
         voice.discardTranscript()
         hud.hide()
         registerHotKeys([.toggleSession])
         liveSession = nil
         liveSessionID = nil
-        return tracker.snapshotRecentEvents(limit: .max)
+    }
+
+    // MARK: Narration
+
+    /// Never holds up the session: without a microphone it simply goes on muted.
+    private func startNarration() {
+        narrationStart = Task {
+            // Failures arrive through `voice.errorMessage`.
+            _ = try? await voice.start(continuous: true)
+            narrationStart = nil
+        }
     }
 
     private func toggleVoice() {
-        if voice.isRecording { return voice.stop() }
-        // Failures arrive through `voice.errorMessage`.
-        Task { try? await voice.start(continuous: true) }
+        if voice.isRecording || narrationStart != nil { voice.stop() } else { startNarration() }
     }
 
-    /// While a pin is open its own microphone button decides where speech goes, so the hotkey only mutes there.
-    private func toggleVoiceFromHotKey() {
-        guard overlay.isPresented, !voice.isRecording else { return toggleVoice() }
-        NSSound.beep()
+    private func record(_ passage: SpokenPassage, sessionID: String, startedAt: Date) {
+        let segment = TranscriptSegment(
+            offsetSeconds: max(0, passage.startedAt.timeIntervalSince(startedAt)),
+            text: passage.text
+        )
+        transcriptWrites = Task { [store, previous = transcriptWrites] in
+            await previous?.value
+            do { try await store.addTranscriptSegment(segment, sessionID: sessionID) } catch { report(error) }
+        }
+    }
+
+    // MARK: Video
+
+    /// Best effort: a session without a recording still has its screenshots.
+    private func startVideo(sessionID: String, startedAt: Date) {
+        video = Task { [store, start = environment.startVideo] in
+            do {
+                return try await start(store.videoURL(sessionID: sessionID), startedAt)
+            } catch {
+                hud.showMessage("The screen isn't being recorded this time. Pins still work.")
+                return nil
+            }
+        }
+    }
+
+    /// Returns whether there is a recording to keep. Takes a few seconds at most.
+    private func stopVideo() async -> Bool {
+        guard let starting = video else { return false }
+        video = nil
+        guard let recording = await starting.value(within: .seconds(1)) else {
+            // Still starting; it must not outlive the session.
+            Task { _ = await starting.value?.stop() }
+            return false
+        }
+        return await recording?.stop() ?? false
     }
 
     // MARK: Web bridge
@@ -307,13 +386,15 @@ public final class SessionController: ObservableObject {
 
     // MARK: Pinning
 
-    /// When idle this is a Quick Pin: it starts a session first, and a cancelled or failed pin discards that session.
+    /// Freezes the screen to draw on; pressed again, it is Done. When idle this is a Quick Pin: it starts a session
+    /// first, and a cancelled or failed one discards that session.
     public func pinIssue() {
         pinIssue(fromHUD: false)
     }
 
     /// - Parameter fromHUD: The pointer is on the pill, so freeze the display of the app under test instead.
     private func pinIssue(fromHUD: Bool) {
+        if overlay.isPresented { return overlay.submit() }
         guard captureTask == nil, !isTransitioning, !isQuitting else { return }
         let preferredDisplay = fromHUD
             ? NSWorkspace.shared.frontmostApplication.flatMap { ScreenCapturer.display(ofFrontWindowOf: $0.processIdentifier) }
@@ -322,19 +403,22 @@ public final class SessionController: ObservableObject {
             defer { captureTask = nil }
             let isQuickPin = liveSession == nil
             guard await beginSession(capturingWarmup: false), let id = liveSessionID else { return }
+            // The first ever narration asks for the microphone, which the frozen screen would cover.
+            if MicrophoneAccess.promptPending(for: voice) { await narrationStart?.value }
             let generation = sessionGeneration
-            var isSaved = false
+            var isDone = false
             do {
-                isSaved = try await capturePin(sessionID: id, generation: generation, display: preferredDisplay)
+                isDone = try await capturePin(sessionID: id, generation: generation, display: preferredDisplay)
             } catch {
                 report(error)
             }
             // Cancelled or failed, the session started just for this pin has nothing in it.
-            if isQuickPin, !isSaved, generation == sessionGeneration { await discardSession(id) }
+            if isQuickPin, !isDone, generation == sessionGeneration { await discardSession(id) }
         }
     }
 
-    /// Returns whether a pin was saved; false when the user cancelled, the session ended or quit first, or saving failed.
+    /// Returns once the user has their app back: true if there is a pin, which is then saved in the background; false
+    /// when they cancelled, or the session ended or quit first.
     private func capturePin(sessionID: String, generation: Int, display: CGDirectDisplayID?) async throws -> Bool {
         let pinTime = Date()
         // Reading the browser URL can take longer than the freeze, so the overlay doesn't wait for it.
@@ -351,38 +435,46 @@ public final class SessionController: ObservableObject {
             capturedImage = freeze.image
             screen = display
         }
-        // Taken now, so what led up to the pin doesn't expire during a long dictation.
+        // Taken now, so what led up to the pin doesn't expire while drawing.
         let telemetry = await webBridge.snapshot(before: pinTime)
         // Checked right before covering the screen: never for a session that ended, or while quitting.
-        guard !Task.isCancelled, !isQuitting, generation == sessionGeneration, liveSessionID == sessionID else {
-            return false
-        }
+        guard !Task.isCancelled, !isQuitting, generation == sessionGeneration, liveSessionID == sessionID,
+              let startedAt = liveSession?.startedAt
+        else { return false }
 
-        let draft = await present(capturedImage, on: screen)
-        guard let draft else {
+        guard var draft = await present(capturedImage, on: screen) else {
             capturedImage = nil
             return false
         }
-        let rendering = Task.detached(priority: .userInitiated) { [capturedImage, capturer] in
-            try capturedImage.map { try capturer.renderPinAssets(from: $0, selectionRects: draft.selectionRects) }
+        let rendering = Task.detached(priority: .userInitiated) { [capturedImage, capturer, draft] in
+            try capturedImage.map {
+                try capturer.renderPinAssets(
+                    from: $0,
+                    selectionRects: draft.selectionRects,
+                    sketchStrokes: draft.sketchStrokes,
+                    arrows: draft.arrows
+                )
+            }
         }
         capturedImage = nil
+        changePinCount(by: 1)
+        hud.showMessage("Snapped #\(liveSession?.pinCount ?? 1)", for: .seconds(1.6))
 
-        // Saved from here on, even if the session ends meanwhile; End and Quit wait for it.
-        let saveID = UUID()
-        let save = Task { () -> Bool in
-            defer { activeSaveTasks[saveID] = nil }
+        pinSaves = Task { [previous = pinSaves] in
+            await previous?.value
+            await narrate(&draft, pinnedAt: pinTime)
             let (appName, windowTitle, url) = await context.value
             let pin = Self.makePin(
                 from: draft,
                 createdAt: pinTime,
+                sessionOffsetSeconds: max(0, pinTime.timeIntervalSince(startedAt)),
                 appName: appName,
                 windowTitle: windowTitle,
                 url: url,
                 reproSteps: await tracker.settledEvents(before: pinTime, limit: Self.reproStepLimit),
                 telemetry: telemetry.telemetry(forPage: url, at: pinTime)
             )
-            // A failed render mustn't lose what the user wrote.
+            // A failed render mustn't lose what the user said.
             let assets = await rendering.result
             do {
                 try await store.addPin(
@@ -392,46 +484,58 @@ public final class SessionController: ObservableObject {
                     sessionID: sessionID
                 )
             } catch {
-                report(error)
-                return false
+                changePinCount(by: -1)
+                return report(error)
             }
             tracker.record(.pin, appName: appName, windowTitle: windowTitle, url: url, at: pinTime)
-            let pinCount = (liveSession?.pinCount ?? 0) + 1
-            liveSession?.pinCount = pinCount
-            hud.updatePinCount(pinCount)
             errorMessage = nil
             if case .failure(let error) = assets { report(error) }
-            return true
         }
-        activeSaveTasks[saveID] = save
-        return await save.value
+        return true
     }
 
-    /// Nil when cancelled. Live narration keeps running: its last few seconds start the note, the rest flows in.
+    private func changePinCount(by change: Int) {
+        guard let count = liveSession?.pinCount else { return }
+        liveSession?.pinCount = count + change
+        hud.updatePinCount(count + change)
+    }
+
+    /// Nil when cancelled. Narration keeps running underneath; without it, the overlay can listen on its own.
     private func present(_ image: CGImage?, on screen: NSScreen) async -> PinDraft? {
         guard let image else { return nil }
-        let leadIn = voice.isContinuous ? voice.recentTranscript(within: Self.narrationLeadIn) : ""
-        // Narration not read yet still belongs to this pin; leftovers of an earlier dictation don't.
-        if voice.isContinuous { voice.clearTranscript() } else { voice.discardTranscript() }
-        let listens = settingsStore.load().autoListenOnPin
-        let draft = await withCheckedContinuation { continuation in
+        if let annotate = environment.annotate { return await annotate(image) }
+        let isNarrating = voice.isRecording || narrationStart != nil
+        let listens = settingsStore.load().autoListenOnPin && !isNarrating
+        return await withCheckedContinuation { continuation in
             overlay.present(
                 image: image,
                 on: screen,
-                initialVoiceText: leadIn,
                 listensImmediately: listens,
                 onSubmit: { continuation.resume(returning: $0) },
                 onCancel: { continuation.resume(returning: nil) }
             )
         }
-        // What was said for this pin, read or not, shouldn't also start the next one.
-        voice.discardTranscript()
-        return draft
+    }
+
+    /// Fills in what was said from a little before the freeze until Done, minus what an earlier pin already has.
+    private func narrate(_ draft: inout PinDraft, pinnedAt pinTime: Date) async {
+        await voice.finishPendingSpeech()
+        let start = max(pinTime.addingTimeInterval(-Self.narrationLeadIn), lastSnippetEnd)
+        lastSnippetEnd = Date()
+        let narration = PinNarration(
+            before: voice.transcript(from: start, to: pinTime),
+            during: voice.transcript(from: max(start, pinTime), to: lastSnippetEnd)
+        )
+        guard !narration.text.isEmpty else { return }
+        draft.note = narration.text
+        draft.rawVoiceTranscript = narration.text
+        draft.titleSource = narration.titleSource
     }
 
     nonisolated static func makePin(
         from draft: PinDraft,
         createdAt: Date,
+        sessionOffsetSeconds: TimeInterval? = nil,
         appName: String,
         windowTitle: String?,
         url: String?,
@@ -440,22 +544,24 @@ public final class SessionController: ObservableObject {
     ) -> PinItem {
         var pin = PinItem(
             createdAt: createdAt,
-            type: draft.type,
             note: draft.note,
             appName: appName,
             windowTitle: windowTitle,
             url: url,
             selectionRects: draft.selectionRects,
+            sketchStrokes: draft.sketchStrokes,
+            arrows: draft.arrows,
+            sessionOffsetSeconds: sessionOffsetSeconds,
             rawVoiceTranscript: draft.rawVoiceTranscript,
             reproSteps: reproSteps,
             consoleErrors: telemetry.consoleErrors,
             failedRequests: telemetry.failedRequests,
             componentHint: telemetry.componentHint
         )
-        if draft.usedVoice {
-            // From the note rather than the raw transcript, so corrections made in the composer count.
+        if draft.rawVoiceTranscript != nil {
             let feedback = VoiceFeedbackStructurer.structure(draft.note)
-            pin.title = feedback.title
+            let title = draft.titleSource.map { VoiceFeedbackStructurer.structure($0).title } ?? ""
+            pin.title = title.isEmpty ? feedback.title : title
             pin.isAutoGeneratedTitle = true
             pin.note = feedback.note
         }
@@ -463,7 +569,10 @@ public final class SessionController: ObservableObject {
     }
 
     private func discardSession(_ id: String) async {
-        _ = stopCapturing()
+        // First, so nothing said for a cancelled pin is still written while the session is being deleted.
+        stopCapturing()
+        _ = await stopVideo()
+        await transcriptWrites?.value
         await keyframeTask?.value
         do { try await store.deleteSession(id: id) } catch { report(error) }
     }
@@ -494,6 +603,11 @@ public final class SessionController: ObservableObject {
         SessionReviewActions(
             onUpdatePin: { [store] in try await store.updatePin($0, sessionID: id) },
             onDeletePin: { [store] in try await store.removePin(id: $0, sessionID: id) },
+            onUpdateTranscript: { [store] segments in
+                _ = try await store.updateSession(id) {
+                    $0.transcriptSegments = segments.filter { !$0.text.allSatisfy(\.isWhitespace) }
+                }
+            },
             onBeginCopy: { [weak self] in self?.beginCopy() ?? 0 },
             onCopyBrief: { [weak self] in try await self?.writeBrief(of: id, copyGeneration: $0) ?? false },
             onCopyPin: { [weak self] in try await self?.writePin($0, of: id, copyGeneration: $1) ?? false },
@@ -584,7 +698,10 @@ public final class SessionController: ObservableObject {
         let teamKey = settingsStore.load().linearTeamKey
 
         // Read from disk rather than trusting the window's copy.
-        let pending = LinearClient.unshipped(try await store.loadSession(id: id), pinIDs: pinIDs)
+        let session = try await store.loadSession(id: id)
+        let pending = LinearClient.unshipped(session, pinIDs: pinIDs)
+        // Without pins, Linear would file the walkthrough itself: right only if that was asked for, and only once.
+        guard !pending.pins.isEmpty || (pinIDs.isEmpty && session.walkthroughIssueIdentifier == nil) else { return session }
         do {
             _ = try await LinearClient().shipSession(
                 pending,

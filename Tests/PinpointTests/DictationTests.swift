@@ -18,12 +18,13 @@ private final class FakeVoice: VoiceTranscribing {
     private(set) var stopRequests: [UUID?] = []
     private var current: UUID?
 
-    func start() async throws -> UUID {
+    func start(continuous: Bool) async throws -> UUID {
         if isRecording, let current { return current }
         startCount += 1
         let token = UUID()
         current = token
         isRecording = true
+        isContinuous = continuous
         return token
     }
 
@@ -40,11 +41,6 @@ private final class FakeVoice: VoiceTranscribing {
         isRecording = false
         isContinuous = false
     }
-
-    func finishPendingSpeech() async {}
-    func recentTranscript(within seconds: TimeInterval) -> String { transcript }
-    func clearTranscript() { transcript = "" }
-    func discardTranscript() { transcript = "" }
 }
 
 private func tone(seconds: Double, amplitude: Float, sampleRate: Int = AudioBufferStore.sampleRate) -> [Float] {
@@ -185,9 +181,6 @@ private final class LevelLog: @unchecked Sendable {
         buffer.endUtterance()
         buffer.replaceUtterance("On staging")
         #expect(buffer.text == "This sidebar is broken On staging")
-        buffer.endUtterance()
-        buffer.clear()
-        #expect(buffer.text.isEmpty)
     }
 }
 
@@ -195,32 +188,15 @@ private final class LevelLog: @unchecked Sendable {
 
 @MainActor
 @Suite struct OverlayAutoListenTests {
-    private func drag(_ selection: SelectionModel, from start: CGPoint, to end: CGPoint) {
-        selection.began(at: start)
-        selection.moved(to: CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2))
-        selection.ended(at: end)
-    }
-
-    @Test func dictationKeepsRunningAcrossBoxDrags() async throws {
+    @Test func stopsOnlyItsOwnRecordingWhenItCloses() async throws {
         let voice = FakeVoice()
         let listening = OverlayVoiceSession(voice: voice, microphoneAllowed: { true }, willPrompt: { false })
-        let selection = SelectionModel(bounds: CGSize(width: 1000, height: 800))
-
-        let token = try await listening.listen()
-        #expect(voice.isRecording && voice.startCount == 1)
-        voice.transcript = "The sidebar"
-
-        drag(selection, from: CGPoint(x: 10, y: 10), to: CGPoint(x: 200, y: 120))
-        #expect(selection.isComposing)
-        // The composer asks to listen again for #2; the running recording carries on.
-        _ = try await listening.listen()
-        drag(selection, from: CGPoint(x: 300, y: 300), to: CGPoint(x: 500, y: 420))
-
-        #expect(selection.rects.count == 2)
-        #expect(voice.isRecording)
-        #expect(voice.startCount == 1)
-        #expect(voice.stopRequests.isEmpty)
-        #expect(voice.transcript == "The sidebar")
+        try await listening.listen()
+        // Asked again while it is already listening.
+        try await listening.listen()
+        #expect(voice.isRecording && !voice.isContinuous)
+        #expect(voice.startCount == 1 && voice.stopRequests.isEmpty)
+        let token = try #require(listening.token)
 
         listening.end()
         #expect(voice.stopRequests == [token])
@@ -232,10 +208,21 @@ private final class LevelLog: @unchecked Sendable {
         voice.narrate()
         let listening = OverlayVoiceSession(voice: voice, microphoneAllowed: { true }, willPrompt: { false })
         listening.listenNow()
-        _ = try await listening.listen()
-        listening.stopOwn()
+        try await listening.listen()
         listening.end()
         #expect(voice.startCount == 0)
+        #expect(voice.isRecording && voice.isContinuous)
+    }
+
+    @Test func unmutingNarrationResumesItForTheRestOfTheSession() async {
+        let voice = FakeVoice()
+        voice.narrate()
+        let listening = OverlayVoiceSession(voice: voice, microphoneAllowed: { true }, willPrompt: { false })
+        listening.toggle()
+        #expect(!voice.isRecording)
+        listening.toggle()
+        while !voice.isRecording { await Task.yield() }
+        listening.end()
         #expect(voice.isRecording && voice.isContinuous)
     }
 
@@ -252,7 +239,7 @@ private final class LevelLog: @unchecked Sendable {
         let listening = OverlayVoiceSession(voice: voice, microphoneAllowed: { true }, willPrompt: { true })
         var calls: [Bool] = []
         listening.makeRoomForPrompt = { calls.append($0) }
-        _ = try await listening.listen()
+        try await listening.listen()
         #expect(calls == [true, false])
     }
 
@@ -260,7 +247,7 @@ private final class LevelLog: @unchecked Sendable {
         let voice = FakeVoice()
         let listening = OverlayVoiceSession(voice: voice, microphoneAllowed: { true }, willPrompt: { false })
         listening.end()
-        _ = try await listening.listen()
+        try await listening.listen()
         #expect(voice.startCount == 0)
     }
 

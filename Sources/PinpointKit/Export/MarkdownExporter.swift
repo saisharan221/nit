@@ -9,27 +9,41 @@ public enum MarkdownExporter {
     ) -> String {
         let pins = selectedOnly ? session.pins.filter(\.isSelectedForExport) : session.pins
         let isPartial = pins.count < session.pins.count
+        let tellsStory = !selectedOnly || session.exportsWalkthrough
         let duration = formatDuration(session.durationSeconds) + (session.endedAt == nil ? " (still recording)" : "")
+        let video = tellsStory ? recording(of: session, in: sessionDirectory) : nil
         let header = [
             "# Pinpoint QA Session `\(session.id)`",
             "",
             "- **Started:** \(format(session.startedAt, "yyyy-MM-dd HH:mm:ss xxx"))",
             "- **Duration:** \(duration)",
-            "- **Pins:** \(pins.count)\(isPartial ? " selected of \(session.pins.count)" : "")",
+            "- **Highlights:** \(pins.count)\(isPartial ? " selected of \(session.pins.count)" : "")",
+            video.map { "- **Video:** `\($0.path)`" },
             "- **Session JSON:** `\(sessionDirectory.appendingPathComponent("session.json").path)`",
-        ].joined(separator: "\n")
+        ].compactMap(\.self).joined(separator: "\n")
 
         // Each pin stores its own full trail, so after the first only the steps not yet shown are worth repeating.
         var shown: Set<ActionEvent.ID> = []
         var sections: [String] = []
-        for (offset, pin) in pins.enumerated() {
-            let trails = offset == 0
+        for (index, pin) in pins.enumerated() {
+            let trails = index == 0
                 ? [fullTrail(of: pin)]
-                : newTrails(of: pin, since: pins[offset - 1], shown: shown)
+                : newTrails(of: pin, since: pins[index - 1], shown: shown)
             shown.formUnion(pin.reproSteps.map(\.id))
-            sections.append(renderPin(pin, trails: trails, sessionDirectory: sessionDirectory, assetURLOverrides: [:]))
+            let section = renderPin(
+                pin, heading: "###", offset: session.offset(of: pin), trails: trails,
+                sessionDirectory: sessionDirectory, assetURLOverrides: [:]
+            )
+            sections.append(index == 0 ? "## Highlights\n\n" + section : section)
         }
-        return ([header] + sections).joined(separator: "\n\n---\n\n") + "\n"
+        let story = tellsStory ? timeline(of: session, highlights: pins) : nil
+        return ([header, story].compactMap(\.self) + sections).joined(separator: "\n\n---\n\n") + "\n"
+    }
+
+    /// The recording's file, if there is one and it is inside the session folder.
+    static func recording(of session: QASession, in directory: URL) -> URL? {
+        session.videoPath.flatMap { SessionStore.safeAssetURL(relativePath: $0, in: directory) }
+            .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
     }
 
     /// One pin on its own, with its full repro trail.
@@ -40,8 +54,35 @@ public enum MarkdownExporter {
         sessionDirectory: URL,
         assetURLOverrides: [String: String] = [:]
     ) -> String {
-        renderPin(pin, trails: [fullTrail(of: pin)], sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides)
+        renderPin(
+            pin, heading: "##", offset: pin.sessionOffsetSeconds, trails: [fullTrail(of: pin)],
+            sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides
+        )
     }
+
+    // MARK: Timeline
+
+    /// Nil when nothing was said and no page or app changed, since the highlights alone tell that story.
+    static func timeline(of session: QASession, highlights: [PinItem]) -> String? {
+        var tellsMore = false
+        let lines = TimelineEntry.entries(of: session, highlights: highlights).compactMap { entry -> String? in
+            let time = "[\(TimelineEntry.timestamp(entry.offset))]"
+            switch entry.moment {
+            case .said(let segment):
+                guard let text = nonEmpty(singleLine(segment.text)) else { return nil }
+                tellsMore = true
+                return "- \(time) “\(text)”"
+            case .went(let event):
+                tellsMore = true
+                return "- \(time) \(singleLine(event.summary))"
+            case .highlighted(let pin):
+                return "- → **Highlight #\(pin.index)** \(time) — \(singleLine(pin.displayTitle))"
+            }
+        }
+        return tellsMore ? "## Walkthrough Timeline\n\n" + lines.joined(separator: "\n") : nil
+    }
+
+    // MARK: Highlights
 
     private struct Trail {
         let label: String
@@ -56,12 +97,14 @@ public enum MarkdownExporter {
         let steps = pin.reproSteps.filter { $0.kind != .pin && !shown.contains($0.id) }
         return [
             Trail(label: "Earlier steps", steps: steps.filter { $0.timestamp <= previous.createdAt }),
-            Trail(label: "Steps since Pin #\(previous.index)", steps: steps.filter { $0.timestamp > previous.createdAt }),
+            Trail(label: "Steps since Highlight #\(previous.index)", steps: steps.filter { $0.timestamp > previous.createdAt }),
         ]
     }
 
     private static func renderPin(
         _ pin: PinItem,
+        heading: String,
+        offset: TimeInterval?,
         trails: [Trail],
         sessionDirectory: URL,
         assetURLOverrides: [String: String]
@@ -85,8 +128,9 @@ public enum MarkdownExporter {
             image("Before", pin.beforeKeyframePath),
         ].compactMap(\.self)
 
+        let time = offset.map { "[\(TimelineEntry.timestamp($0))] " } ?? ""
         let parts = [
-            "## Pin #\(pin.index) [\(pin.type.label)] — \(singleLine(pin.displayTitle))",
+            "\(heading) Highlight #\(pin.index) \(time)[\(pin.type.label)] — \(singleLine(pin.displayTitle))",
             block("Note / Observed", pin.note),
             block("Expected", pin.expectedBehavior),
             exportedRawVoice(of: pin).map { "> **Raw voice:** \($0)" },
@@ -177,7 +221,7 @@ public enum MarkdownExporter {
         }
     }
 
-    private static func formatDuration(_ interval: TimeInterval) -> String {
+    static func formatDuration(_ interval: TimeInterval) -> String {
         let seconds = Int(interval.rounded())
         let (hours, minutes) = (seconds / 3600, seconds / 60 % 60)
         if hours > 0 { return "\(hours)h \(minutes)m" }

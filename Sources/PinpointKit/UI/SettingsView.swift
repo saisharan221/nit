@@ -439,7 +439,7 @@ private struct AIAppsSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SettingsGroup(title: "Let your AI read your pins") {
+            SettingsGroup(title: "Let your AI read your sessions") {
                 ForEach(connections.visibleApps) { app in
                     row(app)
                     RowDivider()
@@ -657,14 +657,11 @@ private struct VoiceSettings: View {
     @ObservedObject var model: WhisperModelManager
 
     var body: some View {
-        SettingsGroup(title: "Voice") {
-            SettingsRow(title: "Listen while pinning") {
-                Toggle("Listen while pinning", isOn: $settings.autoListenOnPin)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-            }
-            RowDivider()
+        SettingsGroup(title: "Voice & Capture") {
+            toggle("Auto-record voice on start", $settings.autoNarrateOnStart)
+            if !settings.autoNarrateOnStart { toggle("Listen while pinning", $settings.autoListenOnPin) }
+            toggle("Record lightweight H.265 video", $settings.recordSessionVideo)
+                .help("The active display, without sound, about 4 MB a minute. It pauses while you type a password.")
             SettingsRow(title: "Whisper model") {
                 Picker("Whisper model", selection: $settings.whisperModel) {
                     ForEach(WhisperModelVariant.allCases, id: \.self) { variant in
@@ -677,6 +674,18 @@ private struct VoiceSettings: View {
             }
             RowDivider()
             modelRow
+        }
+    }
+
+    private func toggle(_ title: String, _ isOn: Binding<Bool>) -> some View {
+        VStack(spacing: 0) {
+            SettingsRow(title: title) {
+                Toggle(title, isOn: isOn)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+            RowDivider()
         }
     }
 
@@ -846,7 +855,7 @@ private struct StorageSettings: View {
         ) {
             Button("Delete", role: .destructive, action: prune)
         } message: {
-            Text("Their pins and screenshots are deleted from this Mac. Linear issues are not affected.")
+            Text("Their recordings, transcripts and screenshots are deleted from this Mac. Linear issues are not affected.")
         }
     }
 
@@ -919,8 +928,8 @@ private struct LinearSettings: View {
                         .help("The letters before an issue number. Leave empty if your workspace has one team.")
                 }
                 RowDivider()
-                SettingsRow(title: "Group pins into one issue") {
-                    Toggle("Group pins into one issue", isOn: $settings.groupLinearIssues)
+                SettingsRow(title: "Group highlights into one issue") {
+                    Toggle("Group highlights into one issue", isOn: $settings.groupLinearIssues)
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .labelsHidden()

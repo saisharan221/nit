@@ -260,13 +260,13 @@ public enum MCPServer {
         return [
             tool(
                 "pinpoint_list_sessions",
-                "List recent Pinpoint QA sessions, newest first, with their IDs, times and pin titles.",
+                "List recent Pinpoint QA sessions, newest first, with their IDs, times, highlight titles and first spoken words.",
                 ["limit": ["type": "integer", "minimum": 1, "maximum": 50, "default": 10]]
             ),
             tool(
                 "pinpoint_get_latest_session",
-                "Get the most recently finished QA session: every selected pin with its notes, expected behavior, "
-                    + "repro steps, screenshot paths and annotated screenshots.",
+                "Get the most recently finished QA session: the spoken walkthrough as a timeline, the screen "
+                    + "recording's path, and every selected highlight with its notes, repro steps and annotated screenshot.",
                 ["includeImages": includeImages]
             ),
             tool(
@@ -356,14 +356,14 @@ public enum MCPServer {
         for pin in illustrated.prefix(maxImages) {
             let url = pin.annotatedImagePath.flatMap { SessionStore.safeAssetURL(relativePath: $0, in: directory) }
             if let data = url.flatMap(downscaledJPEG) {
-                images.append(("Pin #\(pin.index)", data))
+                images.append(("Highlight #\(pin.index)", data))
             } else {
-                unreadable.append("Pin #\(pin.index)")
+                unreadable.append("Highlight #\(pin.index)")
             }
         }
         let notAttached = illustrated.dropFirst(maxImages).compactMap { pin in
             pin.annotatedImagePath.flatMap { SessionStore.safeAssetURL(relativePath: $0, in: directory) }
-                .map { "- Pin #\(pin.index): `\($0.path)`" }
+                .map { "- Highlight #\(pin.index): `\($0.path)`" }
         }
         var notes: [String] = []
         if !images.isEmpty {

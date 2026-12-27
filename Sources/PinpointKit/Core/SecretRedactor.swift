@@ -168,6 +168,9 @@ extension QASession {
         session.pins = pins.map { $0.redacted() }
         session.recentEvents = recentEvents.map { $0.redacted() }
         session.keyframes = keyframes.map { $0.redacted() }
+        for index in session.transcriptSegments.indices {
+            session.transcriptSegments[index].text = SecretRedactor.redact(session.transcriptSegments[index].text)
+        }
         return session
     }
 }

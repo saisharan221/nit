@@ -1,16 +1,18 @@
 import Foundation
+import UniformTypeIdentifiers
 
-/// Files pins as Linear issues with their screenshots hosted on Linear.
+/// Files pins, or a whole walkthrough, as Linear issues with their screenshots and recording hosted on Linear.
 public struct LinearClient: LinearShipping {
     private static let endpoint = URL(string: "https://api.linear.app/graphql")!
     private static let maxConcurrentUploads = 4
+    static let maxVideoBytes = 45_000_000
     private let urlSession: URLSession
 
     public init(urlSession: URLSession = .shared) {
         self.urlSession = urlSession
     }
 
-    /// Uploads every screenshot not already hosted before creating any issue, so a failed upload files nothing.
+    /// Uploads every file not already hosted before creating any issue, so a failed upload files nothing.
     /// Each upload and each issue is reported through `onProgress` as it happens; if a later issue fails, the error
     /// names the issues that were already created. Pins whose earlier attempt may have filed an issue that was never
     /// saved are matched to it by their submission key instead of being filed again.
@@ -23,17 +25,22 @@ public struct LinearClient: LinearShipping {
         onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void = { _ in }
     ) async throws -> [LinearIssueResult] {
         var pins = session.pins.filter(\.isSelectedForExport)
-        guard !pins.isEmpty else { return [] }
+        guard !pins.isEmpty || session.hasNarrationOrVideo else { return [] }
         let authorization = try Self.authorization(for: apiKey)
         let team = try await findTeam(key: teamKey, authorization: authorization)
+        if pins.isEmpty {
+            return [try await shipWalkthrough(session, directory: directory, teamID: team.id, authorization: authorization, onProgress: onProgress)]
+        }
         let found = try await reconcile(pins, teamID: team.id, authorization: authorization, onProgress: onProgress)
         let foundPinIDs = Set(found.flatMap(\.pinIDs))
         pins.removeAll { foundPinIDs.contains($0.id) }
         guard !pins.isEmpty else { return found.map(\.issue) }
         var assetURLs = pins.reduce(into: [String: String]()) { $0.merge($1.uploadedAssetURLs) { kept, _ in kept } }
-        let missing = pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] }.compactMap(\.self)
+        let video = grouped ? Self.recording(of: session, in: directory) : .none
+        if grouped, let path = session.videoPath { assetURLs[path] = session.uploadedVideoURL }
+        let missing = (pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] } + [video.path]).compactMap(\.self)
             .filter { assetURLs[$0] == nil }
-        try await uploadScreenshots(missing, in: directory, authorization: authorization) { path, url in
+        try await uploadAssets(missing, in: directory, authorization: authorization) { path, url in
             assetURLs[path] = url
             try await onProgress(.uploaded(relativePath: path, assetURL: url))
         }
@@ -45,7 +52,10 @@ public struct LinearClient: LinearShipping {
             try await onProgress(.submitting(pinIDs: pinIDs, key: key, grouped: true))
             let issue = try await createIssue(
                 title: Self.groupedTitle(for: pins),
-                description: Self.marked(Self.groupedDescription(of: session, sections: sections), key: key),
+                description: Self.marked(
+                    Self.groupedDescription(of: session, pins: pins, sections: sections, video: video, assetURLs: assetURLs),
+                    key: key
+                ),
                 teamID: team.id,
                 authorization: authorization
             )
@@ -78,9 +88,50 @@ public struct LinearClient: LinearShipping {
         return created
     }
 
+    /// Files the narration and recording of a session as one issue, for when no highlight is shipped with them.
+    private func shipWalkthrough(
+        _ session: QASession,
+        directory: URL,
+        teamID: String,
+        authorization: String,
+        onProgress: @Sendable (LinearShipEvent) async throws -> Void
+    ) async throws -> LinearIssueResult {
+        let key = "pinpoint-walkthrough-\(session.id)"
+        if session.groupedLinearSubmissionKey == key,
+           let issue = try await findIssue(key: key, teamID: teamID, authorization: authorization) {
+            try await onProgress(.created(pinIDs: [], issue: issue))
+            return issue
+        }
+        let video = Self.recording(of: session, in: directory)
+        var assetURLs: [String: String] = [:]
+        if let path = session.videoPath { assetURLs[path] = session.uploadedVideoURL }
+        try await uploadAssets([video.path].compactMap(\.self).filter { assetURLs[$0] == nil }, in: directory, authorization: authorization) { path, url in
+            assetURLs[path] = url
+            try await onProgress(.uploaded(relativePath: path, assetURL: url))
+        }
+        try await onProgress(.submitting(pinIDs: [], key: key, grouped: true))
+        let issue = try await createIssue(
+            title: Self.walkthroughTitle(of: session),
+            description: Self.marked(
+                Self.groupedDescription(of: session, pins: [], sections: [], video: video, assetURLs: assetURLs),
+                key: key
+            ),
+            teamID: teamID,
+            authorization: authorization
+        )
+        try await onProgress(.created(pinIDs: [], issue: issue))
+        return issue
+    }
+
     /// The session cut down to the requested pins that have no issue yet, so shipping twice never files duplicates.
+    /// Shipping only some of the highlights leaves out the narration and recording, as every export does.
     static func unshipped(_ session: QASession, pinIDs: [PinItem.ID]) -> QASession {
         var session = session
+        if !session.exportsWalkthrough {
+            session.transcriptSegments = []
+            session.recentEvents = []
+            session.videoPath = nil
+        }
         session.pins = session.pins.filter { pinIDs.contains($0.id) && $0.linearIssueIdentifier == nil }
         for index in session.pins.indices { session.pins[index].isSelectedForExport = true }
         return session
@@ -98,17 +149,21 @@ public struct LinearClient: LinearShipping {
         var found: [(pinIDs: [PinItem.ID], issue: LinearIssueResult)] = []
         var seen: Set<String> = []
         for key in pins.compactMap(\.linearSubmissionKey) where seen.insert(key).inserted {
-            let data: IssuesData = try await send(Self.request(
-                Self.issueLookupQuery,
-                variables: ["teamId": teamID, "marker": Self.marker(key)],
-                authorization: authorization
-            ))
-            guard let issue = data.issues.nodes.first else { continue }
+            guard let issue = try await findIssue(key: key, teamID: teamID, authorization: authorization) else { continue }
             let pinIDs = pins.filter { $0.linearSubmissionKey == key }.map(\.id)
             try await onProgress(.created(pinIDs: pinIDs, issue: issue))
             found.append((pinIDs, issue))
         }
         return found
+    }
+
+    private func findIssue(key: String, teamID: String, authorization: String) async throws -> LinearIssueResult? {
+        let data: IssuesData = try await send(Self.request(
+            Self.issueLookupQuery,
+            variables: ["teamId": teamID, "marker": Self.marker(key)],
+            authorization: authorization
+        ))
+        return data.issues.nodes.first
     }
 
     /// Without a key, a workspace's only team is the obvious choice; several need the user to pick.
@@ -130,7 +185,7 @@ public struct LinearClient: LinearShipping {
 
     /// A few at a time, handing each hosted URL to `onUploaded` as it lands. Files missing from disk, or outside the
     /// session folder, are skipped.
-    private func uploadScreenshots(
+    private func uploadAssets(
         _ paths: [String],
         in directory: URL,
         authorization: String,
@@ -158,17 +213,18 @@ public struct LinearClient: LinearShipping {
 
     private func upload(_ file: URL, size: Int, authorization: String) async throws -> String {
         let name = file.lastPathComponent
+        let contentType = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         let data: FileUploadData = try await send(Self.request(
             Self.fileUploadMutation,
-            variables: ["contentType": "image/png", "filename": name, "size": size],
+            variables: ["contentType": contentType, "filename": name, "size": size],
             authorization: authorization
         ))
         guard data.fileUpload.success, let target = data.fileUpload.uploadFile else {
             throw PinpointError.linearRequestFailed("No upload URL was returned for \(name).")
         }
-        // Streams from disk, so full-resolution PNGs never sit in memory.
+        // Streams from disk, so neither recordings nor full-resolution PNGs sit in memory.
         let (_, response) = try await transport {
-            try await urlSession.upload(for: Self.uploadRequest(for: target), fromFile: file)
+            try await urlSession.upload(for: Self.uploadRequest(for: target, contentType: contentType), fromFile: file)
         }
         guard let status = (response as? HTTPURLResponse)?.statusCode, 200..<300 ~= status else {
             throw PinpointError.linearRequestFailed("Uploading \(name) failed (HTTP \(Self.status(of: response))).")
@@ -250,13 +306,13 @@ public struct LinearClient: LinearShipping {
 
     /// The signed URL rejects the upload (403) unless every header Linear returned is present.
     /// It carries its own signature, so the API key is deliberately not sent to the storage host.
-    static func uploadRequest(for target: UploadTarget) throws -> URLRequest {
+    static func uploadRequest(for target: UploadTarget, contentType: String) throws -> URLRequest {
         guard let url = URL(string: target.uploadUrl) else {
             throw PinpointError.linearRequestFailed("Linear returned an invalid upload URL.")
         }
         var request = URLRequest(url: url, timeoutInterval: 60)
         request.httpMethod = "PUT"
-        request.setValue("image/png", forHTTPHeaderField: "Content-Type")
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.setValue("public, max-age=31536000", forHTTPHeaderField: "Cache-Control")
         for header in target.headers { request.setValue(header.value, forHTTPHeaderField: header.key) }
         return request
@@ -307,9 +363,50 @@ public struct LinearClient: LinearShipping {
         return pins.count == 1 ? first : "QA session: \(first) (+\(pins.count - 1) more)"
     }
 
-    static func groupedDescription(of session: QASession, sections: [String]) -> String {
-        let intro = "Pinpoint session `\(session.id)` • \(sections.count) \(sections.count == 1 ? "pin" : "pins")"
-        return ([intro] + sections).joined(separator: "\n\n---\n\n")
+    static func walkthroughTitle(of session: QASession) -> String {
+        let opening = session.transcriptSegments.prefix(3).map(\.text).joined(separator: " ")
+        let title = VoiceFeedbackStructurer.structure(opening).title
+        return title.isEmpty ? "QA walkthrough" : "Walkthrough: \(title)"
+    }
+
+    /// The story first, then each highlight.
+    static func groupedDescription(
+        of session: QASession,
+        pins: [PinItem],
+        sections: [String],
+        video: Recording = .none,
+        assetURLs: [String: String] = [:]
+    ) -> String {
+        let count = switch pins.count {
+        case 0: ""
+        case 1: " • 1 highlight"
+        case let count: " • \(count) highlights"
+        }
+        let intro = "Pinpoint session `\(session.id)` • \(MarkdownExporter.formatDuration(session.durationSeconds))\(count)"
+        let recording: String? = switch video {
+        case .none: nil
+        case .file(let path): assetURLs[path].map { "![Session recording](\($0))\n\n[Open the recording](\($0))" }
+        case .tooLarge(let bytes):
+            "_The recording (\(bytes.formatted(.byteCount(style: .file)))) was too large to attach._"
+        }
+        let parts = [intro, recording, MarkdownExporter.timeline(of: session, highlights: pins)].compactMap(\.self)
+        return ([parts.joined(separator: "\n\n")] + sections).joined(separator: "\n\n---\n\n")
+    }
+
+    /// The session's video, as far as Linear can take it.
+    enum Recording: Equatable {
+        case none
+        case file(String)
+        case tooLarge(Int)
+
+        var path: String? { if case .file(let path) = self { path } else { nil } }
+    }
+
+    static func recording(of session: QASession, in directory: URL) -> Recording {
+        guard let path = session.videoPath, let file = MarkdownExporter.recording(of: session, in: directory),
+              let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        else { return .none }
+        return size <= maxVideoBytes ? .file(path) : .tooLarge(size)
     }
 
     // MARK: Payloads

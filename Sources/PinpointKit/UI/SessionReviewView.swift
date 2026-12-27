@@ -6,6 +6,7 @@ import SwiftUI
 public struct SessionReviewActions {
     public var onUpdatePin: @MainActor (PinItem) async throws -> Void
     public var onDeletePin: @MainActor (PinItem.ID) async throws -> Void
+    public var onUpdateTranscript: @MainActor ([TranscriptSegment]) async throws -> Void
     public var onBeginCopy: @MainActor () -> Int
     public var onCopyBrief: @MainActor (_ copyGeneration: Int) async throws -> Bool
     public var onCopyPin: @MainActor (PinItem.ID, _ copyGeneration: Int) async throws -> Bool
@@ -15,16 +16,18 @@ public struct SessionReviewActions {
 
     /// - Parameters:
     ///   - onUpdatePin: Called about 0.4s after the last keystroke, and before copy, ship and close.
+    ///   - onUpdateTranscript: The same for the whole transcript, after a line was edited or removed.
     ///   - onBeginCopy: Called the moment a copy is requested. Returns its generation, which outdates earlier copies.
-    ///   - onCopyBrief: Copies every selected pin. Pending edits are already saved when this runs. Returns false,
+    ///   - onCopyBrief: Copies the walkthrough, or just the selected pins if only some are. Pending edits are already saved when this runs. Returns false,
     ///     leaving the clipboard alone, if a newer copy was requested meanwhile.
     ///   - onCopyPin: The same for just this pin, selected or not.
     ///   - onShipToLinear: Ship exactly `pinIDs`: selected pins that have no issue yet, so shipping twice never
-    ///     files duplicates. Return the session with `linearIssueIdentifier` and `linearIssueURL` filled in.
+    ///     files duplicates. Empty ships the walkthrough itself. Return the session with `linearIssueIdentifier` and `linearIssueURL` filled in.
     ///   - onReexportBundle: Called after edits or a deletion are saved, to keep `bundle.md` current for MCP.
     public init(
         onUpdatePin: @escaping @MainActor (PinItem) async throws -> Void,
         onDeletePin: @escaping @MainActor (PinItem.ID) async throws -> Void,
+        onUpdateTranscript: @escaping @MainActor ([TranscriptSegment]) async throws -> Void = { _ in },
         onBeginCopy: @escaping @MainActor () -> Int,
         onCopyBrief: @escaping @MainActor (_ copyGeneration: Int) async throws -> Bool,
         onCopyPin: @escaping @MainActor (PinItem.ID, _ copyGeneration: Int) async throws -> Bool,
@@ -34,6 +37,7 @@ public struct SessionReviewActions {
     ) {
         self.onUpdatePin = onUpdatePin
         self.onDeletePin = onDeletePin
+        self.onUpdateTranscript = onUpdateTranscript
         self.onBeginCopy = onBeginCopy
         self.onCopyBrief = onCopyBrief
         self.onCopyPin = onCopyPin
@@ -52,6 +56,7 @@ public final class SessionReviewModel: ObservableObject {
     @Published public var groupIssues: Bool
     @Published public private(set) var isShipping = false
     @Published public private(set) var errorMessage: String?
+    /// Nil shows the walkthrough.
     @Published var selectedPinID: PinItem.ID?
 
     public let directory: URL
@@ -59,6 +64,7 @@ public final class SessionReviewModel: ObservableObject {
     private let actions: SessionReviewActions
     /// Pins edited since their own last successful save.
     private(set) var unsavedPinIDs: Set<PinItem.ID> = []
+    private var hasUnsavedTranscript = false
     /// `bundle.md` may be behind what is saved, so the next save, copy, ship or close regenerates it.
     private(set) var needsBundleExport = false
     private var debounce: Task<Void, Never>?
@@ -77,28 +83,32 @@ public final class SessionReviewModel: ObservableObject {
         self.totalBytes = totalBytes
         self.groupIssues = groupIssues
         self.actions = actions
-        selectedPinID = session.pins.first?.id
+        selectedPinID = session.hasNarrationOrVideo ? nil : session.pins.first?.id
     }
 
     var selectedPin: PinItem? { session.pins.first { $0.id == selectedPinID } }
 
     func moveSelection(by offset: Int) {
-        guard let index = session.pins.firstIndex(where: { $0.id == selectedPinID }),
-              session.pins.indices.contains(index + offset)
-        else { return }
-        selectedPinID = session.pins[index + offset].id
+        let items = [nil] + session.pins.map { Optional($0.id) }
+        guard let index = items.firstIndex(of: selectedPinID), items.indices.contains(index + offset) else { return }
+        selectedPinID = items[index + offset]
     }
 
     var selectedCount: Int { session.pins.count(where: \.isSelectedForExport) }
 
-    /// Says exactly how many pins the main button copies.
-    var copyLabel: String {
-        let total = session.pins.count
-        guard selectedCount == total else { return "Copy \(selectedCount) of \(total) Pins" }
-        return total == 1 ? "Copy Pin" : "Copy \(total) Pins"
+    /// Exactly what the main button copies.
+    var copySubject: String {
+        if session.exportsWalkthrough { return "Walkthrough" }
+        return selectedCount == 1 ? "1 Highlight" : "\(selectedCount) Highlights"
     }
 
-    static func copiedLabel(_ count: Int) -> String { count == 1 ? "Copied Pin" : "Copied \(count) Pins" }
+    var canCopy: Bool { selectedCount > 0 || session.hasNarrationOrVideo }
+
+    /// Either pins without an issue yet, or, with none selected, a walkthrough without one.
+    var canShip: Bool {
+        guard selectedCount == 0 else { return !unshippedSelection.isEmpty }
+        return session.hasNarrationOrVideo && session.walkthroughIssueIdentifier == nil
+    }
 
     var unshippedSelection: [PinItem.ID] {
         session.pins.filter { $0.isSelectedForExport && $0.linearIssueIdentifier == nil }.map(\.id)
@@ -107,9 +117,10 @@ public final class SessionReviewModel: ObservableObject {
     /// One entry per created issue, even when several pins share a grouped one.
     var linearIssues: [(identifier: String, url: URL)] {
         var seen: Set<String> = []
-        return session.pins.compactMap { pin in
-            guard let identifier = pin.linearIssueIdentifier,
-                  let url = pin.linearIssueURL.flatMap(URL.init(string:)),
+        let issues = [(session.walkthroughIssueIdentifier, session.walkthroughIssueURL)]
+            + session.pins.map { ($0.linearIssueIdentifier, $0.linearIssueURL) }
+        return issues.compactMap { identifier, url in
+            guard let identifier, let url = url.flatMap(URL.init(string:)),
                   seen.insert(identifier).inserted
             else { return nil }
             return (identifier, url)
@@ -158,9 +169,29 @@ public final class SessionReviewModel: ObservableObject {
         edit(id) { $0.componentHint = nil }
     }
 
+    func transcriptBinding(_ id: TranscriptSegment.ID) -> Binding<String> {
+        Binding(
+            get: { self.session.transcriptSegments.first { $0.id == id }?.text ?? "" },
+            set: { text in
+                guard let index = self.session.transcriptSegments.firstIndex(where: { $0.id == id }),
+                      self.session.transcriptSegments[index].text != text
+                else { return }
+                self.session.transcriptSegments[index].text = text
+                self.hasUnsavedTranscript = true
+                self.scheduleSave()
+            }
+        )
+    }
+
+    func removeTranscriptSegment(_ id: TranscriptSegment.ID) {
+        session.transcriptSegments.removeAll { $0.id == id }
+        hasUnsavedTranscript = true
+        scheduleSave()
+    }
+
     private func scheduleSave() {
         debounce?.cancel()
-        guard !unsavedPinIDs.isEmpty else { return }
+        guard !unsavedPinIDs.isEmpty || hasUnsavedTranscript else { return }
         debounce = Task {
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled else { return }
@@ -178,6 +209,12 @@ public final class SessionReviewModel: ObservableObject {
                 self.needsBundleExport = true
                 // Typed into again while it saved: still unsaved.
                 if self.session.pins.first(where: { $0.id == pin.id }) == pin { self.unsavedPinIDs.remove(pin.id) }
+            }
+            if self.hasUnsavedTranscript {
+                let segments = self.session.transcriptSegments
+                try await self.actions.onUpdateTranscript(segments)
+                self.needsBundleExport = true
+                if self.session.transcriptSegments == segments { self.hasUnsavedTranscript = false }
             }
             try await self.exportBundleIfNeeded()
         }
@@ -258,7 +295,7 @@ public final class SessionReviewModel: ObservableObject {
         errorMessage = nil
         await saveEdits()
         let pinIDs = unshippedSelection
-        guard errorMessage == nil, !pinIDs.isEmpty, !isShipping else { return }
+        guard errorMessage == nil, canShip, !isShipping else { return }
         isShipping = true
         do {
             applyLinearLinks(from: try await actions.onShipToLinear(pinIDs, groupIssues))
@@ -271,6 +308,8 @@ public final class SessionReviewModel: ObservableObject {
     /// Takes only the issue links, keeping edits typed meanwhile. Call it directly to show links from a ship that
     /// failed partway.
     public func applyLinearLinks(from shipped: QASession) {
+        session.walkthroughIssueIdentifier = shipped.walkthroughIssueIdentifier
+        session.walkthroughIssueURL = shipped.walkthroughIssueURL
         for pin in shipped.pins where pin.linearIssueIdentifier != nil {
             guard let index = session.pins.firstIndex(where: { $0.id == pin.id }) else { continue }
             session.pins[index].linearIssueIdentifier = pin.linearIssueIdentifier
@@ -407,13 +446,10 @@ public struct SessionReviewView: View {
                     .id(pin.id)
                     PinDetail(model: model, pin: pin).id(pin.id)
                 } else {
-                    ContentUnavailableView(
-                        "No pins in this session",
-                        systemImage: "viewfinder",
-                        description: Text("Press \(pinShortcut) during a session to pin an issue.")
-                            .foregroundStyle(PinpointTheme.inkSecondary)
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    DetailHeader(title: "Walkthrough", help: "") {
+                        OpenFolderButton(action: model.openFolder)
+                    }
+                    WalkthroughView(model: model, pinShortcut: pinShortcut)
                 }
                 RowDivider()
                 ReviewActionBar(model: model)
@@ -443,13 +479,14 @@ private struct PinRail: View {
     @ObservedObject var model: SessionReviewModel
     let onDelete: (PinItem) -> Void
     @FocusState private var isFocused: Bool
+    private static let walkthroughID = "walkthrough"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(PinpointTheme.relativeDate(model.session.startedAt))
                     .font(.system(size: 14, weight: .semibold))
-                Text("\(PinpointTheme.pinCount(model.session.pins.count)) in \(PinpointTheme.clock(model.session.durationSeconds))")
+                Text("\(PinpointTheme.highlightCount(model.session.pins.count)) in \(PinpointTheme.clock(model.session.durationSeconds))")
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(PinpointTheme.inkSecondary)
                     .help(PinpointTheme.byteCount(model.totalBytes))
@@ -463,6 +500,16 @@ private struct PinRail: View {
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(spacing: 0) {
+                        WalkthroughRow(
+                            hasVideo: model.session.videoPath != nil,
+                            isSelected: model.selectedPinID == nil,
+                            issue: model.session.walkthroughIssueIdentifier
+                        ) {
+                            model.selectedPinID = nil
+                            isFocused = true
+                        }
+                        .id(Self.walkthroughID)
+                        RowDivider()
                         ForEach(model.session.pins) { pin in
                             PinRow(
                                 pin: pin,
@@ -485,10 +532,48 @@ private struct PinRail: View {
                 .focused($isFocused)
                 .onMoveCommand { direction in
                     model.moveSelection(by: direction == .up ? -1 : direction == .down ? 1 : 0)
-                    if let id = model.selectedPinID { scroll.scrollTo(id) }
+                    if let id = model.selectedPinID { scroll.scrollTo(id) } else { scroll.scrollTo(Self.walkthroughID) }
                 }
                 .onDeleteCommand { model.selectedPin.map(onDelete) }
             }
+        }
+    }
+}
+
+/// The session itself, above its highlights.
+private struct WalkthroughRow: View {
+    let hasVideo: Bool
+    let isSelected: Bool
+    let issue: String?
+    let onSelect: () -> Void
+
+    var body: some View {
+        HoverReader { isHovered in
+            Button(action: onSelect) {
+                HStack(spacing: 12) {
+                    // Lines the icon up with the thumbnails below, which have a checkbox.
+                    Toggle("", isOn: .constant(true)).toggleStyle(.checkbox).labelsHidden().hidden()
+                    Image(systemName: hasVideo ? "play.fill" : "waveform")
+                        .font(.system(size: 12))
+                        .foregroundStyle(PinpointTheme.inkSecondary)
+                        .frame(width: 56, height: 40)
+                        .background(PinpointTheme.mat, in: .rect(cornerRadius: 6, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Walkthrough").font(.system(size: 12.5, weight: .medium))
+                        if let issue {
+                            Text(issue).font(.system(size: 11)).foregroundStyle(PinpointTheme.inkSecondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(isSelected ? PinpointTheme.selection : isHovered ? PinpointTheme.hover : .clear)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Walkthrough")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
         }
     }
 }
@@ -551,32 +636,25 @@ private struct PinHeader: View {
     @State private var didCopy = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            Text("Pin \(pin.index) in \(pin.appName)")
-                .font(.system(size: 12))
-                .foregroundStyle(PinpointTheme.inkSecondary)
-                .lineLimit(1)
-                .help(pin.createdAt.formatted(date: .abbreviated, time: .standard))
-            Spacer(minLength: 12)
+        DetailHeader(
+            title: "Highlight \(pin.index) in \(pin.appName)",
+            help: pin.createdAt.formatted(date: .abbreviated, time: .standard)
+        ) {
             Button(action: copy) {
                 // Both labels take up the space, so the button keeps its width.
                 ZStack {
-                    label("Copy Pin").opacity(didCopy ? 0 : 1)
-                    label("Copied").opacity(didCopy ? 1 : 0)
+                    HeaderLabel("Copy Highlight").opacity(didCopy ? 0 : 1)
+                    HeaderLabel("Copied").opacity(didCopy ? 1 : 0)
                 }
             }
             .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
-            .accessibilityLabel(didCopy ? "Copied" : "Copy Pin")
-            .help("Copy only this pin")
-            Button(action: onOpenFolder) { label("Open Folder") }
-                .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
-            Button(action: onDelete) { label("Delete") }
+            .accessibilityLabel(didCopy ? "Copied" : "Copy Highlight")
+            .help("Copy only this highlight")
+            OpenFolderButton(action: onOpenFolder)
+            Button(action: onDelete) { HeaderLabel("Delete") }
                 .buttonStyle(TactileButtonStyle(.destructive, fontSize: 12))
-                .help("Delete this pin")
+                .help("Delete this highlight")
         }
-        .padding(.leading, 24)
-        .padding(.trailing, 14)
-        .frame(height: 32)
     }
 
     private func copy() {
@@ -587,10 +665,44 @@ private struct PinHeader: View {
             didCopy = false
         }
     }
+}
 
-    private func label(_ title: String) -> some View {
-        Text(title).padding(.horizontal, 10).frame(height: 28)
+private struct DetailHeader<Buttons: View>: View {
+    let title: String
+    let help: String
+    @ViewBuilder let buttons: Buttons
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(PinpointTheme.inkSecondary)
+                .lineLimit(1)
+                .help(help)
+            Spacer(minLength: 12)
+            buttons
+        }
+        .padding(.leading, 24)
+        .padding(.trailing, 14)
+        .frame(height: 32)
     }
+}
+
+private struct OpenFolderButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) { HeaderLabel("Open Folder") }
+            .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+    }
+}
+
+private struct HeaderLabel: View {
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View { Text(text).padding(.horizontal, 10).frame(height: 28) }
 }
 
 private struct PinDetail: View {
@@ -686,7 +798,7 @@ private struct PinDetail: View {
     private func rawVoice(_ transcript: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                FieldLabel("Raw voice, exported with this pin")
+                FieldLabel("Raw voice, exported with this highlight")
                 Spacer(minLength: 8)
                 Button { model.removeRawVoice(pin.id) } label: {
                     Text("Remove").padding(.horizontal, 10).frame(height: 24)
@@ -884,7 +996,7 @@ private struct CapturedContext: View {
             }
             if !pin.reproSteps.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
-                    FieldLabel("Steps before this pin").padding(.bottom, 8)
+                    FieldLabel("Steps before this highlight").padding(.bottom, 8)
                     ForEach(pin.reproSteps) { step in
                         row(step.timestamp.formatted(.dateTime.hour().minute().second())) {
                             Text(step.summary).textSelection(.enabled)
@@ -911,10 +1023,10 @@ private struct CapturedContext: View {
                 content()
                 Spacer(minLength: 0)
                 if let onRemove {
-                    Button("Remove from this pin", systemImage: "xmark", action: onRemove)
+                    Button("Remove from this highlight", systemImage: "xmark", action: onRemove)
                         .labelStyle(.iconOnly)
                         .buttonStyle(IconButtonStyle(size: 22))
-                        .help("Remove from this pin")
+                        .help("Remove from this highlight")
                 }
             }
             .font(.system(size: 12.5))
@@ -999,8 +1111,8 @@ private struct DiskImage: View {
 
 private struct ReviewActionBar: View {
     @ObservedObject var model: SessionReviewModel
-    /// How many pins were just copied. Kept apart from the selection, which may change while this shows.
-    @State private var copiedCount: Int?
+    /// What was just copied. Kept apart from the selection, which may change while this shows.
+    @State private var copied: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1017,11 +1129,15 @@ private struct ReviewActionBar: View {
                 .scrollIndicators(.never)
             }
             HStack(spacing: 8) {
-                Toggle("Group into one issue", isOn: $model.groupIssues)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 12.5))
-                    .disabled(model.isShipping)
-                    .help("Ship every selected pin as a single Linear issue")
+                if model.selectedCount > 0 {
+                    Toggle("Group into one issue", isOn: $model.groupIssues)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12.5))
+                        .disabled(model.isShipping)
+                        .help(model.session.exportsWalkthrough
+                            ? "Ship the walkthrough, its recording and every highlight as a single Linear issue"
+                            : "Ship the checked highlights as a single Linear issue")
+                }
                 Spacer(minLength: 12)
                 shipButton
                 copyButton
@@ -1048,32 +1164,32 @@ private struct ReviewActionBar: View {
             .frame(height: 34)
         }
         .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
-        .disabled(model.isShipping || count == 0)
+        .disabled(model.isShipping || !model.canShip)
         .fixedSize()
-        .help(count == 0 ? "Every selected pin already has an issue, or none is selected" : "Create Linear issues")
+        .help(model.canShip ? "Create Linear issues" : "Everything here already has an issue")
     }
 
     private var copyButton: some View {
         Button {
             Task {
-                let count = model.selectedCount
+                let subject = model.copySubject
                 guard await model.copyBrief() else { return }
-                copiedCount = count
+                copied = "Copied \(subject)"
                 try? await Task.sleep(for: .seconds(2))
-                copiedCount = nil
+                copied = nil
             }
         } label: {
             // Both labels take up the space, so the button keeps its width.
             ZStack {
                 HStack(spacing: 8) {
-                    Text(model.copyLabel).monospacedDigit()
+                    Text("Copy \(model.copySubject)").monospacedDigit()
                     ShortcutBadge("⌘⇧C", fontSize: 11, opacity: 0.6)
                 }
-                .opacity(copiedCount == nil ? 1 : 0)
-                if let copiedCount {
+                .opacity(copied == nil ? 1 : 0)
+                if let copied {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
-                        Text(SessionReviewModel.copiedLabel(copiedCount)).monospacedDigit()
+                        Text(copied).monospacedDigit()
                     }
                 }
             }
@@ -1083,8 +1199,10 @@ private struct ReviewActionBar: View {
         .buttonStyle(TactileButtonStyle(.strong, fontSize: 13))
         .fixedSize()
         .keyboardShortcut("c", modifiers: [.command, .shift])
-        .disabled(model.selectedCount == 0)
-        .accessibilityLabel(copiedCount.map(SessionReviewModel.copiedLabel) ?? model.copyLabel)
-        .help("Copy every checked pin for your AI agent")
+        .disabled(!model.canCopy)
+        .accessibilityLabel(copied ?? "Copy \(model.copySubject)")
+        .help(model.session.exportsWalkthrough
+            ? "Copy the whole session for your AI agent"
+            : "Copy only the checked highlights for your AI agent")
     }
 }

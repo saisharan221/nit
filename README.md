@@ -26,9 +26,11 @@ Needs **macOS 14+ on Apple silicon** and Apple's free command line tools (`xcode
 
 ## How it works
 
-1. **Start** · `⌘⇧R` · Use your app as usual. A small pill floats at the bottom of the screen.
-2. **Talk and highlight** · `⌘⇧P` · The screen freezes. Drag boxes and say what's wrong; your words become the note.
-3. **Review and ship** · `⌘⇧E` · Copy your pins, hand them to an AI agent, or send them to Linear.
+1. **Start** · `⌘⇧R` · Use your app and think out loud. Everything you say is transcribed on your Mac, and the screen is recorded.
+2. **Sketch** · `⌘⇧P` · The screen freezes. Circle it, box it or point an arrow at it, press `Return`, and you're back in your app. There is nothing to type.
+3. **Review and ship** · `⌘⇧E` · Get the whole walkthrough as one timeline. Copy it, hand it to an AI agent, or send it to Linear.
+
+While the screen is frozen, `1` sketches, `2` draws boxes, `3` draws arrows, `⌘Z` undoes and `Esc` cancels. You don't have to pin anything: talking through a session is enough.
 
 <p align="center">
   <img src="docs/images/live-capture.png" alt="A frozen screen with highlight boxes #1 and #2 and a note filling in from dictation. Below it, the floating pill with Voice, Pin and End">
@@ -36,7 +38,7 @@ Needs **macOS 14+ on Apple silicon** and Apple's free command line tools (`xcode
 
 macOS asks for Screen Recording, which Pinpoint needs, and Accessibility, which adds the buttons you clicked to the repro steps. Every shortcut can be changed in Settings.
 
-## Let your AI agent read your pins
+## Let your AI agent read your sessions
 
 <p align="center">
   <img src="docs/badges/claude-desktop.svg" height="32" alt="Claude Desktop">
@@ -57,8 +59,8 @@ Click **Connect** in **Settings → AI Apps**, then ask: *"Fix the bugs in my la
 ## Ship structured tickets to Linear
 
 - **Everything needed to fix it:** uploaded screenshots, page URL and repro steps. Add the [Web Bridge](#more) for the React component, console errors and failed API calls.
-- **Your choice of shape:** one issue per pin, or the whole session grouped into one.
-- **No duplicates:** shipping again skips pins that already have an issue, and retrying after a failure picks up where it stopped.
+- **Your choice of shape:** one issue per highlight, or the whole walkthrough as one, with its timeline and screen recording (up to 45 MB).
+- **No duplicates:** shipping again skips highlights that already have an issue, and retrying after a failure picks up where it stopped.
 
 Add your key once in **Settings → Linear**. It stays in your Keychain.
 
@@ -112,11 +114,12 @@ pinpoint --show <id>   # one session as Markdown
 
 <br>
 
-- **Small:** about 12 MB, native Swift. A 10-minute session is about 1–3 MB.
+- **Small:** about 12 MB, native Swift. A 10-minute session is about 1–3 MB, plus about 4 MB a minute of video. Turn video off in **Settings → Voice & Capture**.
 - **Offline dictation:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs on the Apple Neural Engine. The model downloads once, about 218 MB.
 - **Local:** there is no backend. Sessions stay in `~/.pinpoint/sessions/` until you copy, connect or ship them.
 - **Secrets:** recognized tokens and keys are removed from URLs and text before saving. Keystrokes are never recorded.
-- **Screenshots aren't redacted:** whatever is visible when you pin is in the image, so check it before you share.
+- **Screenshots and video aren't redacted:** whatever is on screen is in them, so check before you share. Video has no sound, leaves Pinpoint itself out, and pauses while you type a password.
+- **Leave something out:** uncheck a highlight and only the checked ones are exported, without the timeline or video. Any line of the transcript can be edited or removed.
 
 </details>
 

@@ -150,7 +150,7 @@ private final class SlowVoice: VoiceTranscribing {
 
     var isWaiting: Bool { gate != nil }
 
-    func start() async throws -> UUID {
+    func start(continuous: Bool) async throws -> UUID {
         await withCheckedContinuation { gate = $0 }
         let token = UUID()
         current = token
@@ -168,11 +168,6 @@ private final class SlowVoice: VoiceTranscribing {
         current = nil
         isRecording = false
     }
-
-    func finishPendingSpeech() async {}
-    func recentTranscript(within seconds: TimeInterval) -> String { transcript }
-    func clearTranscript() { transcript = "" }
-    func discardTranscript() { transcript = "" }
 }
 
 @MainActor
@@ -181,44 +176,19 @@ private func waitUntil(_ condition: () -> Bool) async {
 }
 
 @MainActor
-@Suite struct TypingTakesOverTests {
-    @Test func typingWhileTheMicrophoneStartsStopsTheLateStart() async throws {
+@Suite struct LateMicrophoneTests {
+    @Test func closingWhileTheMicrophoneStartsStopsTheLateStart() async throws {
         let voice = SlowVoice()
         let listening = OverlayVoiceSession(voice: voice, microphoneAllowed: { true }, willPrompt: { false })
         let start = Task { try await listening.listen() }
         await waitUntil { voice.isWaiting }
         #expect(listening.isStarting)
-        listening.stopOwn()
-        #expect(!listening.isStarting)
+        listening.end()
         voice.open()
-        _ = try await start.value
+        try await start.value
+        #expect(!listening.isStarting)
         #expect(!voice.isRecording)
         #expect(listening.token == nil)
-    }
-
-    @Test func composerIgnoresAStartItHasMovedPast() {
-        var speech = ComposerSpeech()
-        let first = speech.beginDictation(after: "")
-        #expect(speech.isCurrent(first))
-        let mustStop = speech.edited(from: "", to: "T")
-        #expect(mustStop)
-        #expect(!speech.isCurrent(first))
-        let second = speech.beginDictation(after: "T")
-        #expect(speech.isCurrent(second) && !speech.isCurrent(first))
-    }
-
-    /// Words the user deleted can't come back through the raw transcript, even if dictation then fails to restart.
-    @Test func editingAfterAFailedRestartDropsTheRawVoice() {
-        var speech = ComposerSpeech(listening: true, transcript: "The secret modal is broken")
-        let kept = speech.voiceFields(for: "The secret modal is broken")
-        #expect(kept.rawTranscript == "The secret modal is broken")
-        _ = speech.beginDictation(after: "The secret modal is broken")
-        speech.dictationFailed()
-        let mustStop = speech.edited(from: "The secret modal is broken", to: "The modal is broken")
-        #expect(!mustStop)
-        let edited = speech.voiceFields(for: "The modal is broken")
-        #expect(edited.isDictated)
-        #expect(edited.rawTranscript == nil)
     }
 }
 

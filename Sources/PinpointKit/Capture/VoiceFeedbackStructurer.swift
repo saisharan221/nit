@@ -17,16 +17,6 @@ public enum VoiceFeedbackStructurer {
         return VoiceFeedback(title: title(from: note), note: note, rawVoiceTranscript: transcript)
     }
 
-    /// Whether `note` still holds some of `transcript`. False once the user has replaced dictation with their own words,
-    /// so speech they threw away isn't exported.
-    public static func isSpoken(_ note: String, in transcript: String) -> Bool {
-        let (noteWords, spoken) = (words(note), words(transcript))
-        let run = min(3, spoken.count)
-        guard run > 0, noteWords.count >= run else { return false }
-        let phrases = Set((0...spoken.count - run).map { spoken[$0..<$0 + run].joined(separator: " ") })
-        return (0...noteWords.count - run).contains { phrases.contains(noteWords[$0..<$0 + run].joined(separator: " ")) }
-    }
-
     /// Whether both say the same once fillers, lead-ins, case and punctuation are ignored.
     static func saysTheSame(_ transcript: String, as note: String) -> Bool {
         meaningfulWords(transcript) == meaningfulWords(note)
@@ -108,5 +98,42 @@ public enum VoiceFeedbackStructurer {
 
     private static func replacing(_ pattern: String, in text: String, with replacement: String) -> String {
         text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+    }
+}
+
+/// What was said around a pin, split where the screen froze.
+struct PinNarration: Equatable {
+    private let before: String
+    private let during: String
+
+    /// - Parameter before: Cut from a longer narration, so it usually starts mid-sentence.
+    init(before: String, during: String) {
+        let startsMidSentence = before.first?.isLowercase == true
+        let whole = startsMidSentence ? Self.sentences(in: before).dropFirst().joined(separator: " ") : before
+        self.before = whole.isEmpty && during.isEmpty ? before : whole
+        self.during = during
+    }
+
+    var text: String { Self.join(before, during) }
+
+    /// The sentence being said as the screen froze, or the next one: people name an issue right as they point at it.
+    var titleSource: String {
+        let isBetweenSentences = before.last.map { ".!?".contains($0) } ?? true
+        if isBetweenSentences, !during.isEmpty { return during }
+        return Self.join(Self.sentences(in: before).last ?? "", during)
+    }
+
+    private static func sentences(in text: String) -> [String] {
+        var sentences: [String] = []
+        var rest = text[...]
+        while let end = rest.range(of: #"[.!?]\s+"#, options: .regularExpression) {
+            sentences.append(rest[..<end.upperBound].trimmingCharacters(in: .whitespaces))
+            rest = rest[end.upperBound...]
+        }
+        return sentences + (rest.isEmpty ? [] : [String(rest)])
+    }
+
+    private static func join(_ parts: String...) -> String {
+        parts.filter { !$0.isEmpty }.joined(separator: " ")
     }
 }

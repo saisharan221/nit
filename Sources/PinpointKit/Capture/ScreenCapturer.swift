@@ -72,24 +72,11 @@ public struct ScreenCapturer: ScreenCapturing {
         preferredDisplay: CGDirectDisplayID? = nil
     ) async throws -> FreezeFrame {
         guard CGPreflightScreenCaptureAccess() else { throw PinpointError.permissionDenied(.screenRecording) }
-        let pointerID = await MainActor.run { Self.activeScreen()?.displayID }
-        let activeID = preferredDisplay ?? pointerID ?? CGMainDisplayID()
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first(where: { $0.displayID == activeID })
-                ?? content.displays.first(where: { $0.displayID == pointerID })
-                ?? content.displays.first(where: { $0.displayID == CGMainDisplayID() })
-                ?? content.displays.first
-            else { throw PinpointError.captureFailed("No display is available.") }
-
-            let ownPID = NSRunningApplication.current.processIdentifier
-            let filter = SCContentFilter(
-                display: display,
-                excludingApplications: content.applications.filter { $0.processID == ownPID },
-                exceptingWindows: []
-            )
-            let scale = CGFloat(filter.pointPixelScale)
-            let native = CGSize(width: filter.contentRect.width * scale, height: filter.contentRect.height * scale)
+            let display = try await Self.display(in: content, preferring: preferredDisplay)
+            let filter = Self.filter(for: display, excluding: Self.ownApplications(in: content))
+            let native = Self.nativeSize(of: filter)
             let size = Self.scaledSize(native, maxWidth: maxWidth)
 
             let configuration = SCStreamConfiguration()
@@ -109,32 +96,82 @@ public struct ScreenCapturer: ScreenCapturing {
         }
     }
 
+    /// The active display for a whole session, and its size in pixels. Pinpoint must already have a window, since only
+    /// then can everything it shows later be left out.
+    static func recordingFilter() async throws -> (filter: SCContentFilter, native: CGSize) {
+        guard CGPreflightScreenCaptureAccess() else { throw PinpointError.permissionDenied(.screenRecording) }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let own = ownApplications(in: content)
+        guard !own.isEmpty else { throw PinpointError.captureFailed("Pinpoint couldn't leave itself out of the recording.") }
+        let filter = filter(for: try await display(in: content, preferring: nil), excluding: own)
+        return (filter, nativeSize(of: filter))
+    }
+
+    /// The preferred display, else the one under the pointer, else the main one.
+    private static func display(
+        in content: SCShareableContent,
+        preferring preferredDisplay: CGDirectDisplayID?
+    ) async throws -> SCDisplay {
+        let pointerID = await MainActor.run { activeScreen()?.displayID }
+        for id in [preferredDisplay, pointerID, CGMainDisplayID()].compactMap(\.self) {
+            if let display = content.displays.first(where: { $0.displayID == id }) { return display }
+        }
+        guard let display = content.displays.first else { throw PinpointError.captureFailed("No display is available.") }
+        return display
+    }
+
+    private static func ownApplications(in content: SCShareableContent) -> [SCRunningApplication] {
+        let ownPID = NSRunningApplication.current.processIdentifier
+        return content.applications.filter { $0.processID == ownPID }
+    }
+
+    private static func filter(for display: SCDisplay, excluding applications: [SCRunningApplication]) -> SCContentFilter {
+        SCContentFilter(display: display, excludingApplications: applications, exceptingWindows: [])
+    }
+
+    private static func nativeSize(of filter: SCContentFilter) -> CGSize {
+        let scale = CGFloat(filter.pointPixelScale)
+        return CGSize(width: filter.contentRect.width * scale, height: filter.contentRect.height * scale)
+    }
+
     // MARK: Rendering
 
     public func renderPinAssets(
         from image: CGImage,
-        selectionRects: [NormalizedRect]
+        selectionRects: [NormalizedRect],
+        sketchStrokes: [SketchStroke],
+        arrows: [ArrowAnnotation]
     ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
         let size = CGSize(width: image.width, height: image.height)
         let usable = selectionRects.filter { Self.pixelRect(for: $0, in: size) != nil }
+        let strokes = sketchStrokes.filter { !$0.points.isEmpty }
         // Each bitmap is encoded and released before the next is made.
         let annotated = try autoreleasepool {
-            try Self.encode(Self.annotatedImage(from: image, selectionRects: usable), as: .png)
+            try Self.encode(
+                Self.annotatedImage(from: image, selectionRects: usable, sketchStrokes: strokes, arrows: arrows),
+                as: .png
+            )
         }
         let cropped = try autoreleasepool {
-            try Self.cropSelection(for: usable)
+            try Self.cropSelection(for: usable + Self.drawnAreas(strokes: strokes, arrows: arrows, in: size))
                 .flatMap { Self.croppedImage(from: image, selectionRect: $0) }
                 .map { try Self.encode($0, as: .png) }
         }
         return (annotated, cropped)
     }
 
-    private static let coral = CGColor(srgbRed: 1, green: 59 / 255, blue: 48 / 255, alpha: 1)
+    /// Every mark's colour, `#FF5A47`.
+    private static let ember = CGColor(srgbRed: 1, green: 90 / 255, blue: 71 / 255, alpha: 1)
     private static let white = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
 
-    /// Dims everything outside the selections and outlines each in coral with its number. Same pixel size as `image`,
-    /// which is returned untouched when there is no usable selection.
-    static func annotatedImage(from image: CGImage, selectionRects: [NormalizedRect]) throws -> CGImage {
+    /// Dims everything outside the selections and outlines each in ember with its number, then draws the sketch and the
+    /// arrows on top. Same pixel size as `image`, which is returned untouched when there is nothing to draw.
+    static func annotatedImage(
+        from image: CGImage,
+        selectionRects: [NormalizedRect],
+        sketchStrokes: [SketchStroke] = [],
+        arrows: [ArrowAnnotation] = []
+    ) throws -> CGImage {
         let size = CGSize(width: image.width, height: image.height)
         let bounds = CGRect(origin: .zero, size: size)
         let lineWidth = borderWidth(forImageWidth: image.width)
@@ -145,7 +182,7 @@ public struct ScreenCapturer: ScreenCapturing {
         let borders = selectionRects.compactMap { pixelRect(for: $0, in: size) }.map {
             $0.insetBy(dx: -lineWidth / 2, dy: -lineWidth / 2).intersection(bounds.insetBy(dx: inset, dy: inset))
         }.filter { !$0.isEmpty }
-        guard !borders.isEmpty else { return image }
+        guard !borders.isEmpty || !sketchStrokes.isEmpty || !arrows.isEmpty else { return image }
         guard let context = CGContext(
             data: nil,
             width: image.width,
@@ -156,8 +193,18 @@ public struct ScreenCapturer: ScreenCapturing {
             bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { throw PinpointError.captureFailed("Not enough memory to annotate the screenshot.") }
         context.draw(image, in: bounds)
+        if !borders.isEmpty { drawBoxes(borders, lineWidth: lineWidth, in: context, bounds: bounds) }
+        draw(sketchStrokes, arrows, lineWidth: penWidth(forImageWidth: image.width), in: context, size: size)
+        drawCallouts(for: borders.map { $0.insetBy(dx: -lineWidth / 2, dy: -lineWidth / 2) }, in: context, size: size)
 
-        let outlines = borders.map { roundedPath(flipped($0, imageHeight: size.height), radius: lineWidth * 1.5) }
+        guard let result = context.makeImage() else {
+            throw PinpointError.captureFailed("Couldn't render the annotated screenshot.")
+        }
+        return result
+    }
+
+    private static func drawBoxes(_ borders: [CGRect], lineWidth: CGFloat, in context: CGContext, bounds: CGRect) {
+        let outlines = borders.map { roundedPath(flipped($0, imageHeight: bounds.height), radius: lineWidth * 1.5) }
         // Merged first, because overlapping boxes would cancel out under the even-odd rule.
         let highlighted = outlines.dropFirst().reduce(outlines[0]) { $0.union($1) }
 
@@ -174,22 +221,55 @@ public struct ScreenCapturer: ScreenCapturing {
         context.setShadow(offset: .zero, blur: lineWidth * 1.5, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.24))
         context.addPath(highlighted)
         context.setStrokeColor(white.copy(alpha: 0.78)!)
-        context.setLineWidth(lineWidth + hairline * 2)
+        context.setLineWidth(lineWidth * 1.5)
         context.strokePath()
         context.restoreGState()
 
-        context.setStrokeColor(coral)
+        context.setStrokeColor(ember)
         context.setLineWidth(lineWidth)
         for outline in outlines {
             context.addPath(outline)
             context.strokePath()
         }
-        drawCallouts(for: borders.map { $0.insetBy(dx: -lineWidth / 2, dy: -lineWidth / 2) }, in: context, size: size)
+    }
 
-        guard let result = context.makeImage() else {
-            throw PinpointError.captureFailed("Couldn't render the annotated screenshot.")
+    /// Ember on a soft dark halo, so a line reads on light and dark screens alike.
+    private static func draw(
+        _ strokes: [SketchStroke],
+        _ arrows: [ArrowAnnotation],
+        lineWidth: CGFloat,
+        in context: CGContext,
+        size: CGSize
+    ) {
+        // Drawn upside down in top-left coordinates, the ones annotations use.
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.translateBy(x: 0, y: size.height)
+        context.scaleBy(x: 1, y: -1)
+        context.setShadow(offset: .zero, blur: lineWidth * 1.5, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.5))
+        context.setStrokeColor(ember)
+        context.setFillColor(ember)
+        context.setLineWidth(lineWidth)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        for stroke in strokes {
+            context.addPath(AnnotationPath.sketch(through: stroke.points.map { $0.point(in: size) }))
+            context.strokePath()
         }
-        return result
+        for arrow in arrows {
+            // One layer, so the head's halo doesn't darken the end of its own line.
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            let (shaft, head) = AnnotationPath.arrow(
+                from: arrow.start.point(in: size),
+                to: arrow.end.point(in: size),
+                lineWidth: lineWidth
+            )
+            context.addPath(shaft)
+            context.strokePath()
+            context.addPath(head)
+            context.fillPath()
+            context.endTransparencyLayer()
+        }
     }
 
     /// `#1`, `#2`, … Sized to stay legible after agents get the image downscaled to 1280px.
@@ -211,7 +291,7 @@ public struct ScreenCapturer: ScreenCapturing {
             context.saveGState()
             context.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.28))
             context.addPath(path)
-            context.setFillColor(coral)
+            context.setFillColor(ember)
             context.fillPath()
             context.restoreGState()
 
@@ -226,7 +306,23 @@ public struct ScreenCapturer: ScreenCapturing {
         }
     }
 
-    /// What to crop to: the area around every box, or the first box when they are spread over most of the screen.
+    /// What each stroke and arrow covers, with room around it: a line is thin, and what an arrow points at lies just
+    /// past its head.
+    private static func drawnAreas(strokes: [SketchStroke], arrows: [ArrowAnnotation], in size: CGSize) -> [NormalizedRect] {
+        let room = penWidth(forImageWidth: Int(size.width)) * 4
+        let target = max(room, size.width * 0.03)
+        let sketched = strokes.map { stroke in
+            AnnotationPath.bounds(of: stroke.points.map { $0.point(in: size) }).insetBy(dx: -room, dy: -room)
+        }
+        let pointed = arrows.map { arrow in
+            let (start, end) = (arrow.start.point(in: size), arrow.end.point(in: size))
+            return AnnotationPath.bounds(of: [start, end]).insetBy(dx: -room, dy: -room)
+                .union(AnnotationPath.bounds(of: [end]).insetBy(dx: -target, dy: -target))
+        }
+        return (sketched + pointed).compactMap { NormalizedRect($0, in: size) }
+    }
+
+    /// What to crop to: the area around every annotation, or the first one when they are spread over most of the screen.
     static func cropSelection(for selections: [NormalizedRect]) -> NormalizedRect? {
         guard let first = selections.first else { return nil }
         let unit = CGSize(width: 1, height: 1)
@@ -265,6 +361,9 @@ public struct ScreenCapturer: ScreenCapturing {
         width >= 4800 ? 5 : 4
     }
 
+    /// 3pt on a 2x Retina display.
+    static func penWidth(forImageWidth width: Int) -> CGFloat { borderWidth(forImageWidth: width) * 1.5 }
+
     private static func roundedPath(_ rect: CGRect, radius: CGFloat) -> CGPath {
         let radius = min(radius, rect.width / 2, rect.height / 2)
         return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
@@ -299,6 +398,50 @@ public struct ScreenCapturer: ScreenCapturing {
             throw PinpointError.captureFailed("Couldn't encode the screenshot.")
         }
         return data as Data
+    }
+}
+
+/// Pen and arrow geometry, shared by the live overlay and the exported PNG.
+enum AnnotationPath {
+    /// A smooth curve through a freehand stroke: each point bends a quadratic Bézier that joins the next one halfway.
+    static func sketch(through points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first, let last = points.last else { return path }
+        path.move(to: first)
+        for (point, next) in zip(points, points.dropFirst()).dropFirst() {
+            path.addQuadCurve(to: CGPoint(x: (point.x + next.x) / 2, y: (point.y + next.y) / 2), control: point)
+        }
+        // Also what makes a single tap a dot.
+        path.addLine(to: last)
+        return path
+    }
+
+    /// A line to stroke and a sharp head to fill, whose tip is exactly at `end`.
+    static func arrow(from start: CGPoint, to end: CGPoint, lineWidth: CGFloat) -> (shaft: CGPath, head: CGPath) {
+        let (dx, dy) = (end.x - start.x, end.y - start.y)
+        let length = max(hypot(dx, dy), 0.001)
+        let (ux, uy) = (dx / length, dy / length)
+        let headLength = min(lineWidth * 5, length)
+        let halfWidth = headLength * 0.48
+        let base = CGPoint(x: end.x - ux * headLength, y: end.y - uy * headLength)
+
+        let shaft = CGMutablePath()
+        shaft.move(to: start)
+        // Slightly into the head, so no gap shows between them.
+        shaft.addLine(to: CGPoint(x: base.x + ux * headLength * 0.2, y: base.y + uy * headLength * 0.2))
+        let head = CGMutablePath()
+        head.move(to: end)
+        head.addLine(to: CGPoint(x: base.x - uy * halfWidth, y: base.y + ux * halfWidth))
+        head.addLine(to: CGPoint(x: base.x + uy * halfWidth, y: base.y - ux * halfWidth))
+        head.closeSubpath()
+        return (shaft, head)
+    }
+
+    static func bounds(of points: [CGPoint]) -> CGRect {
+        guard let first = points.first else { return .null }
+        return points.dropFirst().reduce(CGRect(origin: first, size: .zero)) { rect, point in
+            rect.union(CGRect(origin: point, size: .zero))
+        }
     }
 }
 

@@ -1,11 +1,11 @@
 import AppKit
 import AVFoundation
+import Carbon.HIToolbox
 import Speech
 import SwiftUI
 
-/// The frozen-screen overlay: drag a box or click for the full screen, then describe the issue. Dragging again while
-/// describing adds more numbered boxes. It can start listening the moment it opens, and drawing boxes never
-/// interrupts dictation.
+/// The frozen-screen overlay: draw on what you see, keep talking, and press Return. No form, no window to come back
+/// from; the app under test never loses focus.
 ///
 /// Holds the only UI reference to the freeze-frame and drops it on every dismissal. If you need the image to render
 /// pin assets after `onSubmit`, keep your own reference and release it when done.
@@ -14,10 +14,14 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
     private let voice: Voice
     private var panel: OverlayPanel?
     private var frame: FrozenFrame?
+    private var canvas: AnnotationCanvas?
+    private var onSubmit: ((PinDraft) -> Void)?
     private var onCancel: (() -> Void)?
     /// The dictation this overlay started. Only that one is stopped on dismissal, never live narration or a newer
     /// recording.
     private var listening: OverlayVoiceSession<Voice>?
+    /// The next overlay starts with the tool last used here. An arrow is a one-off, so it isn't remembered.
+    private var lastTool = AnnotationTool.sketch
 
     public init(voice: Voice) {
         self.voice = voice
@@ -28,27 +32,24 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
     /// Covers `screen` with `image`, which should be a capture of that same screen. Replaces any overlay already up,
     /// cancelling it. Exactly one of the callbacks fires, after the overlay is gone.
     /// - Parameters:
-    ///   - initialVoiceText: Narration from just before the pin. It starts the note, and if `voice` is still
-    ///     recording, what is said next continues it.
-    ///   - listensImmediately: Starts dictation now, unless the microphone was refused, so the note fills in while
-    ///     the user drags.
+    ///   - listensImmediately: Starts dictation now, unless something is recording or the microphone was refused.
+    ///   - onSubmit: Receives what was drawn, without a note; the host knows what was said.
     public func present(
         image: CGImage,
         on screen: NSScreen,
-        initialVoiceText: String = "",
         listensImmediately: Bool = false,
         onSubmit: @escaping (PinDraft) -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
         cancel()
+        self.onSubmit = onSubmit
         self.onCancel = onCancel
 
         let frame = FrozenFrame(image: image, scale: screen.backingScaleFactor)
-        let selection = SelectionModel(bounds: screen.frame.size)
+        let canvas = AnnotationCanvas(bounds: screen.frame.size, tool: lastTool)
         let panel = OverlayPanel(covering: screen)
         let listening = OverlayVoiceSession(voice: voice)
-        panel.onEscape = { [weak self] in self?.cancel() }
-        panel.onReturn = { [weak selection] in selection?.confirmFullScreen() ?? false }
+        panel.onKey = { [weak self] in self?.handle($0) }
         // The first dictation shows macOS permission prompts, which open below this panel's normal level and would be
         // invisible behind the frozen screen.
         listening.makeRoomForPrompt = { [weak panel] needsRoom in
@@ -59,20 +60,10 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
 
         let host = FirstMouseHostingView(rootView: PinOverlayView(
             frame: frame,
-            selection: selection,
+            canvas: canvas,
             voice: voice,
             listening: listening,
-            listensImmediately: listensImmediately,
-            initialVoiceText: initialVoiceText,
-            onSubmit: { [weak self, weak panel] draft in
-                // Saving waits a moment for the last words; Esc in that moment wins.
-                guard let self, let panel, self.panel === panel else { return }
-                var draft = draft
-                draft.selectionRects = selection.normalizedRects
-                dismiss()
-                onSubmit(draft)
-            },
-            onCancel: { [weak self] in self?.cancel() }
+            onDone: { [weak self] in self?.submit() }
         ))
         // A notched display would otherwise inset the frozen image and shift it against the real screen.
         host.safeAreaRegions = []
@@ -80,12 +71,22 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
         panel.contentView = host
 
         self.frame = frame
+        self.canvas = canvas
         self.panel = panel
         self.listening = listening
         panel.setFrame(screen.frame, display: true)
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
         if listensImmediately { listening.listenNow() }
+    }
+
+    /// Same as pressing Return: hands over what was drawn. No-op when nothing is presented.
+    public func submit() {
+        guard let canvas, let onSubmit else { return }
+        // A shortcut can come mid-drag; what is under the pen counts.
+        let draft = canvas.finishedDraft()
+        dismiss()
+        onSubmit(draft)
     }
 
     /// Same as pressing Esc. No-op when nothing is presented.
@@ -96,10 +97,22 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
         onCancel?()
     }
 
+    private func handle(_ key: OverlayKey) {
+        switch key {
+        case .cancel: cancel()
+        case .done: submit()
+        case .undo: canvas?.undo()
+        case .tool(let tool): canvas?.tool = tool
+        }
+    }
+
     private func dismiss() {
+        if let tool = canvas?.tool, tool != .arrow { lastTool = tool }
         listening?.end()
         listening = nil
+        onSubmit = nil
         onCancel = nil
+        canvas = nil
         frame?.image = nil
         frame = nil
         panel?.orderOut(nil)
@@ -109,18 +122,18 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
     }
 }
 
-/// The dictation one overlay owns, from the moment it opens or from its mic button, until it closes. Drawing boxes
-/// never touches it, and it never stops narration that was already running from the HUD.
+/// The microphone while the screen is frozen. Narration that was already running carries on underneath; without it, the
+/// overlay can listen for as long as it is open.
 @MainActor
 final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
     let voice: Voice
     /// Waiting for the microphone, e.g. on a permission prompt.
     @Published private(set) var isStarting = false
+    /// Names the recording that stops when the overlay closes. Nil for narration, which doesn't.
     private(set) var token: UUID?
     private var isEnded = false
-    /// Advanced by every start and by `stopOwn()`, so a start still waiting on the microphone or a permission prompt
-    /// knows it was overtaken and releases what it gets.
-    private var startGeneration = 0
+    /// Narration was muted here, so listening again resumes it.
+    private var mutedNarration = false
     /// Called with true before a permission prompt and false after it.
     var makeRoomForPrompt: (Bool) -> Void = { _ in }
     private let microphoneAllowed: () -> Bool
@@ -128,12 +141,12 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
 
     init(
         voice: Voice,
-        microphoneAllowed: @escaping () -> Bool = MicrophoneAccess.notRefused,
-        willPrompt: @escaping () -> Bool = MicrophoneAccess.promptPending
+        microphoneAllowed: (() -> Bool)? = nil,
+        willPrompt: (() -> Bool)? = nil
     ) {
         self.voice = voice
-        self.microphoneAllowed = microphoneAllowed
-        self.willPrompt = willPrompt
+        self.microphoneAllowed = microphoneAllowed ?? { MicrophoneAccess.notRefused() }
+        self.willPrompt = willPrompt ?? { MicrophoneAccess.promptPending(for: voice) }
     }
 
     /// Starts listening unless something already is or the microphone was refused. Failures land in
@@ -143,59 +156,49 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
         Task { try? await listen() }
     }
 
-    /// Owns the recording it starts. Narration already running is left to its owner.
-    @discardableResult
-    func listen() async throws -> UUID {
-        guard !voice.isRecording, !isEnded else { return token ?? UUID() }
+    func listen() async throws {
+        guard !voice.isRecording, !isStarting, !isEnded else { return }
         let prompting = willPrompt()
         if prompting { makeRoomForPrompt(true) }
-        startGeneration += 1
-        let generation = startGeneration
         isStarting = true
         defer {
-            if generation == startGeneration { isStarting = false }
+            isStarting = false
             if prompting, !isEnded { makeRoomForPrompt(false) }
         }
-        let token = try await voice.start()
-        // Closed, or typed over, while the microphone started: nobody is left to show or stop this recording.
-        guard !isEnded, generation == startGeneration else {
-            voice.stop(token: token)
-            return token
-        }
-        self.token = token
-        return token
+        let token = try await voice.start(continuous: mutedNarration)
+        guard !mutedNarration else { return }
+        // Closed while the microphone started: nobody is left to show or stop this recording.
+        if isEnded { voice.stop(token: token) } else { self.token = token }
     }
 
-    /// The mute pill: stops whatever is recording, or listens again.
+    /// The dock's microphone: mutes whatever is recording, or listens again.
     func toggle() {
-        if voice.isRecording { return voice.stop() }
-        Task { try? await listen() }
-    }
-
-    /// Typing took over the note, including while the microphone is still starting. Narration from the HUD carries on.
-    func stopOwn() {
-        startGeneration += 1
-        isStarting = false
-        if let token { voice.stop(token: token) }
-        token = nil
+        if voice.isRecording {
+            mutedNarration = voice.isContinuous
+            voice.stop()
+        } else {
+            Task { try? await listen() }
+        }
     }
 
     func end() {
         isEnded = true
-        stopOwn()
+        if let token { voice.stop(token: token) }
+        token = nil
     }
 }
 
+@MainActor
 enum MicrophoneAccess {
     static func notRefused() -> Bool {
         let status = AVCaptureDevice.authorizationStatus(for: .audio)
         return status != .denied && status != .restricted
     }
 
-    /// The first dictation may ask for the microphone and, until local Whisper is ready, Speech Recognition.
-    static func promptPending() -> Bool {
+    /// The first dictation asks for the microphone and, until local Whisper is ready, Speech Recognition.
+    static func promptPending(for voice: some VoiceTranscribing) -> Bool {
         AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
-            || SFSpeechRecognizer.authorizationStatus() == .notDetermined
+            || (voice.localModel?.runner == nil && SFSpeechRecognizer.authorizationStatus() == .notDetermined)
     }
 }
 
@@ -204,9 +207,7 @@ enum MicrophoneAccess {
 private final class OverlayPanel: NSPanel {
     static let coveringLevel = NSWindow.Level.screenSaver
 
-    var onEscape: (() -> Void)?
-    /// Returns whether the key was used.
-    var onReturn: (() -> Bool)?
+    var onKey: ((OverlayKey) -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -235,30 +236,47 @@ private final class OverlayPanel: NSPanel {
     /// The default pushes windows below the menu bar.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
-    /// Handled before the text fields, whose field editors use Esc for completions. A half-composed character still
-    /// gets its own Esc and Return.
+    /// There is nothing to type into, so every key is either a command or ignored without a beep.
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
-            switch event.keyCode {
-            case 53:
-                onEscape?()
-                return
-            case 36, 76:
-                if onReturn?() == true { return }
-            default: break
-            }
-        }
-        super.sendEvent(event)
+        guard event.type == .keyDown else { return super.sendEvent(event) }
+        guard !event.isARepeat, let key = OverlayKey(event) else { return }
+        onKey?(key)
+    }
+}
+
+/// What the keyboard does while the screen is frozen.
+enum OverlayKey: Equatable {
+    case cancel, done, undo
+    case tool(AnnotationTool)
+
+    init?(_ event: NSEvent) {
+        self.init(
+            keyCode: event.keyCode,
+            characters: event.charactersIgnoringModifiers ?? "",
+            modifiers: event.modifierFlags.intersection([.command, .option, .control])
+        )
     }
 
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        super.performKeyEquivalent(with: event) || EditingShortcuts.perform(event, in: self)
+    init?(keyCode: UInt16, characters: String, modifiers: NSEvent.ModifierFlags) {
+        let characters = characters.lowercased()
+        switch Int(keyCode) {
+        case kVK_Escape: self = .cancel
+        case kVK_Return, kVK_ANSI_KeypadEnter, kVK_Space: self = .done
+        default:
+            if modifiers == .command, characters == "z" {
+                self = .undo
+            } else if modifiers.isEmpty, let tool = AnnotationTool.allCases.first(where: { $0.keys.contains(characters) }) {
+                self = .tool(tool)
+            } else {
+                return nil
+            }
+        }
     }
 }
 
 // MARK: - State
 
-/// Separate from `SelectionModel` so dragging never re-evaluates the image, and clearable so the bitmap is freed even
+/// Separate from `AnnotationCanvas` so drawing never re-evaluates the image, and clearable so the bitmap is freed even
 /// if SwiftUI keeps the view graph around for a moment.
 @MainActor
 private final class FrozenFrame: ObservableObject {
@@ -273,285 +291,186 @@ private final class FrozenFrame: ObservableObject {
     var pixelSize: CGSize { image.map { CGSize(width: $0.width, height: $0.height) } ?? .zero }
 }
 
-@MainActor
-final class SelectionModel: ObservableObject {
-    /// Below this the gesture was a click, so it pins the full screen.
-    private static let minimumDrag: CGFloat = 6
-
-    let bounds: CGSize
-    /// Finished boxes in `#1`, `#2`, … order. Top-left origin, in points. Empty for full-screen pins.
-    @Published private(set) var rects: [CGRect] = []
-    /// The box being dragged.
-    @Published private(set) var draggedRect: CGRect?
-    @Published private(set) var isComposing = false
-    /// What the composer was opened beside. Fixed from then on, so adding or undoing boxes never moves it.
-    private(set) var anchorRect: CGRect?
-    private(set) var clickPoint: CGPoint
-    private var dragStart: CGPoint?
-
-    init(bounds: CGSize) {
-        self.bounds = bounds
-        clickPoint = CGPoint(x: bounds.width / 2, y: bounds.height / 3)
-    }
-
-    var allRects: [CGRect] { rects + [draggedRect].compactMap(\.self) }
-    var normalizedRects: [NormalizedRect] { rects.compactMap { NormalizedRect($0, in: bounds) } }
-
-    func began(at point: CGPoint) {
-        dragStart = point
-        draggedRect = nil
-    }
-
-    func moved(to point: CGPoint) {
-        guard let start = dragStart else { return }
-        let end = CGPoint(x: min(max(point.x, 0), bounds.width), y: min(max(point.y, 0), bounds.height))
-        let dragged = CGRect(x: start.x, y: start.y, width: end.x - start.x, height: end.y - start.y).standardized
-        guard draggedRect != nil || max(dragged.width, dragged.height) >= Self.minimumDrag else { return }
-        draggedRect = dragged.integral
-    }
-
-    func ended(at point: CGPoint) {
-        guard dragStart != nil else { return }
-        moved(to: point)
-        dragStart = nil
-        if let draggedRect, min(draggedRect.width, draggedRect.height) >= Self.minimumDrag { rects.append(draggedRect) }
-        draggedRect = nil
-        guard !isComposing else { return }
-        anchorRect = rects.first
-        clickPoint = point
-        isComposing = true
-    }
-
-    func undoLastBox() {
-        _ = rects.popLast()
-    }
-
-    func confirmFullScreen() -> Bool {
-        guard !isComposing, dragStart == nil else { return false }
-        isComposing = true
-        return true
-    }
-}
-
 // MARK: - Views
 
 private struct PinOverlayView<Voice: VoiceTranscribing>: View {
     let frame: FrozenFrame
-    @ObservedObject var selection: SelectionModel
+    @ObservedObject var canvas: AnnotationCanvas
     let voice: Voice
     let listening: OverlayVoiceSession<Voice>
-    let listensImmediately: Bool
-    let initialVoiceText: String
-    let onSubmit: (PinDraft) -> Void
-    let onCancel: () -> Void
+    let onDone: () -> Void
 
-    @State private var composerFrame: CGRect?
+    @State private var dockFrame: CGRect?
 
     var body: some View {
-        let boxes = selection.allRects
+        let marks = canvas.visibleMarks
+        let boxes = canvas.visibleBoxes
         ZStack(alignment: .topLeading) {
             FrozenImage(frame: frame)
-            Scrim(holes: boxes, bounds: selection.bounds, isFullScreenPin: isFullScreenPin)
-            SelectionSurface(model: selection, composerFrame: composerFrame)
+            Scrim(holes: boxes, bounds: canvas.bounds)
+            DrawingSurface(canvas: canvas, dockFrame: dockFrame)
             Group {
-                if !boxes.isEmpty {
-                    ForEach(boxes.indices, id: \.self) { Highlight(rect: boxes[$0]) }
-                    Callouts(boxes: boxes, bounds: selection.bounds)
-                    if let rect = selection.draggedRect { dimensions(of: rect) }
-                } else if isFullScreenPin {
-                    ZStack {
-                        Rectangle().strokeBorder(PinpointTheme.ember, lineWidth: 2)
-                        Rectangle().inset(by: 2).strokeBorder(.white.opacity(0.45), lineWidth: 0.75)
-                    }
-                } else {
-                    hint
-                }
+                ForEach(boxes.indices, id: \.self) { Highlight(rect: boxes[$0]) }
+                ForEach(marks.indices, id: \.self) { PenMark(mark: marks[$0]) }
+                Callouts(boxes: boxes, bounds: canvas.bounds)
             }
             .allowsHitTesting(false)
-            if selection.isComposing {
-                ComposerPlacement(selection: selection.anchorRect, clickPoint: selection.clickPoint) {
-                    PinComposerView(
-                        voice: voice,
-                        initialVoiceText: initialVoiceText,
-                        listensOnOpen: listensImmediately,
-                        boxCount: selection.rects.count,
-                        onUndoBox: selection.undoLastBox,
-                        startVoice: { [listening] in try await listening.listen() },
-                        stopVoice: { [listening] in listening.stopOwn() },
-                        onSubmit: onSubmit,
-                        onCancel: onCancel
-                    )
-                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { composerFrame = $0 }
-                }
-            } else {
-                VoiceCapsule(voice: voice, listening: listening, isAutoListening: listensImmediately)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, 64)
+            VStack(spacing: 10) {
+                if marks.isEmpty { hint }
+                AnnotationDock(canvas: canvas, voice: voice, listening: listening, onDone: onDone)
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { dockFrame = $0 }
             }
+            // Out of the way while the pen passes under it.
+            .opacity(canvas.draft == nil ? 1 : 0.35)
+            .animation(.easeOut(duration: 0.12), value: canvas.draft == nil)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .padding(.bottom, 40)
         }
-        .frame(width: selection.bounds.width, height: selection.bounds.height, alignment: .topLeading)
+        .frame(width: canvas.bounds.width, height: canvas.bounds.height, alignment: .topLeading)
         .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
     }
-
-    private var isFullScreenPin: Bool { selection.isComposing && selection.allRects.isEmpty }
 
     private var hint: some View {
-        HStack(spacing: 8) {
-            Text("Drag to highlight")
-            separator
-            Text("Drag again for #2")
-            separator
-            ShortcutBadge("Esc", fontSize: 10.5, opacity: 0.78)
-                .padding(.horizontal, 5)
-                .frame(height: 18)
-                .background(.white.opacity(0.08), in: .rect(cornerRadius: 4, style: .continuous))
-        }
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(.white.opacity(0.88))
-        .padding(.horizontal, 14)
-        .frame(height: 30)
-        .background {
-            Capsule().fill(PinpointTheme.obsidian.opacity(0.86))
-            Capsule().fill(PinpointTheme.darkSheen)
-        }
-        .overlay {
-            Capsule().strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
-        }
-        .shadow(color: PinpointTheme.darkShadow, radius: 12, y: 4)
-        .frame(maxWidth: .infinity)
-        .padding(.top, 46)
-    }
-
-    private var separator: some View {
-        Rectangle().fill(PinpointTheme.darkHairlineFocused).frame(width: 1, height: 12)
-    }
-
-    private func dimensions(of rect: CGRect) -> some View {
-        let pixels = frame.pixelSize
-        let width = Int((rect.width / selection.bounds.width * pixels.width).rounded())
-        let height = Int((rect.height / selection.bounds.height * pixels.height).rounded())
-        let below = rect.maxY + 10
-        let fitsBelow = below + 24 <= selection.bounds.height
-        return Text(verbatim: "\(width) × \(height)")
-            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        Text("Draw on what you see and keep talking. Esc cancels.")
+            .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(.white.opacity(0.86))
-            .padding(.horizontal, 7)
-            .frame(height: 20)
-            .background(PinpointTheme.obsidian.opacity(0.86), in: .rect(cornerRadius: 6, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(PinpointTheme.darkHairline, lineWidth: 0.75)
-            }
-            .shadow(color: PinpointTheme.darkShadow, radius: 6, y: 2)
-            .fixedSize()
-            .offset(
-                x: min(max(rect.minX, 8), selection.bounds.width - 110),
-                y: fitsBelow ? below : max(rect.minY - 30, 8)
-            )
+            .padding(.horizontal, 12)
+            .frame(height: 26)
+            .background(PinpointTheme.obsidian.opacity(0.72), in: .capsule)
+            .allowsHitTesting(false)
     }
 }
 
-/// Wispr Flow-style capsule at the bottom of the frozen screen, before the first box is drawn: the waveform follows
-/// your voice and the words appear as you speak. ⌘D mutes or listens again.
-private struct VoiceCapsule<Voice: VoiceTranscribing>: View {
+/// The only controls on the frozen screen: what to draw with, undo, whether the microphone hears you, and Done.
+private struct AnnotationDock<Voice: VoiceTranscribing>: View {
+    @ObservedObject var canvas: AnnotationCanvas
     @ObservedObject var voice: Voice
     @ObservedObject var listening: OverlayVoiceSession<Voice>
-    let isAutoListening: Bool
+    let onDone: () -> Void
 
     var body: some View {
-        if isAutoListening || voice.isRecording || listening.isStarting {
-            VStack(spacing: 6) {
-                if voice.isRecording, let model = voice.localModel {
-                    WhisperProgressLine(model: model)
-                }
-                capsule
+        HStack(spacing: 3) {
+            ForEach(AnnotationTool.allCases, id: \.self, content: toolButton)
+            divider
+            Button(action: canvas.undo) {
+                item("Undo", symbol: "arrow.uturn.backward", keys: "⌘Z")
             }
-            .fixedSize()
+            .buttonStyle(TactileButtonStyle(.ghost, cornerRadius: 14, fontSize: 12, onDarkSurface: true))
+            .disabled(canvas.marks.isEmpty)
+            .help("Take back the last mark (⌘Z)")
+            divider
+            microphone
+            Button(action: onDone) {
+                HStack(spacing: 6) {
+                    Text("Done")
+                    ShortcutBadge("↵", fontSize: 11, opacity: 0.6)
+                }
+                .padding(.horizontal, 13)
+                .frame(height: 28)
+            }
+            .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 14, fontSize: 12, onDarkSurface: true))
+            .help("Save and go back (Return or Space)")
         }
-    }
-
-    private var capsule: some View {
-        HStack(spacing: 10) {
-            Group {
-                if voice.isRecording {
-                    LiveAudioWaveform(meter: voice.levelMeter, width: 17, height: 13)
-                } else {
-                    Image(systemName: listening.isStarting ? "mic" : "mic.slash")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.6))
-                }
-            }
-            .frame(width: 17, height: 13)
-
-            Text(caption.text)
-                .font(.system(size: 12.5, weight: caption.isSpeech ? .regular : .medium))
-                .foregroundStyle(.white.opacity(caption.isSpeech ? 0.94 : 0.62))
-                .lineLimit(1)
-                .truncationMode(.head)
-                .frame(minWidth: 170, maxWidth: 420, alignment: .leading)
-                .animation(nil, value: caption.text)
-
-            Button(action: listening.toggle) {
-                HStack(spacing: 5) {
-                    Text(voice.isRecording ? "Mute" : "Listen")
-                    ShortcutBadge("⌘D", fontSize: 10, opacity: 0.56)
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-            }
-            .buttonStyle(TactileButtonStyle(.ghost, cornerRadius: 12, fontSize: 11.5, onDarkSurface: true))
-            .keyboardShortcut("d", modifiers: .command)
-            .disabled(listening.isStarting)
-            .help(voice.isRecording ? "Stop listening (⌘D)" : "Listen again (⌘D)")
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 5)
-        .frame(height: 36)
+        .padding(4)
         .background {
             Capsule().fill(PinpointTheme.obsidian.opacity(0.90))
             Capsule().fill(PinpointTheme.darkSheen)
         }
         .overlay {
-            Capsule().strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
+            Capsule(style: .circular).strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
         }
         .shadow(color: PinpointTheme.darkShadow, radius: 14, y: 5)
-        .environment(\.colorScheme, .dark)
-        .accessibilityElement(children: .contain)
+        .fixedSize()
+    }
+
+    private func toolButton(_ tool: AnnotationTool) -> some View {
+        HoverReader { isHovered in
+            let isSelected = canvas.tool == tool
+            Button { canvas.tool = tool } label: {
+                item(tool.label, symbol: tool.symbol, keys: tool.keys[0])
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(isSelected ? 0.96 : isHovered ? 0.84 : 0.60))
+                    .background(.white.opacity(isSelected ? 0.14 : isHovered ? 0.06 : 0), in: .capsule)
+                    .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .help("\(tool.label) (\(tool.keys.map { $0.uppercased() }.joined(separator: " or ")))")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+        }
+    }
+
+    private func item(_ label: String, symbol: String, keys: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .medium))
+            Text(label)
+            ShortcutBadge(keys, fontSize: 10, opacity: 0.5)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+    }
+
+    /// Bars that follow the voice show it is still listening; clicking mutes or listens again.
+    private var microphone: some View {
+        Button(action: listening.toggle) {
+            Group {
+                if voice.isRecording {
+                    LiveAudioWaveform(meter: voice.levelMeter, color: PinpointTheme.pen, width: 18, height: 14)
+                } else {
+                    Image(systemName: listening.isStarting ? "mic" : "mic.slash")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            .frame(width: 38, height: 28)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(listening.isStarting)
+        .help(voice.isRecording ? "Listening. Click to mute." : voice.errorMessage ?? "Microphone off. Click to listen.")
         .accessibilityLabel(voice.isRecording ? "Listening" : "Microphone off")
     }
 
-    private var caption: (text: String, isSpeech: Bool) {
-        if voice.isRecording {
-            return voice.transcript.isEmpty ? ("Listening… drag to highlight", false) : (voice.transcript, true)
-        }
-        if listening.isStarting { return ("Starting the microphone…", false) }
-        if let error = voice.errorMessage { return (error, false) }
-        return ("Mic off, drag to highlight", false)
+    private var divider: some View {
+        Rectangle().fill(PinpointTheme.darkDivider).frame(width: 1, height: 14).padding(.horizontal, 3)
     }
 }
 
-/// One quiet line while local Whisper isn't ready yet and Apple's recognizer stands in.
-struct WhisperProgressLine: View {
-    @ObservedObject var model: WhisperModelManager
+/// A freehand stroke or an arrow, in the exported PNG's geometry. The halo is a few wider lines rather than a blur,
+/// which would be re-rasterized across the whole screen on every mouse move.
+private struct PenMark: View {
+    private static let lineWidth: CGFloat = 3
+    private static let halo: [CGFloat] = [6, 4, 2]
+
+    let mark: AnnotationCanvas.Mark
 
     var body: some View {
-        if let text {
-            Text(text)
-                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.58))
-                .padding(.horizontal, 10)
-                .frame(height: 20)
-                .background(PinpointTheme.obsidian.opacity(0.82), in: .capsule)
+        switch mark {
+        case .box: EmptyView()
+        case .sketch(let points): line(AnnotationPath.sketch(through: points))
+        case .arrow(let start, let end):
+            let (shaft, head) = AnnotationPath.arrow(from: start, to: end, lineWidth: Self.lineWidth)
+            ZStack {
+                ForEach(Self.halo, id: \.self) { width in
+                    Path(head).stroke(.black.opacity(0.09), style: Self.style(width: width))
+                }
+                line(shaft)
+                Path(head).fill(PinpointTheme.pen)
+            }
         }
     }
 
-    private var text: String? {
-        switch model.status {
-        case .downloading(let fraction):
-            "Downloading local Whisper, \(Int(fraction * 100))%. Using Apple Speech meanwhile."
-        case .loading: "Preparing local Whisper. Using Apple Speech meanwhile."
-        case .notDownloaded, .ready, .failed: nil
+    private func line(_ path: CGPath) -> some View {
+        ZStack {
+            ForEach(Self.halo, id: \.self) { width in
+                Path(path).stroke(.black.opacity(0.09), style: Self.style(width: Self.lineWidth + width))
+            }
+            Path(path).stroke(PinpointTheme.pen, style: Self.style(width: Self.lineWidth))
         }
+    }
+
+    private static func style(width: CGFloat) -> StrokeStyle {
+        StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
     }
 }
 
@@ -572,7 +491,6 @@ private struct FrozenImage: View {
 private struct Scrim: View {
     let holes: [CGRect]
     let bounds: CGSize
-    let isFullScreenPin: Bool
 
     var body: some View {
         if !holes.isEmpty {
@@ -585,7 +503,7 @@ private struct Scrim: View {
                 }
             }
             .allowsHitTesting(false)
-        } else if !isFullScreenPin {
+        } else {
             Color.black.opacity(0.08).allowsHitTesting(false)
         }
     }
@@ -662,70 +580,26 @@ private struct Highlight: View {
     }
 }
 
-/// Positions the composer from its measured size, so it never appears in the wrong place for a frame.
-struct ComposerPlacement: Layout {
-    private static let gap: CGFloat = 16
-    private static let margin: CGFloat = 16
-
-    let selection: CGRect?
-    let clickPoint: CGPoint
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        proposal.replacingUnspecifiedDimensions()
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            let origin = Self.origin(for: size, selection: selection, clickPoint: clickPoint, in: bounds.size)
-            subview.place(
-                at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
-                proposal: ProposedViewSize(size)
-            )
-        }
-    }
-
-    /// Beside the selection (right, left, below, above), else inside its bottom-right corner. Always on screen.
-    static func origin(for size: CGSize, selection: CGRect?, clickPoint: CGPoint, in bounds: CGSize) -> CGPoint {
-        let maxX = max(margin, bounds.width - size.width - margin)
-        let maxY = max(margin, bounds.height - size.height - margin)
-        func clamped(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: min(max(x, margin), maxX).rounded(), y: min(max(y, margin), maxY).rounded())
-        }
-        guard let selection else { return clamped(clickPoint.x + gap, clickPoint.y + gap) }
-
-        let right = selection.maxX + gap
-        if right <= maxX { return clamped(right, selection.minY) }
-        let left = selection.minX - gap - size.width
-        if left >= margin { return clamped(left, selection.minY) }
-        let below = selection.maxY + gap
-        if below <= maxY { return clamped(selection.minX, below) }
-        let above = selection.minY - gap - size.height
-        if above >= margin { return clamped(selection.minX, above) }
-        return clamped(selection.maxX - size.width - gap, selection.maxY - size.height - gap)
-    }
-}
-
 /// AppKit mouse tracking: no gesture-recognition delay, and cursor rects that work while another app is active.
-private struct SelectionSurface: NSViewRepresentable {
-    let model: SelectionModel
-    /// Keeps the crosshair off the composer; cursor rects ignore views in front.
-    let composerFrame: CGRect?
+private struct DrawingSurface: NSViewRepresentable {
+    let canvas: AnnotationCanvas
+    /// Keeps the crosshair off the dock; cursor rects ignore views in front.
+    let dockFrame: CGRect?
 
-    func makeNSView(context: Context) -> SurfaceView { SurfaceView(model: model) }
+    func makeNSView(context: Context) -> SurfaceView { SurfaceView(canvas: canvas) }
 
     func updateNSView(_ view: SurfaceView, context: Context) {
-        guard view.composerFrame != composerFrame else { return }
-        view.composerFrame = composerFrame
+        guard view.dockFrame != dockFrame else { return }
+        view.dockFrame = dockFrame
         view.window?.invalidateCursorRects(for: view)
     }
 
     final class SurfaceView: NSView {
-        private let model: SelectionModel
-        var composerFrame: CGRect?
+        private let canvas: AnnotationCanvas
+        var dockFrame: CGRect?
 
-        init(model: SelectionModel) {
-            self.model = model
+        init(canvas: AnnotationCanvas) {
+            self.canvas = canvas
             super.init(frame: .zero)
         }
 
@@ -736,15 +610,15 @@ private struct SelectionSurface: NSViewRepresentable {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func resetCursorRects() {
-            for tile in ScreenRegion.tiles(around: [composerFrame].compactMap(\.self), in: bounds.size) {
+            for tile in ScreenRegion.tiles(around: [dockFrame].compactMap(\.self), in: bounds.size) {
                 addCursorRect(tile, cursor: .crosshair)
             }
-            if let composerFrame { addCursorRect(composerFrame, cursor: .arrow) }
+            if let dockFrame { addCursorRect(dockFrame, cursor: .arrow) }
         }
 
-        override func mouseDown(with event: NSEvent) { model.began(at: location(of: event)) }
-        override func mouseDragged(with event: NSEvent) { model.moved(to: location(of: event)) }
-        override func mouseUp(with event: NSEvent) { model.ended(at: location(of: event)) }
+        override func mouseDown(with event: NSEvent) { canvas.began(at: location(of: event)) }
+        override func mouseDragged(with event: NSEvent) { canvas.moved(to: location(of: event)) }
+        override func mouseUp(with event: NSEvent) { canvas.ended(at: location(of: event)) }
 
         private func location(of event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
     }

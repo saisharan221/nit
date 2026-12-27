@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Pinpoint's visual tokens.
 ///
-/// Capture chrome (HUD, overlay, composer) is always dark glass, because it floats over arbitrary screens. Windows and
+/// Capture chrome (HUD, overlay) is always dark glass, because it floats over arbitrary screens. Windows and
 /// the menubar use soft neutrals: cards on a canvas, separated by dividers instead of borders. The one warm accent
 /// marks what is live, focused or highlighted, and red appears only on buttons that delete.
 enum PinpointTheme {
@@ -11,10 +11,12 @@ enum PinpointTheme {
 
     /// Restrained warm vermilion/ember for tiny live dots, active mic waveforms, and crisp highlight frames.
     static let ember = Color(red: 0.96, green: 0.34, blue: 0.26)
+    /// Freehand strokes and arrows, here and in the exported PNG.
+    static let pen = Color(nsColor: hex(0xFF5A47))
     static let emberWash = ember.opacity(0.14)
     static let emberBorder = ember.opacity(0.42)
 
-    // MARK: - Peripheral Dark Glass (HUD, Composer, Overlay Chrome)
+    // MARK: - Peripheral Dark Glass (HUD, Overlay Chrome)
 
     /// Deep warm-graphite obsidian glass tint layered over `.hudWindow` / `.ultraThickMaterial`.
     static let obsidian = Color(red: 0.082, green: 0.082, blue: 0.090)
@@ -84,7 +86,7 @@ enum PinpointTheme {
     @MainActor
     static func relativeDate(_ date: Date) -> String { relativeFormatter.string(from: date) }
 
-    static func pinCount(_ count: Int) -> String { count == 1 ? "1 pin" : "\(count) pins" }
+    static func highlightCount(_ count: Int) -> String { count == 1 ? "1 highlight" : "\(count) highlights" }
 
     static func byteCount(_ bytes: Int) -> String { Int64(bytes).formatted(.byteCount(style: .file)) }
 
@@ -387,11 +389,10 @@ struct LiveAudioWaveform: View {
 
 // MARK: - Pin type
 
-/// One choice of pin type, in the composer and the review window.
+/// One choice of pin type in the review window.
 struct TypeChip: View {
     let type: PinType
     let isSelected: Bool
-    var onDarkSurface: Bool = false
     let action: () -> Void
 
     var body: some View {
@@ -399,26 +400,19 @@ struct TypeChip: View {
             Button(action: action) {
                 Text(type.shortLabel)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(label(isHovered: isHovered))
+                    .foregroundStyle(isSelected || isHovered ? PinpointTheme.ink : PinpointTheme.inkSecondary)
                     .padding(.horizontal, 10)
                     .frame(height: 24)
-                    .background(fill(isHovered: isHovered), in: .rect(cornerRadius: 7, style: .continuous))
+                    .background(
+                        isSelected ? PinpointTheme.selection : isHovered ? PinpointTheme.hover : .clear,
+                        in: .rect(cornerRadius: 7, style: .continuous)
+                    )
                     .contentShape(.rect)
             }
             .buttonStyle(.plain)
         }
         .accessibilityLabel(type.label)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-
-    private func label(isHovered: Bool) -> Color {
-        if onDarkSurface { return .white.opacity(isSelected ? 0.95 : isHovered ? 0.80 : 0.58) }
-        return isSelected || isHovered ? PinpointTheme.ink : PinpointTheme.inkSecondary
-    }
-
-    private func fill(isHovered: Bool) -> Color {
-        if onDarkSurface { return .white.opacity(isSelected ? 0.14 : isHovered ? 0.06 : 0) }
-        return isSelected ? PinpointTheme.selection : isHovered ? PinpointTheme.hover : .clear
     }
 }
 
@@ -606,7 +600,7 @@ struct GlassBackground: NSViewRepresentable {
 }
 
 /// Edit shortcuts for windows shown while no Edit menu is active, as in a menubar-only app. Without them ⌘V does
-/// nothing in the API key field or the pin composer.
+/// nothing in the API key field.
 @MainActor
 enum EditingShortcuts {
     static func perform(_ event: NSEvent, in window: NSWindow) -> Bool {
