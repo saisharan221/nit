@@ -22,6 +22,7 @@ struct SessionEnvironment {
         MarkdownExporter.renderSession($0, sessionDirectory: $1)
     }
     var polisher: any TicketPolishing = OnDeviceTicketStructurer()
+    var linear: any LinearShipping = LinearClient()
     var whisper = WhisperModelManager.Backend.live
     var legacyKeychain = LegacyKeychain.login
     /// For speech and for writing. Nil reads the user's saved keys.
@@ -918,6 +919,10 @@ public final class SessionController: ObservableObject {
                 guard let self else { throw CancellationError() }
                 return try await ship(pinIDs, of: id, reviewed: reviewed, grouped: grouped)
             },
+            onUpdateInLinear: { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await updateInLinear($1, of: id, reviewed: $0)
+            },
             onOpenFolder: { [store] in _ = NSWorkspace.shared.open(store.directory(for: id)) },
             // The window calls this after every saved edit or deletion, which keeps `bundle.md` and `latest.md`
             // in step without rendering twice.
@@ -1013,7 +1018,10 @@ public final class SessionController: ObservableObject {
 
     public func deleteSession(_ id: String) {
         deletingSessionIDs.insert(id)
-        if let model = review.model, model.session.id == id { model.cancelPolishing() }
+        if let model = review.model, model.session.id == id {
+            model.cancelPolishing()
+            model.cancelLinearUpdate()
+        }
         cancelTranscription(of: id)
         attempt {
             defer { self.deletingSessionIDs.remove(id) }
@@ -1032,11 +1040,7 @@ public final class SessionController: ObservableObject {
         guard !isShipping else { throw PinpointError.linearRequestFailed("Pins are already being shipped.") }
         isShipping = true
         defer { isShipping = false }
-        // An old key in the Keychain can block on a prompt.
-        let resolved = await Task.detached { [keys] in keys.resolveLinearAPIKey() }.value
-        guard let apiKey = resolved.key else {
-            throw resolved == .denied ? PinpointError.linearAPIKeyDenied : PinpointError.linearAPIKeyMissing
-        }
+        let apiKey = try await linearAPIKey()
         let settings = settingsStore.load()
 
         // Links and uploads come from disk rather than the window's copy, the words from what the user reviewed.
@@ -1045,7 +1049,7 @@ public final class SessionController: ObservableObject {
         // Without pins, Linear would file the walkthrough itself: right only if that was asked for, and only once.
         guard !pending.pins.isEmpty || (pinIDs.isEmpty && session.canShipWalkthrough) else { return session }
         do {
-            _ = try await LinearClient().shipSession(
+            _ = try await environment.linear.shipSession(
                 pending,
                 directory: store.directory(for: id),
                 apiKey: apiKey,
@@ -1062,6 +1066,33 @@ public final class SessionController: ObservableObject {
             throw error
         }
         return try await store.finalizeSession(id: id, markdown: Self.markdown)
+    }
+
+    private func linearAPIKey() async throws -> String {
+        // An old key in the Keychain can block on a prompt.
+        let resolved = await Task.detached { [keys] in keys.resolveLinearAPIKey() }.value
+        guard let apiKey = resolved.key else {
+            throw resolved == .denied ? PinpointError.linearAPIKeyDenied : PinpointError.linearAPIKeyMissing
+        }
+        return apiKey
+    }
+
+    /// As for `ship`, links and uploads come from disk and the words from `reviewed`.
+    private func updateInLinear(
+        _ pinIDs: [PinItem.ID]?, of id: String, reviewed: QASession
+    ) async throws -> [LinearIssueResult] {
+        try await requireTranscript(of: id)
+        guard !isShipping else { throw PinpointError.linearRequestFailed("Pins are already being shipped.") }
+        isShipping = true
+        defer { isShipping = false }
+        let apiKey = try await linearAPIKey()
+        let session = try await store.loadSession(id: id).asReviewed(reviewed)
+        guard !deletingSessionIDs.contains(id) else { throw CancellationError() }
+        return try await environment.linear.updateShippedIssues(
+            in: session, pinIDs: pinIDs, directory: store.directory(for: id), apiKey: apiKey
+        ) { [store] event in
+            _ = try await store.updateSession(id) { $0.record(event) }
+        }
     }
 
     // MARK: Welcome guide

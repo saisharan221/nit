@@ -16,6 +16,7 @@ public struct SessionReviewActions {
     public var onShipToLinear: @MainActor (
         _ reviewed: QASession, _ pinIDs: [PinItem.ID], _ grouped: Bool
     ) async throws -> QASession
+    public var onUpdateInLinear: @MainActor (_ reviewed: QASession, _ pinIDs: [PinItem.ID]?) async throws -> [LinearIssueResult]
     public var onOpenFolder: @MainActor () -> Void
     public var onReexportBundle: @MainActor () async throws -> Void
 
@@ -34,6 +35,7 @@ public struct SessionReviewActions {
     ///   - onCopyText: The same for a short text that is ready to copy, such as a link.
     ///   - onShipToLinear: Ship exactly `pinIDs`: selected pins that have no issue yet, so shipping twice never
     ///     files duplicates. Empty ships the walkthrough itself. Return the session with `linearIssueIdentifier` and `linearIssueURL` filled in.
+    ///   - onUpdateInLinear: Rewrite the issues already filed for `pinIDs`, or all of them when nil, and return them.
     ///   - onReexportBundle: Called after edits or a deletion are saved, to keep `bundle.md` current for MCP.
     public init(
         onEditText: @escaping @MainActor (PinItem.ID) -> Void = { _ in },
@@ -50,6 +52,9 @@ public struct SessionReviewActions {
         onShipToLinear: @escaping @MainActor (
             _ reviewed: QASession, _ pinIDs: [PinItem.ID], _ grouped: Bool
         ) async throws -> QASession,
+        onUpdateInLinear: @escaping @MainActor (
+            _ reviewed: QASession, _ pinIDs: [PinItem.ID]?
+        ) async throws -> [LinearIssueResult] = { _, _ in [] },
         onOpenFolder: @escaping @MainActor () -> Void,
         onReexportBundle: @escaping @MainActor () async throws -> Void
     ) {
@@ -63,6 +68,7 @@ public struct SessionReviewActions {
         self.onCopyPin = onCopyPin
         self.onCopyText = onCopyText
         self.onShipToLinear = onShipToLinear
+        self.onUpdateInLinear = onUpdateInLinear
         self.onOpenFolder = onOpenFolder
         self.onReexportBundle = onReexportBundle
     }
@@ -76,6 +82,9 @@ public final class SessionReviewModel: ObservableObject {
     @Published public var totalBytes: Int
     @Published public var groupIssues: Bool
     @Published public private(set) var isShipping = false
+    @Published private(set) var isUpdatingLinear = false
+    /// How the last update of issues went. Gone once anything is edited.
+    @Published private(set) var linearNotice: String?
     @Published public private(set) var errorMessage: String?
     /// What was said is still being read, so there is nothing complete to copy or ship yet.
     @Published private(set) var isTranscribing: Bool
@@ -108,6 +117,8 @@ public final class SessionReviewModel: ObservableObject {
         let isManual: Bool
         /// Nil rewrites on this Mac.
         var writer: CloudTicketSynthesizer?
+        /// `reviewRevision` when the user asked for just this highlight, to update its issue afterwards.
+        var revision: Int?
 
         static func == (one: Self, other: Self) -> Bool { one.id == other.id }
     }
@@ -137,12 +148,18 @@ public final class SessionReviewModel: ObservableObject {
     /// Goes up when anything a cloud service is told about is corrected or removed. A cloud service that was told about an older one may repeat
     /// what is gone, so its answer no longer counts.
     private var speechRevision = 0
+    /// Goes up with every edit, and when the session is rewritten again or left. A rewrite only updates Linear if this
+    /// hasn't changed since it was asked for, so nothing half typed is ever sent.
+    private var reviewRevision = 0
+    /// Ships and updates run one after another.
+    private var linearWork: Task<Void, Never>?
 
     /// A rewrite of the whole session under way. Whatever changes a highlight takes it out, as with `polishQueue`.
     private struct Synthesis {
         var pinIDs: Set<PinItem.ID>
         var writer: CloudTicketSynthesizer
         let isManual: Bool
+        let revision: Int
         var includesSessionText = true
     }
     @Published private var synthesis: Synthesis?
@@ -213,6 +230,21 @@ public final class SessionReviewModel: ObservableObject {
         session.pins.filter { $0.isSelectedForExport && $0.linearIssueIdentifier == nil }.map(\.id)
     }
 
+    /// The checked highlights, or nil for everything, whose issues the footer can update.
+    private var updatablePinIDs: [PinItem.ID]? {
+        session.exportsWalkthrough ? nil : session.pins.filter(\.isSelectedForExport).map(\.id)
+    }
+
+    /// Everything checked is in Linear already, so there is something to update and nothing to ship.
+    var canUpdateLinear: Bool {
+        !isTranscribing && !canShip && !session.linearIssueIdentifiers(covering: updatablePinIDs).isEmpty
+    }
+
+    var updateTitle: String {
+        let issues = session.linearIssueIdentifiers(covering: updatablePinIDs)
+        return "Update \(issues.count == 1 ? issues[0] : "in Linear")"
+    }
+
     /// One entry per created issue, even when several pins share a grouped one.
     var linearIssues: [(identifier: String, url: URL)] {
         var seen: Set<String> = []
@@ -261,6 +293,7 @@ public final class SessionReviewModel: ObservableObject {
             if pin.isAutoGeneratedTitle, titleMayQuoteEdit { pin.retitle() }
         }
         guard pin != original else { return }
+        noteEdit()
         if pin.title != original.title || pin.note != original.note || pin.expectedBehavior != original.expectedBehavior {
             actions.onEditText(id)
         }
@@ -277,6 +310,11 @@ public final class SessionReviewModel: ObservableObject {
         }
         unsavedPinIDs.insert(id)
         scheduleSave()
+    }
+
+    private func noteEdit() {
+        reviewRevision += 1
+        linearNotice = nil
     }
 
     /// Counts as the user's choice even when it is the type the pin already has.
@@ -335,6 +373,7 @@ public final class SessionReviewModel: ObservableObject {
 
     /// Also rewrites the pins made from what changed, which are then unsaved too.
     private func setTranscript(_ segments: [TranscriptSegment]) {
+        noteEdit()
         dropGeneratedText()
         let changed = session.setTranscript(segments)
         withdrawPolish(of: changed)
@@ -391,13 +430,23 @@ public final class SessionReviewModel: ObservableObject {
     private func rewrite(_ pins: [PinItem], with writer: CloudTicketSynthesizer?, isManual: Bool) {
         clearRewriteNotice()
         rewriteCount += 1
+        reviewRevision += 1
         guard let writer, session.hasSpeech else {
-            return polishOnDevice(pins.map(\.id), isManual: isManual, includesTitle: true)
+            didRewriteOnDevice = false
+            polishOnDevice(pins.map(\.id), isManual: isManual, includesTitle: true)
+            guard isManual else { return }
+            let (revision, titling, polishing) = (reviewRevision, titling, polishing)
+            Task {
+                await titling?.value
+                await polishing?.value
+                if didRewriteOnDevice { updateLinearAfterRewrite(of: nil, askedAt: revision) }
+            }
+            return
         }
         guard synthesis == nil else { return }
         titling?.cancel()
         titling = nil
-        synthesis = Synthesis(pinIDs: Set(pins.map(\.id)), writer: writer, isManual: isManual)
+        synthesis = Synthesis(pinIDs: Set(pins.map(\.id)), writer: writer, isManual: isManual, revision: reviewRevision)
         synthesizing = Task { await synthesize(with: writer) }
     }
 
@@ -426,6 +475,7 @@ public final class SessionReviewModel: ObservableObject {
         switch result {
         case .success(let written):
             apply(written, to: synthesis)
+            defer { if synthesis.isManual { updateLinearAfterRewrite(of: nil, askedAt: synthesis.revision) } }
             let missing = pins.filter { written.highlights[$0.index] == nil }
             await finishOnDevice(
                 missing, of: synthesis, includesTitle: written.title == nil,
@@ -433,6 +483,7 @@ public final class SessionReviewModel: ObservableObject {
             )
         case .failure(let error):
             await finishOnDevice(pins, of: synthesis, includesTitle: true, because: error.localizedDescription)
+            if synthesis.isManual, didRewriteOnDevice { updateLinearAfterRewrite(of: nil, askedAt: synthesis.revision) }
         }
     }
 
@@ -457,6 +508,7 @@ public final class SessionReviewModel: ObservableObject {
         failedPolishID = nil
         rewriteNotice = nil
         noticePinID = nil
+        linearNotice = nil
     }
 
     private func apply(_ written: SessionSynthesis, to synthesis: Synthesis) {
@@ -494,7 +546,9 @@ public final class SessionReviewModel: ObservableObject {
     private func restartPolish(with writer: CloudTicketSynthesizer? = nil, where isAffected: (PolishRequest) -> Bool) {
         for (position, request) in polishQueue.enumerated() where request.writer?.sendsScreenshots == true && isAffected(request) {
             // A new request, so whatever the old one still returns doesn't count.
-            polishQueue[position] = PolishRequest(pinID: request.pinID, isManual: request.isManual, writer: writer ?? request.writer)
+            polishQueue[position] = PolishRequest(
+                pinID: request.pinID, isManual: request.isManual, writer: writer ?? request.writer, revision: request.revision
+            )
             rewrites[request.id]?.cancel()
         }
     }
@@ -519,6 +573,7 @@ public final class SessionReviewModel: ObservableObject {
     }
 
     func removeSummary() {
+        noteEdit()
         synthesis?.includesSessionText = false
         session.summary = nil
         session.isAutoGeneratedSummary = false
@@ -529,7 +584,7 @@ public final class SessionReviewModel: ObservableObject {
     func polish(_ id: PinItem.ID) {
         guard canPolish, !isPolishing(id) else { return }
         clearRewriteNotice()
-        polishQueue.insert(PolishRequest(pinID: id, isManual: true, writer: writer), at: min(1, polishQueue.count))
+        polishQueue.insert(PolishRequest(pinID: id, isManual: true, writer: writer, revision: reviewRevision), at: min(1, polishQueue.count))
         startPolishing()
     }
 
@@ -567,6 +622,7 @@ public final class SessionReviewModel: ObservableObject {
     /// Stops right away. A result still on its way is dropped.
     func cancelPolishing() {
         rewriteCount += 1
+        reviewRevision += 1
         cancelSynthesis()
         titling?.cancel()
         titling = nil
@@ -641,9 +697,11 @@ public final class SessionReviewModel: ObservableObject {
         }
         if !isFromCloud { didRewriteOnDevice = true }
         self.session.pins[index].apply(polished, context: isFromCloud ? session.transcriptSegments.map(\.id) : nil)
-        guard self.session.pins[index] != pin else { return }
-        unsavedPinIDs.insert(request.pinID)
-        await saveEdits()
+        if self.session.pins[index] != pin {
+            unsavedPinIDs.insert(request.pinID)
+            await saveEdits()
+        }
+        if let revision = request.revision { updateLinearAfterRewrite(of: [request.pinID], askedAt: revision) }
     }
 
     private func scheduleSave() {
@@ -746,6 +804,7 @@ public final class SessionReviewModel: ObservableObject {
     func delete(_ id: PinItem.ID) -> Task<Bool, Never>? {
         guard let index = session.pins.firstIndex(where: { $0.id == id }) else { return nil }
         withdrawPolish(of: [id])
+        noteEdit()
         // Stays gone even if the deletion fails: by then, more of what it was made from may be gone too.
         dropGeneratedText()
         let pin = session.pins.remove(at: index)
@@ -822,13 +881,14 @@ public final class SessionReviewModel: ObservableObject {
     /// Settles before returning what is shipped. The task is done once that is filed, or has failed.
     @discardableResult
     func shipToLinear() -> Task<Void, Never> {
-        guard !isShipping, canShip else { return Task {} }
+        guard !isShipping, !isUpdatingLinear, canShip else { return Task {} }
         isShipping = true
         errorMessage = nil
+        linearNotice = nil
         let pinIDs = unshippedSelection
         let reviewed = freeze(pinIDs)
         let grouped = groupIssues
-        return Task {
+        return queueLinearWork { [self] in
             defer { isShipping = false }
             await saveEdits()
             guard errorMessage == nil else { return }
@@ -838,6 +898,70 @@ public final class SessionReviewModel: ObservableObject {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// Settles before returning what the issues will say, as `shipToLinear` does.
+    @discardableResult
+    func updateInLinear() -> Task<Void, Never> {
+        guard !isShipping, !isUpdatingLinear, canUpdateLinear else { return Task {} }
+        isUpdatingLinear = true
+        errorMessage = nil
+        linearNotice = nil
+        let pinIDs = updatablePinIDs
+        let issues = session.linearIssueIdentifiers(covering: pinIDs)
+        let reviewed = freeze(session.pins.filter { $0.linearIssueIdentifier.map(issues.contains) ?? false }.map(\.id))
+        return queueLinearWork { [self] in
+            defer { isUpdatingLinear = false }
+            await saveEdits()
+            guard errorMessage == nil else { return }
+            if let failure = await update(issues, covering: pinIDs, as: reviewed) { errorMessage = failure }
+        }
+    }
+
+    /// Brings the issues of what the user just had rewritten up to date, unless they went on editing or left.
+    /// - Parameter pinIDs: Nil when the whole session was rewritten.
+    private func updateLinearAfterRewrite(of pinIDs: [PinItem.ID]?, askedAt revision: Int) {
+        queueLinearWork { [self] in
+            guard revision == reviewRevision, await saveEdits(), revision == reviewRevision, !Task.isCancelled else { return }
+            let issues = session.linearIssueIdentifiers(covering: pinIDs)
+            guard !issues.isEmpty else { return }
+            isUpdatingLinear = true
+            defer { isUpdatingLinear = false }
+            if let failure = await update(issues, covering: pinIDs, as: session) {
+                linearNotice = "Rewritten — " + failure.prefix(1).lowercased() + failure.dropFirst()
+            }
+        }
+    }
+
+    /// Returns why it failed, naming the issues.
+    private func update(_ issues: [String], covering pinIDs: [PinItem.ID]?, as reviewed: QASession) async -> String? {
+        do {
+            let updated = try await actions.onUpdateInLinear(reviewed, pinIDs)
+            if !updated.isEmpty {
+                linearNotice = "Updated \(updated.count == 1 ? updated[0].identifier : "\(updated.count) issues") in Linear"
+            }
+            return nil
+        } catch {
+            if Task.isCancelled || error is CancellationError { return nil }
+            if case .linearUpdateFailed = error as? PinpointError { return error.localizedDescription }
+            return "Couldn’t update \(issues.joined(separator: ", ")): \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    private func queueLinearWork(_ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let previous = linearWork
+        let task = Task {
+            await previous?.value
+            await work()
+        }
+        linearWork = task
+        return task
+    }
+
+    /// For when the session is being deleted. An issue being written right now may still change.
+    func cancelLinearUpdate() {
+        if !isShipping { linearWork?.cancel() }
     }
 
     /// What the user sees right now, for an export of `ids`. Their rewrites stop, and every one by a cloud service, so
@@ -1768,6 +1892,7 @@ private struct ReviewActionBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let message = model.errorMessage { InlineError(message: message) }
+            if let notice = model.linearNotice { Note(notice) }
             if !model.linearIssues.isEmpty {
                 HStack(spacing: 12) {
                     ScrollView(.horizontal) {
@@ -1788,7 +1913,7 @@ private struct ReviewActionBar: View {
                     Toggle("Group into one issue", isOn: $model.groupIssues)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 12.5))
-                        .disabled(model.isShipping)
+                        .disabled(model.isShipping || model.isUpdatingLinear)
                         .help(model.session.exportsWalkthrough
                             ? "Ship the walkthrough, its recording and every highlight as a single Linear issue"
                             : "Ship the checked highlights as a single Linear issue")
@@ -1805,12 +1930,14 @@ private struct ReviewActionBar: View {
     private var shipButton: some View {
         let count = model.unshippedSelection.count
         return Button {
-            model.shipToLinear()
+            if model.canUpdateLinear { model.updateInLinear() } else { model.shipToLinear() }
         } label: {
             HStack(spacing: 8) {
-                if model.isShipping {
+                if model.isShipping || model.isUpdatingLinear {
                     ProgressView().controlSize(.small)
-                    Text("Shipping…")
+                    Text(model.isShipping ? "Shipping…" : "Updating…")
+                } else if model.canUpdateLinear {
+                    Text(model.updateTitle).monospacedDigit()
                 } else {
                     Text(count > 0 && count < model.session.pins.count ? "Ship \(count) to Linear" : "Ship to Linear")
                 }
@@ -1819,17 +1946,16 @@ private struct ReviewActionBar: View {
             .frame(height: 34)
         }
         .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
-        .disabled(model.isShipping || !model.canShip)
+        .disabled(model.isShipping || model.isUpdatingLinear || !(model.canShip || model.canUpdateLinear))
         .fixedSize()
         .help(shipHelp)
     }
 
     private var shipHelp: String {
         if model.canShip { return "Create Linear issues" }
+        if model.canUpdateLinear { return "Rewrite what is already in Linear with what you see here" }
         if model.isTranscribing { return "Ready once what you said is transcribed" }
-        return model.selectedCount == 0 && !model.session.pins.isEmpty
-            ? "Check a highlight to ship it"
-            : "Everything here already has an issue"
+        return model.session.pins.isEmpty ? "There is nothing to ship" : "Check a highlight to ship it"
     }
 
     private var copyTitle: String { model.isTranscribing ? "Transcribing…" : "Copy \(model.copySubject)" }

@@ -122,6 +122,19 @@ public protocol LinearShipping: Sendable {
         defaultLabelName: String,
         onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void
     ) async throws -> [LinearIssueResult]
+
+    /// Rewrites issues that were already filed so they say what the session says now, context comment included.
+    /// Each issue keeps to the highlights it was filed for. The session's summary, narration and recording go only into
+    /// one that covers every highlight. Files already uploaded are reused, and `onProgress` reports the others.
+    /// - Parameter pinIDs: Updates only the issues of these pins. Nil updates every issue, or that of the walkthrough.
+    /// - Returns: The updated issues. If any fails the rest are still updated, and the error names both.
+    func updateShippedIssues(
+        in session: QASession,
+        pinIDs: [PinItem.ID]?,
+        directory: URL,
+        apiKey: String,
+        onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void
+    ) async throws -> [LinearIssueResult]
 }
 
 public enum PinpointError: LocalizedError, Equatable, Sendable {
@@ -145,6 +158,8 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     /// No team key is set and the workspace doesn't have exactly one team. Carries the keys it does have.
     case linearTeamKeyRequired([String])
     case linearRequestFailed(String)
+    /// Carries the identifiers of the issues that failed and of those that didn't, and the first reason.
+    case linearUpdateFailed([String], updated: [String], reason: String)
     /// Carries the whole explanation.
     case nothingToExport(String)
     /// Carries the shortcuts macOS refused, for display.
@@ -171,6 +186,9 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
                 ? "This Linear key can’t see any team. Enter your team key in Settings."
                 : "Your Linear workspace has several teams. Enter a team key in Settings: \(keys.prefix(5).joined(separator: ", "))."
         case .linearRequestFailed(let reason): "Linear request failed: \(reason)"
+        case .linearUpdateFailed(let failed, let updated, let reason):
+            "Couldn’t update \(failed.joined(separator: ", ")): \(reason)"
+                + (updated.isEmpty ? "" : " Updated \(updated.joined(separator: ", ")).")
         case .nothingToExport(let reason): reason
         case .shortcutsTaken(let shortcuts):
             "Another app is using \(shortcuts.joined(separator: " and ")). Choose a different shortcut in Settings."

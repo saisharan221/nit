@@ -81,7 +81,7 @@ Sources/Pinpoint/
     MarkdownExporter.swift      # Clean Agent-Ready Markdown bundle (repro steps, URLs, absolute image paths)
     WalkthroughTimeline.swift   # Speech, navigation and highlights in order, for exports and Review
     MCPServer.swift             # Zero-daemon stdio JSON-RPC MCP server (`Pinpoint --mcp`) + CLI (`--latest`, `--list`)
-    LinearClient.swift          # Linear GraphQL client: fileUpload (multipart/PUT), team lookup, issueCreate, commentCreate
+    LinearClient.swift          # Linear GraphQL client: fileUpload (multipart/PUT), team lookup, issueCreate/Update, commentCreate/Update
     LinearTicket.swift          # What an issue says: clean description, technical first comment
     CredentialsStore.swift      # API keys in ~/.pinpoint/credentials.json (0600)
     KeychainHelper.swift        # Finds a key: credentials.json, then the old Keychain item, then LINEAR_API_KEY for Linear
@@ -159,4 +159,5 @@ scripts/
 - Upload flow: `fileUpload` mutation → `PUT` the file to the signed URL with returned headers (at most 4 uploads at once) → `issueCreate` with `![Annotated](<assetUrl>)` embedded in the description → `commentCreate` with the technical context.
 - Two layers (`LinearTicket`): the description holds only what a person needs at a glance (observed, expected, page, one screenshot, recording). The first comment holds the timeline, raw voice, zoomed crop, repro steps, telemetry and window title, and is skipped when there is none of that. The issue is saved before the comment is posted, and a failed comment is logged, never an error. A retry finds the issue by its marker (`pinpoint-id`) and the comment by its own (`pinpoint-context`), and posts only what Linear says is missing.
 - Idempotent retries: each hosted asset URL (`PinItem.uploadedAssetURLs`) and each created issue is persisted the moment it lands, so a failure partway never re-uploads screenshots or files duplicate issues.
+- Updates (`LinearClient.updateShippedIssues`): **Rewrite All** or **Rewrite** by hand, and **Update in Linear** in Review, rewrite the title, description and context comment of issues already filed, by the same rules as shipping. The issue is found by its stored identifier, its `pinpoint-id` marker is kept and tells a group of one from a single highlight, and hosted files are reused. Edits made in Linear to those texts are replaced. After a rewrite nothing is sent if the user has edited or left meanwhile, and a failed update never undoes the rewrite.
 - Supports **1 issue per selected pin** (default) OR **1 grouped session issue**. A session without highlights ships as one walkthrough issue. Grouped and walkthrough issues include the timeline (in the comment) and upload `recording.mp4` as `video/mp4` up to 45 MB. `LinearClient.shipSession` enforces the export rules itself, and refuses a walkthrough with no words and no attachable video.

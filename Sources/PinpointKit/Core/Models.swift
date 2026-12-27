@@ -674,6 +674,13 @@ public struct QASession: Codable, Identifiable, Equatable, Sendable {
         pins.isEmpty && hasNarrationOrVideo && walkthroughIssueIdentifier == nil
     }
 
+    /// The issues filed for these pins, or for the whole session when nil, each once.
+    func linearIssueIdentifiers(covering pinIDs: [PinItem.ID]? = nil) -> [String] {
+        guard !pins.isEmpty else { return pinIDs == nil ? [walkthroughIssueIdentifier].compactMap(\.self) : [] }
+        var seen: Set<String> = []
+        return pins.filter { pinIDs?.contains($0.id) ?? true }.compactMap(\.linearIssueIdentifier).filter { seen.insert($0).inserted }
+    }
+
     /// `title` as exports show it. A generated one sums up everything that was said, so it stays out along with the
     /// walkthrough.
     var exportedTitle: String? {

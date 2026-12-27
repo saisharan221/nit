@@ -79,6 +79,7 @@ Your agent gets the full timestamped transcript, annotated Retina screenshots, p
 - **Clean to read, complete to act on:** the description keeps to what you saw, what you expected, the page link, and one annotated screenshot. The first comment adds the zoomed crop, click-by-click repro steps, and (with the optional [Web Bridge](#more)) the exact React component, console errors, and failed API calls.
 - **Per-highlight or whole walkthrough:** file one issue per highlight, or group the entire session into one ticket with its full timeline and screen recording (up to 45 MB).
 - **Safe to retry:** links every created issue back onto the highlight so shipping again never creates duplicates.
+- **Stays current:** rewrite a shipped highlight, or edit it and click **Update in Linear**, and the same issue and comment are updated in place.
 
 Add your Linear key once in **Settings → Linear** (stored in `~/.pinpoint/credentials.json`, readable only by you).
 

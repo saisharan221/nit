@@ -58,44 +58,28 @@ public struct LinearClient: LinearShipping {
             assetURLs[path] = url
             try await onProgress(.uploaded(relativePath: path, assetURL: url))
         }
-        // Read together, later highlights only need the steps no earlier one showed.
-        let trails = grouped ? MarkdownExporter.deltaTrails(of: pins) : pins.map { [MarkdownExporter.fullTrail(of: $0)] }
 
         if grouped {
             let pinIDs = pins.map(\.id)
             let key = "\(Self.sessionKeyPrefix)\(session.id)-\(Self.keyPart(pinIDs[0]))"
             try await onProgress(.submitting(pinIDs: pinIDs, key: key, grouped: true))
-            let issue = try await createIssue(
-                title: session.exportedTitle ?? Self.groupedTitle(for: pins),
-                description: Self.marked(
-                    LinearTicket.description(of: session, pins: pins, video: video, assetURLs: assetURLs), key: key
-                ),
-                destination: destination,
-                authorization: authorization
-            )
-            let context = LinearTicket.context(of: session, pins: pins, trails: trails, isWhole: true, assetURLs: assetURLs)
-            try await finish(issue, pinIDs: pinIDs, context: context, key: key, authorization: authorization, onProgress: onProgress)
+            let content = Self.content(of: session, pins: pins, grouped: true, video: video, assetURLs: assetURLs)
+            let issue = try await createIssue(content, key: key, destination: destination, authorization: authorization)
+            try await finish(issue, pinIDs: pinIDs, context: content.context, key: key, authorization: authorization, onProgress: onProgress)
             return found.map(\.issue) + [issue]
         }
 
         var created = found.map(\.issue)
-        for (pin, trails) in zip(pins, trails) {
+        for pin in pins {
             do {
-                let key = "pinpoint-pin-\(session.id)-\(Self.keyPart(pin.id))"
+                let key = "\(Self.pinKeyPrefix)\(session.id)-\(Self.keyPart(pin.id))"
                 if pin.linearSubmissionKey != key {
                     try await onProgress(.submitting(pinIDs: [pin.id], key: key, grouped: false))
                 }
-                let issue = try await createIssue(
-                    title: SecretRedactor.redactLabelled(pin.displayTitle),
-                    description: Self.marked(LinearTicket.description(of: pin, assetURLs: assetURLs), key: key),
-                    destination: destination,
-                    authorization: authorization
-                )
+                let content = Self.content(of: session, pins: [pin], grouped: false, video: video, assetURLs: assetURLs)
+                let issue = try await createIssue(content, key: key, destination: destination, authorization: authorization)
                 created.append(issue)
-                let context = LinearTicket.context(
-                    of: session, pins: [pin], trails: [trails], isWhole: false, assetURLs: assetURLs
-                )
-                try await finish(issue, pinIDs: [pin.id], context: context, key: key, authorization: authorization, onProgress: onProgress)
+                try await finish(issue, pinIDs: [pin.id], context: content.context, key: key, authorization: authorization, onProgress: onProgress)
             } catch where !created.isEmpty {
                 let identifiers = created.map(\.identifier).joined(separator: ", ")
                 throw PinpointError.linearRequestFailed(
@@ -137,17 +121,133 @@ public struct LinearClient: LinearShipping {
             try await onProgress(.uploaded(relativePath: path, assetURL: url))
         }
         try await onProgress(.submitting(pinIDs: [], key: key, grouped: false))
-        let issue = try await createIssue(
-            title: Self.walkthroughTitle(of: session),
-            description: Self.marked(
-                LinearTicket.description(of: session, pins: [], video: video, assetURLs: assetURLs), key: key
-            ),
-            destination: destination,
-            authorization: authorization
-        )
-        let context = LinearTicket.context(of: session, pins: [], trails: [], isWhole: true, assetURLs: assetURLs)
-        try await finish(issue, pinIDs: [], context: context, key: key, authorization: authorization, onProgress: onProgress)
+        let content = Self.content(of: session, pins: [], grouped: true, video: video, assetURLs: assetURLs)
+        let issue = try await createIssue(content, key: key, destination: destination, authorization: authorization)
+        try await finish(issue, pinIDs: [], context: content.context, key: key, authorization: authorization, onProgress: onProgress)
         return issue
+    }
+
+    // MARK: Updating
+
+    /// An issue that fails doesn't keep the others from being updated: it may simply be gone from Linear.
+    public func updateShippedIssues(
+        in session: QASession,
+        pinIDs: [PinItem.ID]?,
+        directory: URL,
+        apiKey: String,
+        onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void = { _ in }
+    ) async throws -> [LinearIssueResult] {
+        let identifiers = session.linearIssueIdentifiers(covering: pinIDs)
+        guard !identifiers.isEmpty else { return [] }
+        let authorization = try Self.authorization(for: apiKey)
+        var updated: [LinearIssueResult] = []
+        var failures: [(identifier: String, reason: String)] = []
+        for identifier in identifiers {
+            do {
+                try Task.checkCancellation()
+                updated.append(try await updateIssue(
+                    identifier, of: session, directory: directory, authorization: authorization, onProgress: onProgress
+                ))
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                let reason = if case .linearRequestFailed(let reason) = error as? PinpointError { reason } else { error.localizedDescription }
+                failures.append((identifier, reason))
+            }
+        }
+        if let first = failures.first {
+            throw PinpointError.linearUpdateFailed(
+                failures.map(\.identifier), updated: updated.map(\.identifier), reason: first.reason
+            )
+        }
+        return updated
+    }
+
+    private func updateIssue(
+        _ identifier: String,
+        of session: QASession,
+        directory: URL,
+        authorization: String,
+        onProgress: @Sendable (LinearShipEvent) async throws -> Void
+    ) async throws -> LinearIssueResult {
+        let data: IssueForUpdateData = try await send(Self.request(
+            Self.issueForUpdateQuery, variables: ["id": identifier], authorization: authorization
+        ))
+        let filed = data.issue
+        let pins = session.pins.filter { $0.linearIssueIdentifier == identifier }
+        let key = Self.key(in: filed.description ?? "") ?? Self.key(of: session, pins: pins)
+        let grouped = pins.count != 1 || key.hasPrefix(Self.sessionKeyPrefix)
+        let scoped = Self.scoped(session, to: pins, grouped: grouped)
+
+        var assetURLs = Self.uploadedURLs(scoped, scoped.pins)
+        // Already hosted, it stays in the issue even if the file is gone from this Mac.
+        let video: Recording = if !grouped { .none } else if let path = scoped.videoPath, assetURLs[path] != nil {
+            .file(path)
+        } else { Self.recording(of: scoped, in: directory) }
+        let missing = (pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] } + [video.path]).compactMap(\.self)
+            .filter { assetURLs[$0] == nil }
+        try await uploadAssets(missing, in: directory, authorization: authorization) { path, url in
+            assetURLs[path] = url
+            try await onProgress(.uploaded(relativePath: path, assetURL: url))
+        }
+
+        let content = Self.content(of: scoped, pins: scoped.pins, grouped: grouped, video: video, assetURLs: assetURLs)
+        try Task.checkCancellation()
+        let result: IssueUpdateData = try await send(Self.request(
+            Self.issueUpdateMutation,
+            variables: ["id": filed.id, "input": ["title": content.title, "description": Self.marked(content.description, key: key)]],
+            authorization: authorization
+        ))
+        guard result.issueUpdate.success, let issue = result.issueUpdate.issue else {
+            throw PinpointError.linearRequestFailed("Linear did not update the issue.")
+        }
+        do {
+            try await updateContext(content.context, on: issue, comments: filed.comments.nodes, key: key, authorization: authorization)
+        } catch {
+            Self.logger.error("Updating the context comment on \(issue.identifier) failed: \(error.localizedDescription)")
+        }
+        return issue
+    }
+
+    /// Rewrites the context comment that is there, and only adds one when there is none. With nothing left to say, what
+    /// was removed from the session must not stay behind in it.
+    private func updateContext(
+        _ context: String?, on issue: LinearIssueResult, comments: [IssueForUpdateData.Comment], key: String, authorization: String
+    ) async throws {
+        let comment = comments.first { $0.body.contains(Self.contextMarker(key)) }
+            ?? comments.first { $0.body.contains("<!-- pinpoint-context:") }
+        guard let comment else {
+            if let context { try await createComment(context + "\n\n" + Self.contextMarker(key), on: issue, authorization: authorization) }
+            return
+        }
+        let body = (context ?? "_The description says it all._") + "\n\n" + Self.contextMarker(key)
+        let data: CommentUpdateData = try await send(Self.request(
+            Self.commentUpdateMutation, variables: ["id": comment.id, "input": ["body": body]], authorization: authorization
+        ))
+        guard data.commentUpdate.success else {
+            throw PinpointError.linearRequestFailed("Linear did not update the comment.")
+        }
+    }
+
+    /// What of `session` belongs in the issue of `pins`, by the rules of shipping: its story only with every highlight,
+    /// and text that may repeat what was said about other highlights only once those are in Linear too.
+    static func scoped(_ session: QASession, to pins: [PinItem], grouped: Bool) -> QASession {
+        if grouped, session.exportsWalkthrough, pins.count == session.pins.count { return session }
+        let isEverythingShipped = session.exportsWalkthrough && session.pins.allSatisfy { $0.linearIssueIdentifier != nil }
+        var scoped = session.withoutWalkthrough()
+        scoped.pins = isEverythingShipped ? pins : pins.map { $0.inOwnText() }
+        return scoped
+    }
+
+    /// The submission key an issue was filed with. The last one, since the marker ends the description.
+    private static func key(in description: String) -> String? {
+        description.matches(of: /<!--\s*pinpoint-id:\s*(\S+)\s*-->/).last.map { String($0.output.1) }
+    }
+
+    /// For an issue whose marker was removed in Linear.
+    private static func key(of session: QASession, pins: [PinItem]) -> String {
+        guard let first = pins.first else { return "pinpoint-walkthrough-\(session.id)" }
+        return first.linearSubmissionKey
+            ?? "\(pins.count > 1 ? sessionKeyPrefix : pinKeyPrefix)\(session.id)-\(keyPart(first.id))"
     }
 
     /// The session cut down to the requested pins that have no issue yet, so shipping twice never files duplicates.
@@ -283,12 +383,14 @@ public struct LinearClient: LinearShipping {
     }
 
     private func createIssue(
-        title: String,
-        description: String,
+        _ content: Content,
+        key: String,
         destination: Destination,
         authorization: String
     ) async throws -> LinearIssueResult {
-        var input: [String: Any] = ["teamId": destination.teamID, "title": title, "description": description]
+        var input: [String: Any] = [
+            "teamId": destination.teamID, "title": content.title, "description": Self.marked(content.description, key: key),
+        ]
         if let stateID = destination.stateID { input["stateId"] = stateID }
         if let labelID = destination.labelID { input["labelIds"] = [labelID] }
         let data: IssueCreateData = try await send(Self.request(
@@ -297,7 +399,7 @@ public struct LinearClient: LinearShipping {
             authorization: authorization
         ))
         guard data.issueCreate.success, let issue = data.issueCreate.issue else {
-            throw PinpointError.linearRequestFailed("Linear did not create “\(title)”.")
+            throw PinpointError.linearRequestFailed("Linear did not create “\(content.title)”.")
         }
         return issue
     }
@@ -387,6 +489,19 @@ public struct LinearClient: LinearShipping {
         mutation CommentCreate($input: CommentCreateInput!) { \
         commentCreate(input: $input) { success comment { id } } }
         """
+    /// Linear takes an identifier like `VID-1` for the ID. Only Pinpoint's comments, however long the discussion is.
+    static let issueForUpdateQuery = """
+        query IssueForUpdate($id: String!) { issue(id: $id) { id identifier url title description \
+        comments(filter: { body: { contains: "pinpoint-context:" } }, first: 50) { nodes { id body } } } }
+        """
+    static let issueUpdateMutation = """
+        mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { \
+        issueUpdate(id: $id, input: $input) { success issue { id identifier url title } } }
+        """
+    static let commentUpdateMutation = """
+        mutation CommentUpdate($id: String!, $input: CommentUpdateInput!) { \
+        commentUpdate(id: $id, input: $input) { success } }
+        """
 
     /// Personal keys (`lin_api_…`) go in raw; OAuth tokens need the `Bearer` prefix.
     static func authorization(for apiKey: String) throws -> String {
@@ -444,8 +559,35 @@ public struct LinearClient: LinearShipping {
 
     // MARK: Content
 
+    /// What an issue says, before its markers.
+    private struct Content {
+        let title, description: String
+        /// For the first comment. Nil when the description says it all.
+        let context: String?
+    }
+
+    /// - Parameter grouped: The issue is about the session, or this part of it, rather than about a single highlight.
+    private static func content(
+        of session: QASession, pins: [PinItem], grouped: Bool, video: Recording, assetURLs: [String: String]
+    ) -> Content {
+        let title = if pins.isEmpty { walkthroughTitle(of: session) } else if grouped {
+            session.exportedTitle ?? groupedTitle(for: pins)
+        } else { SecretRedactor.redactLabelled(pins[0].displayTitle) }
+        return Content(
+            title: title,
+            description: grouped
+                ? LinearTicket.description(of: session, pins: pins, video: video, assetURLs: assetURLs)
+                : LinearTicket.description(of: pins[0], assetURLs: assetURLs),
+            // Read together, later highlights only need the steps no earlier one showed.
+            context: LinearTicket.context(
+                of: session, pins: pins, trails: MarkdownExporter.deltaTrails(of: pins), isWhole: grouped, assetURLs: assetURLs
+            )
+        )
+    }
+
     /// Of issues that hold several highlights.
     private static let sessionKeyPrefix = "pinpoint-session-"
+    private static let pinKeyPrefix = "pinpoint-pin-"
 
     static func marker(_ key: String) -> String { "<!-- pinpoint-id: \(key) -->" }
 
@@ -572,6 +714,27 @@ public struct LinearClient: LinearShipping {
     struct IssueCreateData: Decodable {
         struct Payload: Decodable { let success: Bool; let issue: LinearIssueResult? }
         let issueCreate: Payload
+    }
+
+    struct IssueForUpdateData: Decodable {
+        struct Comment: Decodable { let id, body: String }
+        struct Comments: Decodable { let nodes: [Comment] }
+        struct Issue: Decodable {
+            let id: String
+            let description: String?
+            let comments: Comments
+        }
+        let issue: Issue
+    }
+
+    struct IssueUpdateData: Decodable {
+        struct Payload: Decodable { let success: Bool; let issue: LinearIssueResult? }
+        let issueUpdate: Payload
+    }
+
+    struct CommentUpdateData: Decodable {
+        struct Payload: Decodable { let success: Bool }
+        let commentUpdate: Payload
     }
 
     struct CommentCreateData: Decodable {
