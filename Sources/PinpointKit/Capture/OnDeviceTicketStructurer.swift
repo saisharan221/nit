@@ -41,7 +41,7 @@ public struct TicketInput: Equatable, Sendable {
             windowTitle: pin.windowTitle,
             url: pin.url,
             componentHint: pin.componentHint,
-            reproSteps: pin.reproSteps.map(\.summary)
+            reproSteps: pin.reproSteps.compactMap(AppContextNaming.summaryWithoutBrowser)
         )
     }
 }
@@ -61,19 +61,19 @@ public struct StructuredTicketResult: Equatable, Sendable {
     }
 }
 
-/// What was said during a whole session, and in which apps. Redacted like `TicketInput`.
+/// What was said during a whole session, and about which apps and websites. Redacted like `TicketInput`.
 public struct SessionTitleInput: Equatable, Sendable {
     public var speech: String
-    /// Most used first.
-    public var appNames: [String]
+    /// Most used first. Never a web browser: the model takes one it doesn't know for the app being tested.
+    public let appNames: [String]
 
     public init(speech: String, appNames: [String] = []) {
         self.speech = speech
-        self.appNames = appNames
+        self.appNames = appNames.filter { !AppContextNaming.isBrowser(appName: $0) }
     }
 
     init(_ session: QASession) {
-        self.init(speech: session.titleSource, appNames: session.appNames)
+        self.init(speech: session.titleSource, appNames: session.productNames)
     }
 }
 
@@ -150,7 +150,7 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
         let speech = String(Self.singleLine(input.speech).prefix(Self.speechLimit))
         guard WhisperTextFilter.hasWords(speech) else { return nil }
         let apps = Self.singleLine(input.appNames.prefix(3).joined(separator: ", ")).prefix(100)
-        let prompt = (apps.isEmpty ? "" : "Apps they used, most used first: \(apps)\n\n") + "What the tester said:\n\(speech)"
+        let prompt = (apps.isEmpty ? "" : "What they were testing, most used first: \(apps)\n\n") + "What the tester said:\n\(speech)"
         let draft = try await Self.answer(within: titleTimeout) { [generateTitle] in try await generateTitle(prompt) }
         return Self.sessionTitle(from: draft, speech: speech, apps: String(apps))
     }
@@ -201,7 +201,7 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
     static let titleInstructions = """
         You name a recorded walkthrough of an app, so the tester can find it again in a list.
         Say which part of the app it is about and what is wrong or wanted, in 3 to 7 words, like a headline.
-        Start with the app's name, unless it is a web browser. Use the tester's own words.
+        Start with the name of what they were testing if it is given, like "Name: headline". Use the tester's own words.
         Never add a topic, cause or error they did not mention.
         """
 
@@ -214,7 +214,7 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
         let title = singleLine(draft).trimmingCharacters(in: edges)
         let words = title.split(separator: " ").filter { WhisperTextFilter.hasWords(String($0)) }
         guard (3...7).contains(words.count), !title.contains(SecretRedactor.placeholder), !contradicts(title, speech),
-              isAbout(title, speech, apps: apps),
+              isAbout(title, speech, apps: apps), !AppContextNaming.namesUnspokenBrowser(title, speech: speech),
               title.range(of: #"(?i)\b(?:not sure why|just testing|all ?right)\b"#, options: .regularExpression) == nil
         else { return nil }
         return title

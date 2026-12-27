@@ -48,18 +48,8 @@ public enum MarkdownExporter {
         sessionDirectory: URL,
         assetURLOverrides: [String: String] = [:]
     ) -> String {
-        renderPin(pin, trails: nil, sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides)
-    }
-
-    /// - Parameter trails: Nil shows the pin's full repro trail.
-    static func renderPin(
-        _ pin: PinItem,
-        trails: [Trail]?,
-        sessionDirectory: URL,
-        assetURLOverrides: [String: String]
-    ) -> String {
         renderPin(
-            pin, heading: "##", offset: pin.sessionOffsetSeconds, trails: trails ?? [fullTrail(of: pin)],
+            pin, heading: "##", offset: pin.sessionOffsetSeconds, trails: [fullTrail(of: pin)],
             sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides
         )
     }
@@ -67,7 +57,7 @@ public enum MarkdownExporter {
     // MARK: Timeline
 
     /// Nil when nothing was said and no page or app changed, since the highlights alone tell that story.
-    static func timeline(of session: QASession, highlights: [PinItem]) -> String? {
+    static func timeline(of session: QASession, highlights: [PinItem], heading: String = "##") -> String? {
         var tellsMore = false
         let lines = TimelineEntry.entries(of: session, highlights: highlights).compactMap { entry -> String? in
             let time = "[\(TimelineEntry.timestamp(entry.offset))]"
@@ -83,7 +73,7 @@ public enum MarkdownExporter {
                 return "- → **Highlight #\(pin.index)** \(time) — \(singleLine(pin.displayTitle))"
             }
         }
-        return tellsMore ? "## Walkthrough Timeline\n\n" + lines.joined(separator: "\n") : nil
+        return tellsMore ? "\(heading) Walkthrough Timeline\n\n" + lines.joined(separator: "\n") : nil
     }
 
     // MARK: Highlights
@@ -150,18 +140,25 @@ public enum MarkdownExporter {
             exportedRawVoice(of: pin).map { "> **Raw voice:** \($0)" },
             list("Context", context),
             list("Screenshots", screenshots),
-        ] + trails.map { trail in
-            list(trail.label, trail.steps.enumerated().map { "\($0.offset + 1). \(describe($0.element))" })
-        } + [
-            codeBlock("Console Errors", pin.consoleErrors),
-            list("Failed Requests", pin.failedRequests.map(describe)),
-        ]
+        ] + trails.map(steps) + [telemetry(of: pin)]
         return parts.compactMap(\.self).joined(separator: "\n\n")
     }
 
     // MARK: Sections (nil when there is nothing to show)
 
-    private static func block(_ label: String, _ text: String) -> String? {
+    static func steps(of trail: Trail) -> String? {
+        list(trail.label, trail.steps.enumerated().map { "\($0.offset + 1). \(describe($0.element))" })
+    }
+
+    /// What the web bridge saw go wrong.
+    static func telemetry(of pin: PinItem) -> String? {
+        nonEmpty([
+            codeBlock("Console Errors", pin.consoleErrors),
+            list("Failed Requests", pin.failedRequests.map(describe)),
+        ].compactMap(\.self).joined(separator: "\n\n"))
+    }
+
+    static func block(_ label: String, _ text: String) -> String? {
         nonEmpty(SecretRedactor.redact(text)).map { "**\(label):** \($0)" }
     }
 
@@ -200,21 +197,21 @@ public enum MarkdownExporter {
     // MARK: Text
 
     /// Window titles and element labels come from arbitrary pages, so keep them from breaking out of their line.
-    private static func singleLine(_ text: String) -> String {
+    static func singleLine(_ text: String) -> String {
         SecretRedactor.redact(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
     }
 
     /// Already-redacted URLs pass through, since re-parsing would percent-encode the placeholder.
-    private static func sanitized(url: String) -> String {
+    static func sanitized(url: String) -> String {
         url.contains(SecretRedactor.placeholder) ? singleLine(url) : SecretRedactor.sanitizeURL(url)
     }
 
-    private static func nonEmpty(_ text: String) -> String? {
+    static func nonEmpty(_ text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func linkTarget(_ target: String) -> String {
+    static func linkTarget(_ target: String) -> String {
         target.contains { $0 == " " || $0 == "(" || $0 == ")" } ? "<\(target)>" : target
     }
 

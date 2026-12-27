@@ -46,6 +46,7 @@ Sources/Pinpoint/
     Models.swift                # Codable Session, Pin, ActionEvent, KeyframeRef, TelemetryPlaceholder
     Protocols.swift             # ScreenCapturing, EventTracking, VoiceTranscribing, LinearShipping
     SessionStore.swift          # Actor-isolated disk storage, rolling keyframe pruning, JSON persistence
+    AppContextNaming.swift      # Names the site being tested instead of the browser it is open in
     PermissionsManager.swift    # Screen Recording, Accessibility, Mic/Speech status + System Settings links
     SecretRedactor.swift        # URL query param / bearer token / secret scrubbing utilities
   Capture/                      # Wave 2A (Capture & System Engine)
@@ -72,7 +73,8 @@ Sources/Pinpoint/
     MarkdownExporter.swift      # Clean Agent-Ready Markdown bundle (repro steps, URLs, absolute image paths)
     WalkthroughTimeline.swift   # Speech, navigation and highlights in order, for exports and Review
     MCPServer.swift             # Zero-daemon stdio JSON-RPC MCP server (`Pinpoint --mcp`) + CLI (`--latest`, `--list`)
-    LinearClient.swift          # Linear GraphQL client: fileUpload (multipart/PUT), team lookup, issueCreate
+    LinearClient.swift          # Linear GraphQL client: fileUpload (multipart/PUT), team lookup, issueCreate, commentCreate
+    LinearTicket.swift          # What an issue says: clean description, technical first comment
     KeychainHelper.swift        # Linear key: Keychain, then LINEAR_API_KEY
     AgentConnector.swift        # Connects AI apps: edits only the `pinpoint` entry in their config, installs a skill
   App/                          # Wave 3 (Wiring)
@@ -140,6 +142,7 @@ scripts/
 - Team key is empty by default: a workspace with one team is picked automatically, otherwise shipping asks for a team key and lists the choices.
 - Key resolution order: macOS Keychain (saved in Settings) → `LINEAR_API_KEY` env var. A denied Keychain read is reported separately from a missing key.
 - Optional default status and label (Settings) are matched by name, ignoring case. Linear filters both by name, so long lists are never cut off: the status comes with the team lookup, and one more request finds the label among those of the team, its parent teams and the workspace. A name Linear doesn't have is left out, never an error.
-- Upload flow: `fileUpload` mutation → `PUT` the file to the signed URL with returned headers (at most 4 uploads at once) → `issueCreate` with `![Annotated screenshot](<assetUrl>)` embedded in Markdown description.
+- Upload flow: `fileUpload` mutation → `PUT` the file to the signed URL with returned headers (at most 4 uploads at once) → `issueCreate` with `![Annotated](<assetUrl>)` embedded in the description → `commentCreate` with the technical context.
+- Two layers (`LinearTicket`): the description holds only what a person needs at a glance (observed, expected, page, one screenshot, recording). The first comment holds the timeline, raw voice, zoomed crop, repro steps, telemetry and window title, and is skipped when there is none of that. The issue is saved before the comment is posted, and a failed comment is logged, never an error. A retry finds the issue by its marker but doesn't post a missing comment again.
 - Idempotent retries: each hosted asset URL (`PinItem.uploadedAssetURLs`) and each created issue is persisted the moment it lands, so a failure partway never re-uploads screenshots or files duplicate issues.
-- Supports **1 issue per selected pin** (default) OR **1 grouped session issue**. A session without highlights ships as one walkthrough issue. Grouped and walkthrough issues include the timeline and upload `recording.mp4` as `video/mp4` up to 45 MB. `LinearClient.shipSession` enforces the export rules itself, and refuses a walkthrough with no words and no attachable video.
+- Supports **1 issue per selected pin** (default) OR **1 grouped session issue**. A session without highlights ships as one walkthrough issue. Grouped and walkthrough issues include the timeline (in the comment) and upload `recording.mp4` as `video/mp4` up to 45 MB. `LinearClient.shipSession` enforces the export rules itself, and refuses a walkthrough with no words and no attachable video.

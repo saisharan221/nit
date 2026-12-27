@@ -447,6 +447,9 @@ private final class LinearStub: URLProtocol, @unchecked Sendable {
                 }}}}
                 """)
         }
+        if call.isOperation("commentCreate") {
+            return (200, #"{"data":{"commentCreate":{"success":true,"comment":{"id":"c"}}}}"#)
+        }
         let number = prior.operations("issueCreate").count + 1
         return (200, """
             {"data":{"issueCreate":{"success":true,"issue":{"id":"i\(number)","identifier":"VID-\(number)",
@@ -574,7 +577,8 @@ extension [LinearStub.Call] {
             #expect(results.map(\.identifier) == ["VID-1", "VID-2"])
 
             let graphQL = calls().using("POST")
-            #expect(graphQL.count == 6)
+            // A team lookup, three uploads, two issues, and a comment for the only pin with a crop.
+            #expect(graphQL.count == 7)
             for call in graphQL {
                 #expect(call.url == "https://api.linear.app/graphql")
                 #expect(call.headers["Authorization"] == "lin_api_abc")
@@ -608,7 +612,7 @@ extension [LinearStub.Call] {
             #expect(issues[0]["teamId"] as? String == "team-1")
             let description = try #require(issues[0]["description"] as? String)
             #expect(description.contains("![Annotated](https://uploads.linear.app/pin-001-annotated.png)"))
-            #expect(description.contains("![Cropped](https://uploads.linear.app/pin-001-crop.png)"))
+            #expect(!description.contains("pin-001-crop.png"))
             #expect(!description.contains(directory.path))
         }
     }
@@ -724,7 +728,7 @@ extension [LinearStub.Call] {
             _ = try await LinearClient(urlSession: urlSession).shipSession(
                 session, directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped
             )
-            let bodies = calls().operations("issueCreate").compactMap { $0.input["description"] as? String }
+            let bodies = calls().operations("commentCreate").compactMap { $0.input["body"] as? String }
             func count(_ text: String, in body: String) -> Int { body.components(separatedBy: text).count - 1 }
             if grouped {
                 let body = try #require(bodies.first)
@@ -930,6 +934,160 @@ extension [LinearStub.Call] {
         }
     }
 
+    // MARK: Description and comment
+
+    /// A pin with everything a highlight can carry.
+    private static func richPin(_ index: Int, at start: Date) -> PinItem {
+        PinItem(
+            index: index, createdAt: start + Double(index * 10), type: .uxPolish, title: "Actions feel clumped \(index)",
+            note: "Too much at once, lin_api_AbC123dEf456.", expectedBehavior: "Show less.", appName: "Strawberry",
+            windowTitle: "Project | Videntic", url: "https://app.videntic.com/clients/1844?tab=actions&token=hunter2",
+            rawVoiceTranscript: "um so there is way too much here ghp_voice123456",
+            annotatedImagePath: "pins/pin-00\(index)-annotated.png", croppedImagePath: "pins/pin-00\(index)-crop.png",
+            reproSteps: [
+                ActionEvent(timestamp: start + Double(index), kind: .click, appName: "Strawberry", summary: "Clicked Tab \(index)"),
+            ],
+            consoleErrors: ["TypeError: x sk-console12345678"],
+            failedRequests: [.init(method: "GET", url: "https://a.com/api?token=hunter2", statusCode: 500, timestamp: start)],
+            componentHint: "ActionList (div)",
+            uploadedAssetURLs: [
+                "pins/pin-00\(index)-annotated.png": "https://uploads.linear.app/\(index)-annotated",
+                "pins/pin-00\(index)-crop.png": "https://uploads.linear.app/\(index)-crop",
+            ]
+        )
+    }
+
+    private static func richSession() -> QASession {
+        let start = Date(timeIntervalSince1970: 1_798_000_000)
+        return QASession(
+            id: "20261227-rich", startedAt: start, endedAt: start + 112, pins: [richPin(1, at: start), richPin(2, at: start)],
+            recentEvents: [.init(timestamp: start + 2, kind: .navigation, appName: "Strawberry", summary: "Navigated to https://a.com")],
+            transcriptSegments: [.init(offsetSeconds: 1, text: "Um..."), .init(offsetSeconds: 3, text: "The inbox is clumped.")]
+        )
+    }
+
+    /// Titles, notes, one screenshot and the page belong in the description; everything else in the comment.
+    @Test(arguments: [true, false])
+    func splitsAnIssueIntoACleanDescriptionAndATechnicalComment(grouped: Bool) async throws {
+        let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+        let results = try await LinearClient(urlSession: urlSession).shipSession(
+            Self.richSession(), directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped
+        )
+        let descriptions = calls().operations("issueCreate").compactMap { $0.input["description"] as? String }
+        let comments = calls().operations("commentCreate").map(\.input)
+        try #require(descriptions.count == (grouped ? 1 : 2) && comments.count == descriptions.count)
+        #expect(comments.map { $0["issueId"] as? String } == results.map(\.id))
+
+        for description in descriptions {
+            for present in [
+                "**Observed:** Too much at once, [REDACTED].", "**Expected:** Show less.",
+                "**Page:** [app.videntic.com/clients/1844](https://app.videntic.com/clients/1844?tab=actions)",
+                "![Annotated](https://uploads.linear.app/1-annotated)", "<!-- pinpoint-id: pinpoint-",
+            ] where grouped || description == descriptions[0] { #expect(description.contains(present), "\(present)") }
+            for absent in [
+                "Strawberry", "Cropped", "-crop", "Raw voice", "Timeline", "Um", "[00:", "Clicked", "Console", "Component",
+                "Failed", "20261227-rich`", "hunter2", "lin_api",
+            ] { #expect(!description.contains(absent), "\(absent)") }
+        }
+        #expect(descriptions[0].contains("## Overview\n\n- **UX Polish:** Actions feel clumped 1\n- ") == grouped)
+        #expect(descriptions[0].contains("### 1. [UX Polish] Actions feel clumped 1\n\n**Observed:**") == grouped)
+
+        for (index, comment) in comments.enumerated() {
+            let body = try #require(comment["body"] as? String)
+            #expect(body.hasPrefix("## Full Walkthrough & Technical Context\n\n"))
+            for present in [
+                "> **Raw voice:** um so there is way too much here [REDACTED]", "![Cropped](https://uploads.linear.app/\(index + 1)-crop)",
+                "Clicked Tab \(index + 1)", "**Component:** ActionList (div)", "**Console Errors:**", "`GET https://a.com/api` → 500",
+                "**Window:** Project | Videntic (Strawberry)", "_Session `20261227-rich` • 1m 52s_", "<!-- pinpoint-context: pinpoint-",
+            ] { #expect(body.contains(present), "\(present)") }
+            for secret in ["hunter2", "ghp_voice", "sk-console"] { #expect(!body.contains(secret)) }
+            #expect(body.contains("- [00:03] “The inbox is clumped.”") == grouped)
+            #expect(body.contains("→ **Highlight #2**") == grouped)
+        }
+    }
+
+    @Test func aHighlightWithNothingMoreToSayGetsNoComment() async throws {
+        for grouped in [true, false] {
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            let pin = PinItem(index: 1, title: "Broken", note: "Broken", appName: "Figma", rawVoiceTranscript: "um broken")
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                QASession(id: "s", pins: [pin]), directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped
+            )
+            #expect(calls().operations("commentCreate").isEmpty)
+            let description = calls().operations("issueCreate").first?.input["description"] as? String
+            #expect(description?.contains("**App:** Figma") == true && description?.contains("Overview") == false)
+        }
+    }
+
+    @Test(arguments: [(500, "oops"), (200, #"{"data":{"commentCreate":{"success":false}}}"#)])
+    func aFailedCommentNeverLosesTheIssue(status: Int, body: String) async throws {
+        try await withStore { store in
+            let id = try await store.createSession().id
+            for index in 1...2 {
+                var pin = Self.richPin(index, at: Date())
+                pin.annotatedImagePath = nil
+                pin.croppedImagePath = nil
+                try await store.addPin(pin, annotatedPNG: nil, croppedPNG: nil, sessionID: id)
+            }
+            let (urlSession, calls) = LinearStub.session { call, prior in
+                call.isOperation("commentCreate") ? (status, body) : LinearStub.happyPath(call, prior)
+            }
+            let results = try await LinearClient(urlSession: urlSession).shipSession(
+                try await store.loadSession(id: id), directory: store.directory(for: id), apiKey: "k", teamKey: "VID",
+                grouped: false, onProgress: persisting(to: store, sessionID: id)
+            )
+            #expect(results.map(\.identifier) == ["VID-1", "VID-2"])
+            #expect(calls().operations("commentCreate").count == 2)
+            let shipped = try await store.loadSession(id: id)
+            #expect(identifiers(shipped) == ["VID-1", "VID-2"])
+            #expect(LinearClient.unshipped(shipped, pinIDs: shipped.pins.map(\.id)).pins.isEmpty)
+        }
+    }
+
+    /// The issue is all a retry finds, so its comment goes up even when saving the link failed.
+    @Test func theCommentIsPostedEvenIfTheLinkCannotBeSaved() async throws {
+        let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+        await #expect(throws: PinpointError.storageFailed("disk full")) {
+            try await LinearClient(urlSession: urlSession).shipSession(
+                Self.richSession(), directory: directory, apiKey: "k", teamKey: "VID", grouped: true,
+                onProgress: failingToSaveCreatedIssues { _ in }
+            )
+        }
+        #expect(calls().operations("commentCreate").count == 1)
+    }
+
+    @Test func aWalkthroughWithoutHighlightsReadsAsProse() async throws {
+        try await withWalkthrough([]) { _, session, directory in
+            var session = session
+            session.transcriptSegments += [.init(offsetSeconds: 6, text: "Um..."), .init(offsetSeconds: 8, text: "And, um, it never stops.")]
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false
+            )
+            let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
+            #expect(description.hasPrefix("""
+                ## Recording
+
+                ![Session recording](https://uploads.linear.app/recording.mp4)
+
+                ## Summary
+
+                The loader is really choppy. And, it never stops.
+
+                <!-- pinpoint-id: pinpoint-walkthrough-
+                """))
+            let comment = try #require(calls().operations("commentCreate").first?.input["body"] as? String)
+            #expect(comment.contains("- [00:06] “Um...”") && comment.contains("- [00:08] “And, um, it never stops.”"))
+        }
+    }
+
+    @Test func longNarrationIsCutBetweenParagraphs() {
+        let sentence = "The chart jumps around whenever I scroll the page."
+        let session = QASession(id: "s", transcriptSegments: (0..<100).map { .init(offsetSeconds: Double($0), text: sentence) })
+        let text = LinearTicket.description(of: session, pins: [], video: .none, assetURLs: [:])
+        #expect(text.hasSuffix("page.\n\n…") && text.count < LinearTicket.narrationLimit + 500)
+    }
+
     // MARK: Walkthroughs
 
     private static let narration = TranscriptSegment(offsetSeconds: 3, text: "The loader is really choppy.")
@@ -975,9 +1133,12 @@ extension [LinearStub.Call] {
             #expect(put.body.count == 64)
             let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
             #expect(description.contains("https://uploads.linear.app/recording.mp4"))
-            #expect(description.contains("## Walkthrough Timeline\n\n"))
-            #expect(description.contains("- [00:03] “The loader is really choppy.”"))
-            #expect(description.contains("## Highlight #2"))
+            #expect(description.contains("\n\n### 2. [Bug] Second\n\n"))
+            #expect(!description.contains("Timeline") && !description.contains("choppy"))
+            let comment = try #require(calls().operations("commentCreate").first?.input["body"] as? String)
+            #expect(comment.contains("### Walkthrough Timeline\n\n"))
+            #expect(comment.contains("- [00:03] “The loader is really choppy.”"))
+            #expect(!comment.contains(directory.path))
             #expect(!description.contains(directory.path))
             #expect(try await store.loadSession(id: session.id).uploadedVideoURL == "https://uploads.linear.app/recording.mp4")
         }
@@ -997,6 +1158,9 @@ extension [LinearStub.Call] {
                 #expect(!uploadedFilenames(calls()).contains("recording.mp4"))
                 for issue in calls().operations("issueCreate") {
                     #expect((issue.input["description"] as? String)?.contains("choppy") == false)
+                }
+                for comment in calls().operations("commentCreate") {
+                    #expect((comment.input["body"] as? String)?.contains("choppy") == false)
                 }
             }
         }

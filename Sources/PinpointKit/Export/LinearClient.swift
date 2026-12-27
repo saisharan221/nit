@@ -1,11 +1,14 @@
 import Foundation
+import OSLog
 import UniformTypeIdentifiers
 
-/// Files pins, or a whole walkthrough, as Linear issues with their screenshots and recording hosted on Linear.
+/// Files pins, or a whole walkthrough, as Linear issues with their screenshots and recording hosted on Linear. Each issue
+/// gets a short description and, when there is more to know, a first comment with the technical context.
 public struct LinearClient: LinearShipping {
     private static let endpoint = URL(string: "https://api.linear.app/graphql")!
     private static let maxConcurrentUploads = 4
     static let maxVideoBytes = 45_000_000
+    private static let logger = Logger(subsystem: "com.pinpoint", category: "linear")
     private let urlSession: URLSession
 
     public init(urlSession: URLSession = .shared) {
@@ -54,9 +57,6 @@ public struct LinearClient: LinearShipping {
         }
         // Read together, later highlights only need the steps no earlier one showed.
         let trails = grouped ? MarkdownExporter.deltaTrails(of: pins) : pins.map { [MarkdownExporter.fullTrail(of: $0)] }
-        let sections = zip(pins, trails).map {
-            Self.description(of: $0, directory: directory, assetURLs: assetURLs, trails: $1)
-        }
 
         if grouped {
             let pinIDs = pins.map(\.id)
@@ -65,18 +65,18 @@ public struct LinearClient: LinearShipping {
             let issue = try await createIssue(
                 title: session.exportedTitle ?? Self.groupedTitle(for: pins),
                 description: Self.marked(
-                    Self.groupedDescription(of: session, pins: pins, sections: sections, video: video, assetURLs: assetURLs),
-                    key: key
+                    LinearTicket.description(of: session, pins: pins, video: video, assetURLs: assetURLs), key: key
                 ),
                 destination: destination,
                 authorization: authorization
             )
-            try await onProgress(.created(pinIDs: pinIDs, issue: issue))
+            let context = LinearTicket.context(of: session, pins: pins, trails: trails, isWhole: true, assetURLs: assetURLs)
+            try await finish(issue, pinIDs: pinIDs, context: context, key: key, authorization: authorization, onProgress: onProgress)
             return found.map(\.issue) + [issue]
         }
 
         var created = found.map(\.issue)
-        for (pin, description) in zip(pins, sections) {
+        for (pin, trails) in zip(pins, trails) {
             do {
                 let key = "pinpoint-pin-\(session.id)-\(Self.keyPart(pin.id))"
                 if pin.linearSubmissionKey != key {
@@ -84,12 +84,15 @@ public struct LinearClient: LinearShipping {
                 }
                 let issue = try await createIssue(
                     title: SecretRedactor.redact(pin.displayTitle),
-                    description: Self.marked(description, key: key),
+                    description: Self.marked(LinearTicket.description(of: pin, assetURLs: assetURLs), key: key),
                     destination: destination,
                     authorization: authorization
                 )
                 created.append(issue)
-                try await onProgress(.created(pinIDs: [pin.id], issue: issue))
+                let context = LinearTicket.context(
+                    of: session, pins: [pin], trails: [trails], isWhole: false, assetURLs: assetURLs
+                )
+                try await finish(issue, pinIDs: [pin.id], context: context, key: key, authorization: authorization, onProgress: onProgress)
             } catch where !created.isEmpty {
                 let identifiers = created.map(\.identifier).joined(separator: ", ")
                 throw PinpointError.linearRequestFailed(
@@ -132,13 +135,13 @@ public struct LinearClient: LinearShipping {
         let issue = try await createIssue(
             title: Self.walkthroughTitle(of: session),
             description: Self.marked(
-                Self.groupedDescription(of: session, pins: [], sections: [], video: video, assetURLs: assetURLs),
-                key: key
+                LinearTicket.description(of: session, pins: [], video: video, assetURLs: assetURLs), key: key
             ),
             destination: destination,
             authorization: authorization
         )
-        try await onProgress(.created(pinIDs: [], issue: issue))
+        let context = LinearTicket.context(of: session, pins: [], trails: [], isWhole: true, assetURLs: assetURLs)
+        try await finish(issue, pinIDs: [], context: context, key: key, authorization: authorization, onProgress: onProgress)
         return issue
     }
 
@@ -285,6 +288,40 @@ public struct LinearClient: LinearShipping {
         return issue
     }
 
+    /// Reports the issue, then adds its context as a comment. The link is saved first, so a slow comment can't lose it,
+    /// and the comment is posted even if saving fails, since a retry only finds the issue. The issue stands without its
+    /// comment, so a failed one is only logged.
+    private func finish(
+        _ issue: LinearIssueResult,
+        pinIDs: [PinItem.ID],
+        context: String?,
+        key: String,
+        authorization: String,
+        onProgress: @Sendable (LinearShipEvent) async throws -> Void
+    ) async throws {
+        var failure: (any Error)?
+        do { try await onProgress(.created(pinIDs: pinIDs, issue: issue)) } catch { failure = error }
+        if let context {
+            do {
+                try await createComment(context + "\n\n<!-- pinpoint-context: \(key) -->", on: issue, authorization: authorization)
+            } catch {
+                Self.logger.error("The context comment on \(issue.identifier) failed: \(error.localizedDescription)")
+            }
+        }
+        if let failure { throw failure }
+    }
+
+    private func createComment(_ body: String, on issue: LinearIssueResult, authorization: String) async throws {
+        let data: CommentCreateData = try await send(Self.request(
+            Self.commentCreateMutation,
+            variables: ["input": ["issueId": issue.id, "body": body]],
+            authorization: authorization
+        ))
+        guard data.commentCreate.success else {
+            throw PinpointError.linearRequestFailed("Linear did not add the comment.")
+        }
+    }
+
     private func send<T: Decodable>(_ request: URLRequest) async throws -> T {
         let (data, response) = try await transport { try await urlSession.data(for: request) }
         return try Self.parse(data, status: Self.status(of: response))
@@ -330,6 +367,10 @@ public struct LinearClient: LinearShipping {
     static let issueCreateMutation = """
         mutation IssueCreate($input: IssueCreateInput!) { \
         issueCreate(input: $input) { success issue { id identifier url title } } }
+        """
+    static let commentCreateMutation = """
+        mutation CommentCreate($input: CommentCreateInput!) { \
+        commentCreate(input: $input) { success comment { id } } }
         """
 
     /// Personal keys (`lin_api_…`) go in raw; OAuth tokens need the `Bearer` prefix.
@@ -388,25 +429,6 @@ public struct LinearClient: LinearShipping {
 
     // MARK: Content
 
-    /// Drops assets that weren't uploaded: local paths are dead links in Linear and expose the reporter's username.
-    static func description(
-        of pin: PinItem,
-        directory: URL,
-        assetURLs: [String: String],
-        trails: [MarkdownExporter.Trail]? = nil
-    ) -> String {
-        var pin = pin
-        let hadScreenshot = pin.annotatedImagePath != nil
-        pin.annotatedImagePath = pin.annotatedImagePath.flatMap { assetURLs[$0] == nil ? nil : $0 }
-        pin.croppedImagePath = pin.croppedImagePath.flatMap { assetURLs[$0] == nil ? nil : $0 }
-        pin.beforeKeyframePath = nil
-        let markdown = MarkdownExporter.renderPin(
-            pin, trails: trails, sessionDirectory: directory, assetURLOverrides: assetURLs
-        )
-        guard hadScreenshot, pin.annotatedImagePath == nil else { return markdown }
-        return markdown + "\n\n_The screenshot file was missing when this issue was filed._"
-    }
-
     static func marker(_ key: String) -> String { "<!-- pinpoint-id: \(key) -->" }
 
     static func marked(_ description: String, key: String) -> String { description + "\n\n" + marker(key) }
@@ -424,30 +446,6 @@ public struct LinearClient: LinearShipping {
             .filter { !$0.isEmpty }.prefix(3).joined(separator: " ")
         let title = VoiceFeedbackStructurer.structure(opening).title
         return title.isEmpty ? "QA walkthrough" : "Walkthrough: \(title)"
-    }
-
-    /// The story first, then each highlight.
-    static func groupedDescription(
-        of session: QASession,
-        pins: [PinItem],
-        sections: [String],
-        video: Recording = .none,
-        assetURLs: [String: String] = [:]
-    ) -> String {
-        let count = switch pins.count {
-        case 0: ""
-        case 1: " • 1 highlight"
-        case let count: " • \(count) highlights"
-        }
-        let intro = "Pinpoint session `\(session.id)` • \(MarkdownExporter.formatDuration(session.durationSeconds))\(count)"
-        let recording: String? = switch video {
-        case .none: nil
-        case .file(let path): assetURLs[path].map { "![Session recording](\($0))\n\n[Open the recording](\($0))" }
-        case .tooLarge(let bytes):
-            "_The recording (\(bytes.formatted(.byteCount(style: .file)))) was too large to attach._"
-        }
-        let parts = [intro, recording, MarkdownExporter.timeline(of: session, highlights: pins)].compactMap(\.self)
-        return ([parts.joined(separator: "\n\n")] + sections).joined(separator: "\n\n---\n\n")
     }
 
     /// The session's video, as far as Linear can take it.
@@ -529,5 +527,10 @@ public struct LinearClient: LinearShipping {
     struct IssueCreateData: Decodable {
         struct Payload: Decodable { let success: Bool; let issue: LinearIssueResult? }
         let issueCreate: Payload
+    }
+
+    struct CommentCreateData: Decodable {
+        struct Payload: Decodable { let success: Bool }
+        let commentCreate: Payload
     }
 }

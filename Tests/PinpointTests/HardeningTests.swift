@@ -149,6 +149,15 @@ private func type(_ text: String, into keyPath: WritableKeyPath<PinItem, String>
     }
 }
 
+/// Both layers of the issue filed for `pin`.
+private func linearText(of pin: PinItem) -> String {
+    let context = LinearTicket.context(
+        of: QASession(id: "s", pins: [pin]), pins: [pin], trails: [[MarkdownExporter.fullTrail(of: pin)]], isWhole: false,
+        assetURLs: [:]
+    )
+    return LinearTicket.description(of: pin, assetURLs: [:]) + (context ?? "")
+}
+
 // MARK: - C2 Raw voice
 
 @MainActor
@@ -168,7 +177,7 @@ private func type(_ text: String, into keyPath: WritableKeyPath<PinItem, String>
         #expect(saved.rawVoiceTranscript == nil)
         let directory = URL(fileURLWithPath: "/tmp/s")
         let markdown = MarkdownExporter.renderSession(QASession(id: "s", pins: [saved]), sessionDirectory: directory)
-        let linear = LinearClient.description(of: saved, directory: directory, assetURLs: [:])
+        let linear = linearText(of: saved)
         #expect(!markdown.contains("hunter2"))
         #expect(!linear.contains("hunter2"))
     }
@@ -286,7 +295,7 @@ private func type(_ text: String, into keyPath: WritableKeyPath<PinItem, String>
             let stored = try await store.loadSession(id: session.id).pins[0]
             #expect(stored.windowTitle == "Callback https://app.example.com/cb?tab=1")
             #expect(stored.url == "https://app.example.com/a?tab=1")
-            let linear = LinearClient.description(of: stored, directory: directory, assetURLs: [:])
+            let linear = linearText(of: stored)
             #expect(!containsAny(linear, secrets))
         }
     }

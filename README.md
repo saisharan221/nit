@@ -76,7 +76,7 @@ Your agent gets the full timestamped transcript, annotated Retina screenshots, p
 
 ## Or ship structured tickets to Linear
 
-- **Ready for an engineer or agent on first read:** embeds your uploaded annotated & cropped screenshots, sanitized page URL, click-by-click repro steps, and (with the optional [Web Bridge](#more)) the exact React component, console errors, and failed API calls.
+- **Clean to read, complete to act on:** the description keeps to what you saw, what you expected, the page link, and one annotated screenshot. The first comment adds the zoomed crop, click-by-click repro steps, and (with the optional [Web Bridge](#more)) the exact React component, console errors, and failed API calls.
 - **Per-highlight or whole walkthrough:** file one issue per highlight, or group the entire session into one ticket with its full timeline and screen recording (up to 45 MB).
 - **Safe to retry:** links every created issue back onto the highlight so shipping again never creates duplicates.
 

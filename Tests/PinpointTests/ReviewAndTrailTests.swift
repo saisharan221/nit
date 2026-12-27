@@ -51,7 +51,6 @@ private func sections(_ pins: [PinItem], selectedOnly: Bool = true) -> [String] 
         let markdown = MarkdownExporter.renderPin(pins[2], sessionDirectory: directory)
         #expect(markdown.contains("**Repro Trail:**"))
         for summary in ["Opened Overview", "Clicked Save", "Clicked Menu"] { #expect(markdown.contains(summary)) }
-        #expect(LinearClient.description(of: pins[1], directory: directory, assetURLs: [:]).contains("Clicked Save"))
     }
 
     @Test func skippedPinsDontHideTheirSteps() {

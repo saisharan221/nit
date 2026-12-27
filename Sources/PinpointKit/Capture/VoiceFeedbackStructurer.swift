@@ -52,7 +52,7 @@ public enum VoiceFeedbackStructurer {
         (#"^[\s,.;:]+"#, ""),
     ]
 
-    private static func removingFillers(from text: String) -> String {
+    static func removingFillers(from text: String) -> String {
         fillers.reduce(text) { replacing($1.pattern, in: $0, with: $1.replacement) }
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
