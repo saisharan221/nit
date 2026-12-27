@@ -8,7 +8,7 @@ public struct SessionReviewActions {
     public var onUpdatePin: @MainActor (PinItem) async throws -> Void
     public var onDeletePin: @MainActor (PinItem.ID) async throws -> Void
     public var onUpdateTranscript: @MainActor ([TranscriptSegment]) async throws -> Void
-    public var onUpdateGeneratedTitle: @MainActor (String?) async throws -> Void
+    public var onUpdateGeneratedText: @MainActor (_ title: String?, _ summary: String?, _ pins: [PinItem]) async throws -> Void
     public var onBeginCopy: @MainActor () -> Int
     public var onCopyBrief: @MainActor (_ reviewed: QASession, _ copyGeneration: Int) async throws -> Bool
     public var onCopyPin: @MainActor (_ reviewed: QASession, PinItem.ID, _ copyGeneration: Int) async throws -> Bool
@@ -25,8 +25,8 @@ public struct SessionReviewActions {
     ///   - onEditText: Called on every change the user makes to a pin's title or text.
     ///   - onUpdatePin: Called about 0.4s after the last keystroke, and before copy, ship and close.
     ///   - onUpdateTranscript: The same for the whole transcript, after a line was edited or removed.
-    ///   - onUpdateGeneratedTitle: The same for the session's title once it is generated, or cleared because what it was
-    ///     made from is gone.
+    ///   - onUpdateGeneratedText: The same for the session's title and summary once they are generated, or cleared
+    ///     because what they were made from is gone. Saved together with the pins written along with them.
     ///   - onBeginCopy: Called the moment a copy is requested. Returns its generation, which outdates earlier copies.
     ///   - onCopyBrief: Copies the walkthrough, or just the selected pins if only some are. Pending edits are already saved when this runs. Returns false,
     ///     leaving the clipboard alone, if a newer copy was requested meanwhile.
@@ -40,7 +40,7 @@ public struct SessionReviewActions {
         onUpdatePin: @escaping @MainActor (PinItem) async throws -> Void,
         onDeletePin: @escaping @MainActor (PinItem.ID) async throws -> Void,
         onUpdateTranscript: @escaping @MainActor ([TranscriptSegment]) async throws -> Void = { _ in },
-        onUpdateGeneratedTitle: @escaping @MainActor (String?) async throws -> Void = { _ in },
+        onUpdateGeneratedText: @escaping @MainActor (String?, String?, [PinItem]) async throws -> Void = { _, _, _ in },
         onBeginCopy: @escaping @MainActor () -> Int,
         onCopyBrief: @escaping @MainActor (_ reviewed: QASession, _ copyGeneration: Int) async throws -> Bool,
         onCopyPin: @escaping @MainActor (
@@ -57,7 +57,7 @@ public struct SessionReviewActions {
         self.onUpdatePin = onUpdatePin
         self.onDeletePin = onDeletePin
         self.onUpdateTranscript = onUpdateTranscript
-        self.onUpdateGeneratedTitle = onUpdateGeneratedTitle
+        self.onUpdateGeneratedText = onUpdateGeneratedText
         self.onBeginCopy = onBeginCopy
         self.onCopyBrief = onCopyBrief
         self.onCopyPin = onCopyPin
@@ -95,6 +95,7 @@ public final class SessionReviewModel: ObservableObject {
     private(set) var unsavedPinIDs: Set<PinItem.ID> = []
     private var hasUnsavedTranscript = false
     private var savedTitle: String?
+    private var savedSummary: String?
     /// `bundle.md` may be behind what is saved, so the next save, copy, ship or close regenerates it.
     private(set) var needsBundleExport = false
     private var debounce: Task<Void, Never>?
@@ -105,14 +106,36 @@ public final class SessionReviewModel: ObservableObject {
         let id = UUID()
         let pinID: PinItem.ID
         let isManual: Bool
+        /// Nil rewrites on this Mac.
+        var writer: CloudTicketSynthesizer?
+
+        static func == (one: Self, other: Self) -> Bool { one.id == other.id }
     }
     /// Highlights still to be polished, the first one right now. Whatever changes a highlight takes it out, so a
     /// result only counts while its own request is still in here.
     @Published private(set) var polishQueue: [PolishRequest] = []
     /// The highlight last asked for by hand that couldn't be polished.
     @Published private(set) var failedPolishID: PinItem.ID?
+    /// The cloud service chosen in Settings, for rewrites the user asks for. Nil rewrites on this Mac.
+    @Published var writer: CloudTicketSynthesizer?
+    /// Why the chosen service couldn't rewrite the session.
+    @Published private(set) var rewriteNotice: String?
+    private var synthesisFailure: String?
+
+    /// A rewrite of the whole session under way. Whatever changes a highlight takes it out, as with `polishQueue`.
+    private struct Synthesis {
+        var pinIDs: Set<PinItem.ID>
+        let isManual: Bool
+        var includesSessionText = true
+    }
+    @Published private var synthesis: Synthesis?
+    private var synthesizing: Task<Void, Never>?
+
     /// Whether this Mac could polish when the window opened.
-    let canPolish: Bool
+    private let canPolishOnDevice: Bool
+    var canPolish: Bool { canPolishOnDevice || writer != nil }
+    var isRewriting: Bool { synthesis != nil || !polishQueue.isEmpty }
+    var canRewriteAll: Bool { canPolish && !isTranscribing && session.hasSpeech }
     private let polisher: (any TicketPolishing)?
     private var polishing: Task<Void, Never>?
     /// The rewrite under way for a request, so taking that request out also stops the model.
@@ -130,11 +153,12 @@ public final class SessionReviewModel: ObservableObject {
         isTranscribing: Bool = false,
         notice: String? = nil
     ) {
+        savedSummary = session.summary
         let isTranscribing = isTranscribing || session.transcriptionStatus == .pending
         self.isTranscribing = isTranscribing
         self.notice = notice ?? (isTranscribing ? nil : session.transcriptionStatus.explanation)
         self.polisher = polisher
-        canPolish = polisher?.availability.isAvailable ?? false
+        canPolishOnDevice = polisher?.availability.isAvailable ?? false
         self.session = session
         savedTitle = session.title
         self.directory = directory
@@ -143,6 +167,9 @@ public final class SessionReviewModel: ObservableObject {
         self.actions = actions
         selectedPinID = isTranscribing || session.hasNarrationOrVideo ? nil : session.pins.first?.id
     }
+
+    /// Who rewrites when the user asks.
+    var writerName: String { writer?.api.name ?? "Apple Intelligence, on this Mac" }
 
     var selectedPin: PinItem? { session.pins.first { $0.id == selectedPinID } }
 
@@ -221,7 +248,7 @@ public final class SessionReviewModel: ObservableObject {
         if pin != rechecked { withdrawPolish(of: [id]) }
         let titleSource = session.titleSource
         session.pins[index] = pin
-        if session.titleSource != titleSource { dropGeneratedTitle() }
+        if session.titleSource != titleSource { dropGeneratedText() }
         unsavedPinIDs.insert(id)
         scheduleSave()
     }
@@ -270,7 +297,8 @@ public final class SessionReviewModel: ObservableObject {
 
     /// Also rewrites the pins made from what changed, which are then unsaved too.
     private func setTranscript(_ segments: [TranscriptSegment]) {
-        dropGeneratedTitle()
+        dropGeneratedText()
+        cancelSynthesis()
         let changed = session.setTranscript(segments)
         withdrawPolish(of: changed)
         unsavedPinIDs.formUnion(changed)
@@ -308,51 +336,145 @@ public final class SessionReviewModel: ObservableObject {
 
     // MARK: Polish
 
-    /// Names the session, and polishes every highlight that is still exactly as it was dictated, one after the other.
-    func polishSpokenHighlights() {
-        guard canPolish else { return }
-        generateTitle()
-        polishQueue += session.pins
-            .filter { $0.isUntouchedSpeech && !unsavedPinIDs.contains($0.id) && !isPolishing($0.id) }
-            .map { PolishRequest(pinID: $0.id, isManual: false) }
+    /// Names the session, and polishes every highlight that is still exactly as it was dictated.
+    /// - Parameter writer: Writes them all up in one request. Nil polishes one after the other, on this Mac.
+    func polishSpokenHighlights(with writer: CloudTicketSynthesizer? = nil) {
+        rewrite(
+            session.pins.filter { $0.isUntouchedSpeech && !unsavedPinIDs.contains($0.id) && !isPolishing($0.id) },
+            with: writer, isManual: false
+        )
+    }
+
+    /// Rewrites everything that was dictated, because the user asked. Highlights they have written in stay theirs.
+    func rewriteAll() {
+        guard canRewriteAll, !isRewriting else { return }
+        rewrite(session.pins.filter { $0.rawVoiceTranscript?.isEmpty == false }, with: writer, isManual: true)
+    }
+
+    private func rewrite(_ pins: [PinItem], with writer: CloudTicketSynthesizer?, isManual: Bool) {
+        failedPolishID = nil
+        rewriteNotice = nil
+        synthesisFailure = nil
+        guard let writer, session.hasSpeech else {
+            return polishOnDevice(pins.map(\.id), isManual: isManual, includesTitle: true)
+        }
+        guard synthesis == nil else { return }
+        titling?.cancel()
+        titling = nil
+        synthesis = Synthesis(pinIDs: Set(pins.map(\.id)), isManual: isManual)
+        synthesizing = Task { await synthesize(with: writer) }
+    }
+
+    private func polishOnDevice(_ ids: [PinItem.ID], isManual: Bool, includesTitle: Bool) {
+        guard canPolishOnDevice else { return }
+        if includesTitle { generateTitle(replacing: isManual) }
+        polishQueue += ids.map { PolishRequest(pinID: $0, isManual: isManual) }
         startPolishing()
+    }
+
+    private func synthesize(with writer: CloudTicketSynthesizer) async {
+        // As in `run`: what is still unsaved would undo this on disk.
+        while let synthesis, hasUnsavedTranscript || !unsavedPinIDs.isDisjoint(with: synthesis.pinIDs) {
+            guard await saveEdits() else { return cancelSynthesis() }
+        }
+        guard !Task.isCancelled, synthesis != nil else { return }
+        let input = WholeSessionSynthesisInput(session)
+        let result: Result<SessionSynthesis, any Error>
+        do { result = .success(try await writer.synthesize(input)) } catch { result = .failure(error) }
+        // Nothing is awaited from here until the text is in place, so no edit can slip in between.
+        guard !Task.isCancelled, let synthesis else { return }
+        self.synthesis = nil
+        synthesizing = nil
+        switch result {
+        case .success(let written):
+            apply(written, to: synthesis)
+            await saveEdits()
+        case .failure(let error):
+            let ids = session.pins.map(\.id).filter(synthesis.pinIDs.contains)
+            synthesisFailure = error.localizedDescription
+            rewriteNotice = error.localizedDescription + (canPolishOnDevice ? " Rewritten on this Mac instead." : "")
+            polishOnDevice(ids, isManual: synthesis.isManual, includesTitle: synthesis.includesSessionText)
+        }
+    }
+
+    private func apply(_ written: SessionSynthesis, to synthesis: Synthesis) {
+        var session = session
+        if synthesis.includesSessionText {
+            if let title = written.title, session.title == nil || session.isAutoGeneratedTitle {
+                session.title = title
+                session.isAutoGeneratedTitle = true
+            }
+            if let summary = written.summary {
+                session.summary = summary
+                session.isAutoGeneratedSummary = true
+            }
+        }
+        let context = session.transcriptSegments.map(\.id)
+        for index in session.pins.indices where synthesis.pinIDs.contains(session.pins[index].id) {
+            guard let polished = written.highlights[session.pins[index].index] else { continue }
+            session.pins[index].apply(polished, context: context)
+            if session.pins[index] != self.session.pins[index] { unsavedPinIDs.insert(session.pins[index].id) }
+        }
+        self.session = session
+    }
+
+    private func cancelSynthesis() {
+        synthesizing?.cancel()
+        synthesizing = nil
+        synthesis = nil
+    }
+
+    func removeSummary() {
+        synthesis?.includesSessionText = false
+        session.summary = nil
+        session.isAutoGeneratedSummary = false
+        scheduleSave()
     }
 
     /// Polishes one highlight because the user asked, ahead of any that are waiting.
     func polish(_ id: PinItem.ID) {
         guard canPolish, !isPolishing(id) else { return }
         failedPolishID = nil
-        polishQueue.insert(PolishRequest(pinID: id, isManual: true), at: min(1, polishQueue.count))
+        rewriteNotice = nil
+        synthesisFailure = nil
+        polishQueue.insert(PolishRequest(pinID: id, isManual: true, writer: writer), at: min(1, polishQueue.count))
         startPolishing()
     }
 
-    func isPolishing(_ id: PinItem.ID) -> Bool { polishQueue.contains { $0.pinID == id } }
+    func isPolishing(_ id: PinItem.ID) -> Bool {
+        synthesis?.pinIDs.contains(id) == true || polishQueue.contains { $0.pinID == id }
+    }
 
-    /// Only for a session without a title. Copying and shipping don't wait for it: they export the title as it was when
+    /// Only for a session without a title, unless `replacing` a generated one. Copying and shipping don't wait for it: they export the title as it was when
     /// the user clicked.
-    private func generateTitle() {
-        guard titling == nil, session.title == nil, let polisher else { return }
+    private func generateTitle(replacing: Bool = false) {
+        guard titling == nil, session.title == nil || replacing && session.isAutoGeneratedTitle, let polisher else { return }
         let input = SessionTitleInput(session)
         titling = Task {
             let title = try? await polisher.summarizeSessionTitle(for: input)
             // Nothing is awaited from here until the title is in place, so no edit can slip in between.
             guard !Task.isCancelled else { return }
             titling = nil
-            guard let title else { return }
+            guard let title else {
+                if session.pins.isEmpty, let synthesisFailure { rewriteNotice = synthesisFailure }
+                return
+            }
             session.title = title
             session.isAutoGeneratedTitle = true
             await saveEdits()
         }
     }
 
-    private func dropGeneratedTitle() {
+    private func dropGeneratedText() {
         titling?.cancel()
         titling = nil
-        session.clearGeneratedTitle()
+        synthesis?.includesSessionText = false
+        session.clearGeneratedText()
     }
 
     /// Stops right away. A result still on its way is dropped.
     func cancelPolishing() {
+        cancelSynthesis()
         titling?.cancel()
         titling = nil
         polishing?.cancel()
@@ -363,6 +485,7 @@ public final class SessionReviewModel: ObservableObject {
 
     private func withdrawPolish(of ids: Set<PinItem.ID>) {
         if let failedPolishID, ids.contains(failedPolishID) { self.failedPolishID = nil }
+        synthesis?.pinIDs.subtract(ids)
         let withdrawn = polishQueue.filter { ids.contains($0.pinID) }
         guard !withdrawn.isEmpty else { return }
         for request in withdrawn { rewrites[request.id]?.cancel() }
@@ -370,7 +493,7 @@ public final class SessionReviewModel: ObservableObject {
     }
 
     private func startPolishing() {
-        guard polishing == nil, let polisher, !polishQueue.isEmpty else { return }
+        guard polishing == nil, !polishQueue.isEmpty else { return }
         polishing = Task {
             while !Task.isCancelled, let request = polishQueue.first {
                 await run(request, with: polisher)
@@ -382,7 +505,7 @@ public final class SessionReviewModel: ObservableObject {
         }
     }
 
-    private func run(_ request: PolishRequest, with polisher: any TicketPolishing) async {
+    private func run(_ request: PolishRequest, with polisher: (any TicketPolishing)?) async {
         // Saving a corrected transcript rewrites the pins made from it on disk, which would undo a polish saved with it.
         // And a title the user cleared must be saved as cleared, or the stored pin takes the new one for the user's.
         while polishQueue.contains(request), hasUnsavedTranscript || unsavedPinIDs.contains(request.pinID) {
@@ -391,7 +514,20 @@ public final class SessionReviewModel: ObservableObject {
         guard !Task.isCancelled, polishQueue.contains(request),
               let pin = session.pins.first(where: { $0.id == request.pinID })
         else { return }
-        let rewrite = Task { try? await polisher.polish(TicketInput(pin)) }
+        let input = WholeSessionSynthesisInput(session, includingNoteOf: request.writer == nil ? nil : pin.id)
+        let context = session.transcriptSegments.map(\.id)
+        var isFromCloud = false
+        let rewrite = Task { () -> StructuredTicketResult? in
+            if let writer = request.writer {
+                do {
+                    if let written = try await writer.synthesize(input).highlights[pin.index] {
+                        isFromCloud = true
+                        return written
+                    }
+                } catch { synthesisFailure = error.localizedDescription }
+            }
+            return try? await polisher?.polish(TicketInput(pin))
+        }
         rewrites[request.id] = rewrite
         let polished = await rewrite.value
         rewrites[request.id] = nil
@@ -401,9 +537,10 @@ public final class SessionReviewModel: ObservableObject {
         else { return }
         guard let polished else {
             if request.isManual { failedPolishID = request.pinID }
+            if let synthesisFailure { rewriteNotice = synthesisFailure }
             return
         }
-        session.pins[index].apply(polished)
+        session.pins[index].apply(polished, context: isFromCloud ? context : [])
         guard session.pins[index] != pin else { return }
         unsavedPinIDs.insert(request.pinID)
         await saveEdits()
@@ -411,7 +548,7 @@ public final class SessionReviewModel: ObservableObject {
 
     private func scheduleSave() {
         debounce?.cancel()
-        guard !unsavedPinIDs.isEmpty || hasUnsavedTranscript || hasUnsavedTitle else { return }
+        guard !unsavedPinIDs.isEmpty || hasUnsavedTranscript || hasUnsavedText else { return }
         debounce = Task {
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled else { return }
@@ -426,6 +563,7 @@ public final class SessionReviewModel: ObservableObject {
     public func saveEdits() async -> Bool {
         debounce?.cancel()
         let isSaved = await scheduleWrite {
+            if !self.hasUnsavedTranscript { try await self.saveGeneratedTextIfNeeded() }
             for pin in self.session.pins where self.unsavedPinIDs.contains(pin.id) {
                 try await self.actions.onUpdatePin(pin)
                 self.needsBundleExport = true
@@ -438,7 +576,7 @@ public final class SessionReviewModel: ObservableObject {
                 self.needsBundleExport = true
                 if self.session.transcriptSegments == segments { self.hasUnsavedTranscript = false }
             }
-            try await self.saveTitleIfNeeded()
+            try await self.saveGeneratedTextIfNeeded()
             try await self.exportBundleIfNeeded()
         }.value
         if !isSaved {
@@ -450,10 +588,10 @@ public final class SessionReviewModel: ObservableObject {
         return isSaved
     }
 
-    private var hasUnsavedTitle: Bool { session.title != savedTitle }
+    private var hasUnsavedText: Bool { session.title != savedTitle || session.summary != savedSummary }
 
     var hasUnsavedEdits: Bool {
-        !unsavedPinIDs.isEmpty || hasUnsavedTranscript || hasUnsavedTitle || needsBundleExport
+        !unsavedPinIDs.isEmpty || hasUnsavedTranscript || hasUnsavedText || needsBundleExport
     }
 
     /// Saves until nothing is left to save, including what is typed or still being deleted meanwhile. Returns false,
@@ -466,13 +604,17 @@ public final class SessionReviewModel: ObservableObject {
         return failures == failedWrites
     }
 
-    /// After the transcript, whose own save clears a title made from what it no longer says.
-    private func saveTitleIfNeeded() async throws {
-        guard hasUnsavedTitle else { return }
-        let title = session.title
-        try await actions.onUpdateGeneratedTitle(title)
+    /// Together with the unsaved pins, so a rewrite of the whole session lands on disk at once. After the transcript,
+    /// whose own save clears what was made from what it no longer says.
+    private func saveGeneratedTextIfNeeded() async throws {
+        guard hasUnsavedText else { return }
+        let (title, summary) = (session.title, session.summary)
+        let pins = session.pins.filter { unsavedPinIDs.contains($0.id) }
+        try await actions.onUpdateGeneratedText(title, summary, pins)
         needsBundleExport = true
-        savedTitle = title
+        (savedTitle, savedSummary) = (title, summary)
+        // Typed into again while they saved: still unsaved.
+        for pin in pins where session.pins.contains(pin) { unsavedPinIDs.remove(pin.id) }
     }
 
     private func exportBundleIfNeeded() async throws {
@@ -505,7 +647,7 @@ public final class SessionReviewModel: ObservableObject {
         guard let index = session.pins.firstIndex(where: { $0.id == id }) else { return nil }
         withdrawPolish(of: [id])
         // Stays gone even if the deletion fails: by then, more of what it was made from may be gone too.
-        dropGeneratedTitle()
+        dropGeneratedText()
         let pin = session.pins.remove(at: index)
         let wasUnsaved = unsavedPinIDs.remove(id) != nil
         if selectedPinID == id {
@@ -520,7 +662,7 @@ public final class SessionReviewModel: ObservableObject {
                 throw error
             }
             self.needsBundleExport = true
-            try await self.saveTitleIfNeeded()
+            try await self.saveGeneratedTextIfNeeded()
             try await self.exportBundleIfNeeded()
         }
     }
@@ -529,7 +671,8 @@ public final class SessionReviewModel: ObservableObject {
     /// reached the clipboard; false too when a newer copy replaced this one.
     @discardableResult
     func copyBrief() -> Task<Bool, Never> {
-        copy(session.pins.filter(\.isSelectedForExport).map(\.id), actions.onCopyBrief)
+        cancelSynthesis()
+        return copy(session.pins.filter(\.isSelectedForExport).map(\.id), actions.onCopyBrief)
     }
 
     /// Copies one pin and nothing else, whether or not it is selected. Returns the same as `copyBrief()`.
@@ -579,6 +722,7 @@ public final class SessionReviewModel: ObservableObject {
     func shipToLinear() -> Task<Void, Never> {
         guard !isShipping, canShip else { return Task {} }
         isShipping = true
+        cancelSynthesis()
         errorMessage = nil
         let pinIDs = unshippedSelection
         let reviewed = freeze(pinIDs)
@@ -677,7 +821,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
     }
 
     /// Opens the window, or swaps the session shown if it is already open. Call `finishEditing()` first.
-    public func show(
+    func show(
         session: QASession,
         directory: URL,
         totalBytes: Int,
@@ -685,6 +829,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
         pinShortcut: String = HotKeyBindings().pinIssue.displayString,
         actions: SessionReviewActions,
         polisher: (any TicketPolishing)? = nil,
+        writer: CloudTicketSynthesizer? = nil,
         isTranscribing: Bool = false,
         notice: String? = nil
     ) {
@@ -698,6 +843,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
             isTranscribing: isTranscribing,
             notice: notice
         )
+        model.writer = writer
         self.model = model
 
         let window = window ?? makeWindow()
@@ -770,6 +916,7 @@ public struct SessionReviewView: View {
                     PinDetail(model: model, pin: pin).id(pin.id)
                 } else {
                     DetailHeader(title: "Walkthrough", help: "") {
+                        if model.canRewriteAll, model.session.summary == nil { RewriteAllButton(model: model) }
                         OpenFolderButton(action: model.openFolder)
                     }
                     WalkthroughView(model: model, pinShortcut: pinShortcut)
@@ -811,7 +958,7 @@ private struct PinRail: View {
                     Text(PinpointTheme.relativeDate(model.session.startedAt))
                         .font(.system(size: 14, weight: .semibold))
                     Spacer(minLength: 0)
-                    if model.isTranscribing || !model.polishQueue.isEmpty {
+                    if model.isTranscribing || model.isRewriting {
                         Text(model.isTranscribing ? "Transcribing…" : "Rewriting…").font(.system(size: 12)).foregroundStyle(PinpointTheme.inkSecondary)
                     }
                 }
@@ -996,10 +1143,11 @@ private struct PinHeader: View {
         } else {
             if model.failedPolishID == pin.id {
                 Text("Couldn’t rewrite").font(.system(size: 12)).foregroundStyle(PinpointTheme.inkSecondary)
+                    .help(model.rewriteNotice ?? "")
             }
             Button { model.polish(pin.id) } label: { HeaderLabel("Rewrite") }
                 .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
-                .help("Rewrite this highlight with Apple Intelligence, on this Mac")
+                .help("Rewrite this highlight with \(model.writerName)")
         }
     }
 
@@ -1032,6 +1180,20 @@ private struct DetailHeader<Buttons: View>: View {
         .padding(.leading, 24)
         .padding(.trailing, 14)
         .frame(height: 32)
+    }
+}
+
+private struct RewriteAllButton: View {
+    @ObservedObject var model: SessionReviewModel
+
+    var body: some View {
+        if model.isRewriting {
+            HeaderLabel("Rewriting…").font(.system(size: 12)).foregroundStyle(PinpointTheme.inkSecondary)
+        } else {
+            Button(action: model.rewriteAll) { HeaderLabel("Rewrite All") }
+                .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+                .help("Rewrite the title and every dictated highlight with \(model.writerName). What you wrote yourself stays.")
+        }
     }
 }
 
@@ -1194,7 +1356,7 @@ private struct PinDetail: View {
     }
 }
 
-private struct FieldLabel: View {
+struct FieldLabel: View {
     let text: String
 
     init(_ text: String) { self.text = text }

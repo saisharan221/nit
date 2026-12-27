@@ -57,7 +57,7 @@ struct SessionTranscriber: Sendable {
 
     let provider: TranscriptionProvider
     let models: WhisperModelManager
-    var speechKey: @Sendable (CloudSpeechAPI) -> KeychainRead
+    var speechKey: @Sendable (CloudAPI) -> KeychainRead
     var urlSession = CloudSpeechClient.ephemeralSession
     var cloudPartDuration = CloudSpeechClient.defaultPartDuration
     /// Returns once this Mac may be kept busy. Asked before every piece that is read here.

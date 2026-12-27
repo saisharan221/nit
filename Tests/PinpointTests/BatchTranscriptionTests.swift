@@ -292,7 +292,7 @@ extension LiveSessionTests {
         })
         environment.annotate = { _ in PinDraft() }
         environment.whisper = whisper.backend
-        environment.speechKey = { _ in .missing }
+        environment.cloudKey = { _ in .missing }
         return environment
     }
 
@@ -607,8 +607,8 @@ extension LiveSessionTests {
             return (200, #"{"text":"From the cloud."}"#)
         }
         var environment = environment(whisper)
-        environment.speechKey = { _ in .found(key) }
-        environment.speechSession = StubbedServer.session
+        environment.cloudKey = { _ in .found(key) }
+        environment.cloudSession = StubbedServer.session
         try await withSession(environment) { controller, store, _ in
             try installModel(in: store.baseURL)
             // The second one is still waiting for its turn when the setting changes.
@@ -895,8 +895,8 @@ extension LiveSessionTests {
         let whisper = FakeWhisper([.success([TimedSpeech(start: 0, end: 1, text: "From this Mac.")])])
         await whisper.gate.open()
         var environment = environment(whisper)
-        environment.speechKey = { _ in key }
-        environment.speechSession = StubbedServer.session
+        environment.cloudKey = { _ in key }
+        environment.cloudSession = StubbedServer.session
         if case .found(let key) = key { StubbedServer.answer(key, with: answer) }
         var result: (QASession, String?)?
         try await withSession(environment, configure: { $0.transcriptionProvider = .groq }) { controller, store, _ in
@@ -1033,11 +1033,12 @@ extension LiveSessionTests {
 
 // MARK: - Cloud speech
 
-/// Answers uploads by their API key, so tests can run side by side.
-private final class StubbedServer: URLProtocol, @unchecked Sendable {
+/// Answers requests by their API key, so tests can run side by side.
+final class StubbedServer: URLProtocol, @unchecked Sendable {
     struct Request: Sendable {
         let url: String
         let contentType: String
+        var headers: [String: String] = [:]
         let body: Data
         var text: String { String(decoding: body, as: UTF8.self) }
     }
@@ -1066,11 +1067,13 @@ private final class StubbedServer: URLProtocol, @unchecked Sendable {
             while case let count = stream.read(&chunk, maxLength: chunk.count), count > 0 { body += chunk.prefix(count) }
             stream.close()
         }
-        let answer = Self.lock.withLock { Self.answers[request.value(forHTTPHeaderField: "Authorization") ?? ""] }
+        let key = request.value(forHTTPHeaderField: "Authorization") ?? "Bearer \(request.value(forHTTPHeaderField: "x-api-key") ?? "")"
+        let answer = Self.lock.withLock { Self.answers[key] }
         do {
             guard let answer, let url = request.url else { throw URLError(.badURL) }
             let (status, json) = try answer(Request(
-                url: url.absoluteString, contentType: request.value(forHTTPHeaderField: "Content-Type") ?? "", body: body
+                url: url.absoluteString, contentType: request.value(forHTTPHeaderField: "Content-Type") ?? "",
+                headers: request.allHTTPHeaderFields ?? [:], body: body
             ))
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

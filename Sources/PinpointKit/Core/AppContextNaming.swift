@@ -24,6 +24,12 @@ enum AppContextNaming {
         return step.summary.hasSuffix(browser) ? String(step.summary.dropLast(browser.count)) : step.summary
     }
 
+    /// A window title without the browser some browsers put in it. Nil when that was all it said.
+    static func titleWithoutBrowser(_ title: String) -> String? {
+        let parts = title.split(separator: separator).filter { !isBrowser(appName: String($0)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " | ")
+    }
+
     /// Whether `title` names a browser that `speech` doesn't. "Chrome" said out loud also covers "Google Chrome".
     static func namesUnspokenBrowser(_ title: String, speech: String) -> Bool {
         let spoken = browsers(in: speech)
@@ -120,11 +126,13 @@ enum AppContextNaming {
         "onrender.com", "railway.app",
     ]
 
+    private static var separator: Regex<Substring> { /\s*[|—]\s*|\s+[-–·•]\s+/ }
+
     /// Redacted before it is split, so no part of a secret can end up in a name.
     private static func segments(of title: String) -> [String] {
         SecretRedactor.redactLabelled(title)
             .replacing(/^\(\d+\+?\)\s*/, with: "")
-            .split(separator: /\s*[|—]\s*|\s+[-–·•]\s+/)
+            .split(separator: separator)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter(isProductName)
     }

@@ -8,8 +8,8 @@ public struct SettingsActions {
     public var onSaveLinearKey: @MainActor (String) async throws -> Void
     public var onClearLinearKey: @MainActor () async throws -> Void
     public var onResolveKeyStatus: @MainActor () async -> APIKeyStatus
-    var onSaveSpeechKey: @MainActor (String, CloudSpeechAPI) async throws -> Void
-    var onResolveSpeechKeyStatus: @MainActor (CloudSpeechAPI) async -> APIKeyStatus
+    var onSaveCloudKey: @MainActor (String, CloudAPI) async throws -> Void
+    var onResolveCloudKeyStatus: @MainActor (CloudAPI) async -> APIKeyStatus
     public var onMeasureDiskUsage: @MainActor () async -> Int
     public var onPruneSessions: @MainActor (_ cutoff: Date) async throws -> Int
     public var onOpenDataFolder: @MainActor () -> Void
@@ -17,7 +17,7 @@ public struct SettingsActions {
     /// - Parameters:
     ///   - onSaveSettings: Called on every change; also apply it to whatever is running, hotkeys included.
     ///   - onRecordingShortcut: True while the user is pressing a new shortcut; global hotkeys must be off meanwhile.
-    ///   - onSaveSpeechKey: A blank key deletes the saved one.
+    ///   - onSaveCloudKey: A blank key deletes the saved one.
     ///   - onPruneSessions: Returns how many sessions were deleted.
     init(
         onSaveSettings: @escaping @MainActor (PinpointSettings) throws -> Void,
@@ -25,8 +25,8 @@ public struct SettingsActions {
         onSaveLinearKey: @escaping @MainActor (String) async throws -> Void,
         onClearLinearKey: @escaping @MainActor () async throws -> Void,
         onResolveKeyStatus: @escaping @MainActor () async -> APIKeyStatus,
-        onSaveSpeechKey: @escaping @MainActor (String, CloudSpeechAPI) async throws -> Void = { _, _ in },
-        onResolveSpeechKeyStatus: @escaping @MainActor (CloudSpeechAPI) async -> APIKeyStatus = { _ in APIKeyStatus(.missing as KeychainRead) },
+        onSaveCloudKey: @escaping @MainActor (String, CloudAPI) async throws -> Void = { _, _ in },
+        onResolveCloudKeyStatus: @escaping @MainActor (CloudAPI) async -> APIKeyStatus = { _ in APIKeyStatus(.missing as KeychainRead) },
         onMeasureDiskUsage: @escaping @MainActor () async -> Int,
         onPruneSessions: @escaping @MainActor (_ cutoff: Date) async throws -> Int,
         onOpenDataFolder: @escaping @MainActor () -> Void
@@ -36,8 +36,8 @@ public struct SettingsActions {
         self.onSaveLinearKey = onSaveLinearKey
         self.onClearLinearKey = onClearLinearKey
         self.onResolveKeyStatus = onResolveKeyStatus
-        self.onSaveSpeechKey = onSaveSpeechKey
-        self.onResolveSpeechKeyStatus = onResolveSpeechKeyStatus
+        self.onSaveCloudKey = onSaveCloudKey
+        self.onResolveCloudKeyStatus = onResolveCloudKeyStatus
         self.onMeasureDiskUsage = onMeasureDiskUsage
         self.onPruneSessions = onPruneSessions
         self.onOpenDataFolder = onOpenDataFolder
@@ -733,6 +733,10 @@ private struct VoiceSettings: View {
     @ObservedObject var model: WhisperModelManager
     let polishAvailability: OnDeviceAvailability
     let actions: SettingsActions
+    /// Goes up when a key changes, since speech and summaries may share it.
+    @State private var keyRevision = 0
+
+    private var canPolish: Bool { settings.writingProvider != .appleOnDevice || polishAvailability.isAvailable }
 
     var body: some View {
         SettingsGroup(title: "Voice & Capture") {
@@ -743,8 +747,6 @@ private struct VoiceSettings: View {
             }
             toggle("Record lightweight H.265 video", $settings.recordSessionVideo)
                 .help("The active display, without sound, about 3 MB a minute. It pauses while you type a password.")
-            polishRow
-            RowDivider()
             SettingsRow(title: "Speech engine") {
                 Picker("Speech engine", selection: $settings.transcriptionProvider) {
                     ForEach(TranscriptionProvider.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -754,9 +756,34 @@ private struct VoiceSettings: View {
             }
             RowDivider()
             if let api = settings.transcriptionProvider.cloudAPI {
-                SpeechKeySettings(api: api, actions: actions).id(api.keyAccount)
+                CloudKeySettings(
+                    api: api, caption: "Audio is sent only when you end a session and deleted right after.",
+                    revision: $keyRevision, actions: actions
+                )
+                .id(api.keyAccount)
             } else {
                 localRows
+            }
+            RowDivider()
+            SettingsRow(title: "Ticket summaries") {
+                Picker("Ticket summaries", selection: $settings.writingProvider) {
+                    ForEach(WritingProvider.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+            RowDivider()
+            polishRow
+            if let api = settings.writingProvider.cloudAPI {
+                RowDivider()
+                CloudKeySettings(
+                    api: api,
+                    caption: "Sends only redacted transcript text, page details and recent steps — never audio or screenshots.",
+                    // OpenAI and Groq use the key that speech may already have.
+                    showsSavedKeyAsReady: settings.writingProvider != .anthropic,
+                    revision: $keyRevision, actions: actions
+                )
+                .id(api.keyAccount)
             }
         }
     }
@@ -780,21 +807,26 @@ private struct VoiceSettings: View {
     }
 
     private var polishRow: some View {
-        SettingsRow(title: "Rewrite highlights on-device") {
-            Note(polishAvailability.isAvailable
-                ? "Apple Intelligence ready"
-                : "Requires macOS 26 with Apple Intelligence enabled")
-            Toggle("Rewrite highlights on-device", isOn: $settings.structureTicketsOnDevice)
+        SettingsRow(title: "Rewrite highlights automatically") {
+            if settings.writingProvider == .appleOnDevice {
+                Note(polishAvailability.isAvailable
+                    ? "Apple Intelligence ready"
+                    : "Requires macOS 26 with Apple Intelligence enabled")
+            }
+            Toggle("Rewrite highlights automatically", isOn: $settings.structureTicketsOnDevice)
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .labelsHidden()
-                .disabled(!polishAvailability.isAvailable)
+                .disabled(!canPolish)
         }
         .help(polishHelp)
     }
 
     private var polishHelp: String {
-        switch polishAvailability {
+        if let api = settings.writingProvider.cloudAPI {
+            return "When a session ends, \(api.name) turns what you said into a summary and clear highlights."
+        }
+        return switch polishAvailability {
         case .available: "When a session ends, turns what you said into a clear title and note. Nothing leaves this Mac."
         case .unavailable(let reason): reason
         }
@@ -861,28 +893,40 @@ private struct CaptionRow: View {
     }
 }
 
-/// The key of a cloud speech service.
-private struct SpeechKeySettings: View {
-    let api: CloudSpeechAPI
+/// The key of a cloud service, and what is sent there.
+private struct CloudKeySettings: View {
+    let api: CloudAPI
+    let caption: String
+    /// Says that a key is there instead of asking for one, until the user wants to change it.
+    var showsSavedKeyAsReady = false
+    @Binding var revision: Int
     let actions: SettingsActions
+    @State private var isChangingKey = false
     @State private var key = ""
     @State private var status: APIKeyStatus?
     @State private var error: String?
 
     var body: some View {
         VStack(spacing: 0) {
-            APIKeyRow(placeholder: api.keyPlaceholder, status: status, onSave: save, onClear: { save("") }, key: $key)
+            if showsSavedKeyAsReady, status?.source == .keychain, !isChangingKey {
+                SettingsRow(title: "API key") {
+                    Note("Using your saved \(api.name) key")
+                    SettingsButton("Change", .ghost) { isChangingKey = true }
+                }
+            } else {
+                APIKeyRow(placeholder: api.keyPlaceholder, status: status, onSave: save, onClear: { save("") }, key: $key)
+            }
             if let message = error ?? deniedMessage { InlineError(message: message).padding([.horizontal, .bottom], 12) }
             RowDivider()
             HStack(spacing: 12) {
-                Note("Audio is sent only when you end a session and deleted right after.")
+                Note(caption)
                 Spacer(minLength: 0)
                 SettingsButton("Get Key ↗", .ghost) { NSWorkspace.shared.open(api.keyPage) }
                     .help("Create an API key at \(api.name)")
             }
             .padding(12)
         }
-        .task { status = await actions.onResolveSpeechKeyStatus(api) }
+        .task(id: revision) { status = await actions.onResolveCloudKeyStatus(api) }
     }
 
     private var deniedMessage: String? {
@@ -892,13 +936,14 @@ private struct SpeechKeySettings: View {
     private func save(_ newKey: String) {
         Task {
             do {
-                try await actions.onSaveSpeechKey(newKey, api)
+                try await actions.onSaveCloudKey(newKey, api)
                 key = ""
                 error = nil
+                isChangingKey = false
             } catch {
                 self.error = error.localizedDescription
             }
-            status = await actions.onResolveSpeechKeyStatus(api)
+            revision += 1
         }
     }
 }

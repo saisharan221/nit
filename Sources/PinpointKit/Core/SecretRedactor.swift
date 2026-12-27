@@ -171,6 +171,7 @@ public enum SecretRedactor {
         // The lookahead requires a token-like value so prose such as "the bearer should" survives.
         Rule(#"(?i)\bbearer\s+(?=\S*\d|\S{20})[A-Za-z0-9._~+/=-]+"#, template: "Bearer \(placeholder)"),
         Rule(#"\beyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*){0,4}"#),
+        Rule(#"\bsk-ant-[A-Za-z0-9_-]{12,}"#),
         Rule(#"\bsk[-_](?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{8,}"#),
         Rule(#"\bgsk_[A-Za-z0-9_-]{12,}"#),
         Rule(#"\blin_(?:api|oauth)_[A-Za-z0-9]{6,}"#),
@@ -208,6 +209,7 @@ extension QASession {
     func redacted() -> QASession {
         var session = self
         session.title = title.map(SecretRedactor.redactLabelled)
+        session.summary = summary.map(SecretRedactor.redactLabelled)
         session.pins = pins.map { $0.redacted() }
         session.recentEvents = recentEvents.map { $0.redacted() }
         session.keyframes = keyframes.map { $0.redacted() }

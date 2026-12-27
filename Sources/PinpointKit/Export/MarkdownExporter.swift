@@ -32,7 +32,8 @@ public enum MarkdownExporter {
         }
         if !sections.isEmpty { sections[0] = "## Highlights\n\n" + sections[0] }
         let story = tellsStory ? timeline(of: session, highlights: pins) : nil
-        return ([header, story].compactMap(\.self) + sections).joined(separator: "\n\n---\n\n") + "\n"
+        let summary = tellsStory ? session.exportedSummary.map { "## Summary\n\n\($0)" } : nil
+        return ([header, summary, story].compactMap(\.self) + sections).joined(separator: "\n\n---\n\n") + "\n"
     }
 
     /// The recording's file, if there is one and it is inside the session folder.

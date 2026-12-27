@@ -15,6 +15,8 @@ struct WalkthroughView: View {
                 if let title = model.session.title {
                     Text(title).font(.system(size: 20, weight: .semibold)).textSelection(.enabled)
                 }
+                if let summary = model.session.summary { SummaryBlock(model: model, summary: summary) }
+                if let notice = model.rewriteNotice { Note(notice) }
                 if let player {
                     PlayerView(player: player)
                         .containerRelativeFrame(.vertical) { height, _ in min(max(height * 0.55, 230), 560) }
@@ -67,6 +69,29 @@ struct WalkthroughView: View {
 
     private static func seek(_ player: AVPlayer, to offset: TimeInterval) {
         player.seek(to: CMTime(seconds: offset, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+}
+
+/// What the whole walkthrough comes down to.
+private struct SummaryBlock: View {
+    @ObservedObject var model: SessionReviewModel
+    let summary: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 16) {
+                FieldLabel("Summary")
+                Spacer(minLength: 0)
+                if model.canRewriteAll {
+                    Button("Rewrite", action: model.rewriteAll)
+                        .help("Rewrite the walkthrough with \(model.writerName)")
+                        .disabled(model.isRewriting)
+                }
+                Button("Remove", action: model.removeSummary).help("Remove the summary from this session")
+            }
+            .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+            Text(summary).font(.system(size: 14)).lineSpacing(4).textSelection(.enabled)
+        }
     }
 }
 

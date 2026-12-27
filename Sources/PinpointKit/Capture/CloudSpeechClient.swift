@@ -1,7 +1,7 @@
 import AVFoundation
 
-/// A speech-to-text service that speaks OpenAI's API.
-struct CloudSpeechAPI: Equatable, Sendable {
+/// Something a cloud service does with the user's own API key.
+struct CloudAPI: Equatable, Sendable {
     let name: String
     let endpoint: URL
     let model: String
@@ -9,14 +9,24 @@ struct CloudSpeechAPI: Equatable, Sendable {
     let keyAccount: String
     let keyPage: URL
     let keyPlaceholder: String
+
+    /// Why an answer with this status is no use, without quoting it: it may repeat part of the key.
+    func explanation(of status: Int, for task: String) -> String {
+        switch status {
+        case 200: "\(name) sent an answer Pinpoint couldn’t read."
+        case 401, 403: "\(name) didn’t accept your API key. Check it in Settings."
+        case 429: "\(name) is busy, or your account has reached its limit."
+        default: "\(name) couldn’t \(task) (error \(status))."
+        }
+    }
 }
 
 extension TranscriptionProvider {
     /// Nil for `.local`.
-    var cloudAPI: CloudSpeechAPI? {
+    var cloudAPI: CloudAPI? {
         switch self {
         case .local: nil
-        case .groq: CloudSpeechAPI(
+        case .groq: CloudAPI(
             name: "Groq",
             endpoint: URL(string: "https://api.groq.com/openai/v1/audio/transcriptions")!,
             model: "whisper-large-v3-turbo",
@@ -24,7 +34,7 @@ extension TranscriptionProvider {
             keyPage: URL(string: "https://console.groq.com/keys")!,
             keyPlaceholder: "gsk_…"
         )
-        case .openai: CloudSpeechAPI(
+        case .openai: CloudAPI(
             name: "OpenAI",
             endpoint: URL(string: "https://api.openai.com/v1/audio/transcriptions")!,
             // The only OpenAI model that says when each segment was spoken.
@@ -46,7 +56,7 @@ struct CloudSpeechClient: Sendable {
     /// About 14 MB at `bitRate`. Both services refuse files over 25 MB.
     static let defaultPartDuration: TimeInterval = 3600
 
-    let api: CloudSpeechAPI
+    let api: CloudAPI
     let key: String
     var session = ephemeralSession
     var partDuration = defaultPartDuration
@@ -170,18 +180,9 @@ struct CloudSpeechClient: Sendable {
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200, let answer = try? JSONDecoder().decode(Response.self, from: data), answer.isTranscript else {
-            throw PinpointError.transcriptionFailed(explanation(of: status))
+            throw PinpointError.transcriptionFailed(api.explanation(of: status, for: "transcribe this session"))
         }
         return answer.speech(in: part)
-    }
-
-    private func explanation(of status: Int) -> String {
-        switch status {
-        case 200: "\(api.name) sent an answer Pinpoint couldn’t read."
-        case 401, 403: "\(api.name) didn’t accept your API key. Check it in Settings."
-        case 429: "\(api.name) is busy, or your account has reached its limit."
-        default: "\(api.name) couldn’t transcribe this session (error \(status))."
-        }
     }
 
     private func multipartBody(audio: Data, boundary: String) -> Data {

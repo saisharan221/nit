@@ -47,7 +47,7 @@ public struct APIKeyStatus: Equatable, Sendable {
 
     /// Keeps the last four characters, and nothing at all of a key too short to spare them.
     static func mask(_ key: String) -> String {
-        let prefix = ["lin_api_", "gsk_", "sk-"].first(where: key.hasPrefix) ?? ""
+        let prefix = ["lin_api_", "gsk_", "sk-ant-", "sk-"].first(where: key.hasPrefix) ?? ""
         return prefix + "••••••••" + (key.count >= 20 ? String(key.suffix(4)) : "")
     }
 }

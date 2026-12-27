@@ -22,11 +22,12 @@ enum LinearTicket {
         of session: QASession, pins: [PinItem], video: LinearClient.Recording, assetURLs: [String: String]
     ) -> String {
         let recording = recording(video, assetURLs).map { "## Recording\n\n\($0)" }
+        let summary = session.exportedSummary.map { "## Summary\n\n\($0)" }
         guard !pins.isEmpty else {
-            return joined([recording, narration(of: session).map { "## Summary\n\n\($0)" }])
+            return joined([summary, recording, summary != nil ? nil : narration(of: session).map { "## Summary\n\n\($0)" }])
         }
         // One highlight needs no table of contents.
-        let overview = pins.count == 1 ? nil : "## Overview\n\n" + pins.map {
+        let overview = summary != nil || pins.count == 1 ? summary : "## Overview\n\n" + pins.map {
             "- **\($0.type.label):** \(MarkdownExporter.singleLine($0.displayTitle))"
         }.joined(separator: "\n")
         let sections = pins.map { joined([heading($0, badge: "[\($0.type.label)] "), description(of: $0, assetURLs: assetURLs)]) }
