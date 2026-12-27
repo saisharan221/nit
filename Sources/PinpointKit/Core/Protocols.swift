@@ -131,6 +131,8 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     /// Carries the whole explanation. Never what the server answered, which may repeat part of the API key.
     case transcriptionFailed(String)
     case storageFailed(String)
+    /// A recording of the user's voice that should be gone is still in this folder.
+    case audioNotDeleted(String)
     case webBridgeFailed(port: UInt16, reason: String)
     case sessionNotFound(String)
     case linearAPIKeyMissing
@@ -151,6 +153,8 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
         case .captureFailed(let reason): "Couldn't capture the screen: \(reason)"
         case .voiceUnavailable(let reason): "Dictation is unavailable: \(reason)"
         case .transcriptionFailed(let reason): reason
+        case .audioNotDeleted(let folder):
+            "A recording of your voice couldn't be deleted. Pinpoint tries again when it next opens, or delete it yourself in \(folder)"
         case .storageFailed(let reason): "Couldn't save or read session files: \(reason)"
         case .webBridgeFailed(let port, let reason): "Web Bridge couldn't listen on port \(port): \(reason)"
         case .sessionNotFound(let id): "No session found for “\(id)”."

@@ -52,7 +52,8 @@ enum VideoFormat {
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         configuration.colorSpaceName = CGColorSpace.sRGB
         configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
-        configuration.queueDepth = 2
+        // Room for the frames `VideoFileWriter` holds back, or none would arrive meanwhile.
+        configuration.queueDepth = 6
         configuration.showsCursor = true
         // The microphone belongs to dictation, and nothing else is recorded.
         configuration.capturesAudio = false
@@ -83,10 +84,10 @@ final class SecureInputTimeline: @unchecked Sendable {
     /// Added on both sides of every interval.
     static let padding = CMTime(value: 250, timescale: 1000)
     /// Well under `padding`, since macOS doesn't announce changes.
-    static let sampleInterval: DispatchTimeInterval = .milliseconds(200)
+    static let sampleInterval: DispatchTimeInterval = .milliseconds(50)
 
     private let isOn: @Sendable () -> Bool
-    private let now: @Sendable () -> CMTime
+    let now: @Sendable () -> CMTime
     private let lock = NSLock()
     private var past: [(start: CMTime, end: CMTime)] = []
     private var onSince: CMTime?
@@ -107,7 +108,7 @@ final class SecureInputTimeline: @unchecked Sendable {
     /// Keeps looking until `stop()`, so a change is noticed even while no frame arrives.
     func start() {
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + Self.sampleInterval, repeating: Self.sampleInterval, leeway: .milliseconds(20))
+        timer.schedule(deadline: .now() + Self.sampleInterval, repeating: Self.sampleInterval, leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in self?.sample() }
         lock.withLock { self.timer = timer }
         timer.resume()
@@ -230,9 +231,12 @@ final class VideoRecorder: NSObject, SessionVideoRecording, SCStreamOutput, SCSt
 }
 
 /// Writes frames to an MP4 under a staging name, and gives it its real name only once it is finished and plays.
-/// A frame that can't be encoded right away is dropped, so frames never pile up in memory.
+/// Every frame is held back until it is certain that no password was on screen when it was drawn. At most
+/// `maxHeldFrames` wait, so frames never pile up in memory.
 final class VideoFileWriter: @unchecked Sendable {
     private enum State { case recording, finishing, published, discarded }
+
+    static let maxHeldFrames = 4
 
     /// Everything that touches the writer runs here.
     let queue = DispatchQueue(label: "com.pinpoint.video", qos: .utility)
@@ -246,6 +250,8 @@ final class VideoFileWriter: @unchecked Sendable {
     private let secureInput: SecureInputTimeline
     private let isPlayable: @Sendable (URL) async -> Bool
     private var lastFrameTime: CMTime?
+    /// Oldest first.
+    private var held: [(image: CVPixelBuffer, time: CMTime)] = []
 
     /// Guards what follows, which callers change without waiting for `queue`.
     private let lock = NSLock()
@@ -289,29 +295,47 @@ final class VideoFileWriter: @unchecked Sendable {
 
     var isPublished: Bool { lock.withLock { state == .published } }
 
-    /// Call on `queue`. Returns whether the frame was written.
+    /// Call on `queue`. Returns whether the frame was taken. It is written once it has been held long enough.
     @discardableResult
     func append(_ frame: CVPixelBuffer, at time: CMTime) -> Bool {
         secureInput.sample()
-        guard lock.withLock({ state == .recording && cutoff == nil }), !secureInput.covers(time),
-              writer.status == .writing, input.isReadyForMoreMediaData
-        else { return false }
+        guard lock.withLock({ state == .recording && cutoff == nil }), writer.status == .writing else { return false }
+        let isAllowed = !secureInput.covers(time)
+        if isAllowed { held.append((frame, time)) }
+        let settled = secureInput.now() - SecureInputTimeline.padding
+        while let next = held.first, next.time <= settled, input.isReadyForMoreMediaData { write(held.removeFirst()) }
+        if held.count > Self.maxHeldFrames { held.removeFirst() }
+        return isAllowed
+    }
+
+    private func write(_ frame: (image: CVPixelBuffer, time: CMTime)) {
+        guard !secureInput.covers(frame.time) else { return }
         // The first frame takes a moment to arrive and stands for everything before it.
-        let time = lastFrameTime == nil ? start : time
-        guard lastFrameTime.map({ time > $0 }) ?? true, adaptor.append(frame, withPresentationTime: time) else { return false }
+        let time = lastFrameTime == nil ? start : frame.time
+        guard lastFrameTime.map({ time > $0 }) ?? true, adaptor.append(frame.image, withPresentationTime: time) else { return }
         lastFrameTime = time
-        return true
+    }
+
+    /// Writes what is still held back, giving the encoder a second to keep up.
+    private func writeHeldFrames() {
+        secureInput.sample()
+        let deadline = Date(timeIntervalSinceNow: 1)
+        while !held.isEmpty, writer.status == .writing, Date() < deadline {
+            if input.isReadyForMoreMediaData { write(held.removeFirst()) } else { usleep(5_000) }
+        }
+        held = []
     }
 
     /// Takes no more frames, not even ones already on their way. The last one stays on screen until `time`.
     /// Only the first call counts.
     func cutOff(at time: CMTime) {
         lock.withLock { cutoff = cutoff ?? time }
-        secureInput.stop()
     }
 
     /// Call after `cutOff(at:)`. Returns whether a playable file was written; anything else is deleted.
     func finish() async -> Bool {
+        // The last frames are as old as the rest by then.
+        try? await Task.sleep(for: .seconds(SecureInputTimeline.padding.seconds))
         let isWritten = await withCheckedContinuation { continuation in
             queue.async { [self] in
                 let end: CMTime? = lock.withLock {
@@ -319,6 +343,8 @@ final class VideoFileWriter: @unchecked Sendable {
                     state = .finishing
                     return cutoff
                 }
+                if end != nil { writeHeldFrames() }
+                secureInput.stop()
                 guard let end, let lastFrameTime, writer.status == .writing else {
                     return continuation.resume(returning: false)
                 }
@@ -346,6 +372,7 @@ final class VideoFileWriter: @unchecked Sendable {
         // Now, in case the app quits before the encoder lets go, and again after it has.
         try? FileManager.default.removeItem(at: stagingURL)
         queue.async { [self] in
+            held = []
             if writer.status == .writing { writer.cancelWriting() }
             try? FileManager.default.removeItem(at: stagingURL)
         }

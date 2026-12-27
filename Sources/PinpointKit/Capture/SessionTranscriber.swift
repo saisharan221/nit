@@ -28,60 +28,113 @@ extension SpokenPassage {
     }
 }
 
+/// Why reading a clip stopped, and what was read until then.
+struct InterruptedTranscription: Error {
+    let speech: [TimedSpeech]
+    let reason: any Error
+
+    init(speech: [TimedSpeech], reason: any Error) {
+        self.speech = speech
+        self.reason = reason
+    }
+
+    init(_ error: any Error) { self = error as? Self ?? Self(speech: [], reason: error) }
+}
+
 /// Reads a finished session's clips once, off the main actor.
 struct SessionTranscriber: Sendable {
     struct Outcome: Sendable {
         var passages: [SpokenPassage] = []
         /// Why some words are missing, or came from another engine than the one chosen. For the user.
         var notice: String?
+        fileprivate var isMissingWords = false
+
+        var status: TranscriptionStatus {
+            guard isMissingWords else { return .completed }
+            return passages.isEmpty ? .failed : .partial
+        }
     }
 
     let provider: TranscriptionProvider
     let models: WhisperModelManager
     var speechKey: @Sendable (CloudSpeechAPI) -> KeychainRead
     var urlSession = CloudSpeechClient.ephemeralSession
+    var cloudPartDuration = CloudSpeechClient.defaultPartDuration
+    /// Returns once this Mac may be kept busy. Asked before every piece that is read here.
+    var waitForQuiet: @Sendable () async throws -> Void = {}
 
-    /// A clip that can't be read costs only its own words. Throws only when cancelled.
+    /// A clip that can't be read costs only its own words, and only those not read yet. Throws only when cancelled.
     func transcribe(_ clips: [AudioClip]) async throws -> Outcome {
         var outcome = Outcome()
         var usesCloud = provider != .local
         for clip in clips {
             try Task.checkCancellation()
+            let speech: [TimedSpeech]
             do {
                 guard try clip.containsSpeech() else { continue }
-                var speech: [TimedSpeech]?
-                if usesCloud {
-                    do {
-                        speech = try await cloudClient().transcribe(clip)
-                    } catch {
-                        try Task.checkCancellation()
-                        guard await models.isDownloaded else { throw error }
-                        usesCloud = false
-                        outcome.notice = "\(error.localizedDescription) Your words were transcribed on this Mac instead."
-                    }
-                }
-                let heard = if let speech { speech } else { try await transcribeLocally(clip) }
-                outcome.passages += heard.compactMap { SpokenPassage($0, in: clip) }
+                speech = usesCloud
+                    ? try await transcribeInCloud(clip, usesCloud: &usesCloud, notice: &outcome.notice)
+                    : try await transcribeLocally(clip)
             } catch {
                 try Task.checkCancellation()
-                outcome.notice = "Some of what you said is missing. \(error.localizedDescription)"
+                let interrupted = InterruptedTranscription(error)
+                speech = interrupted.speech
+                outcome.isMissingWords = true
+                outcome.notice = "Some of what you said is missing. \(interrupted.reason.localizedDescription)"
             }
+            outcome.passages += speech.compactMap { SpokenPassage($0, in: clip) }
         }
         return outcome
+    }
+
+    /// Reads the clip on this Mac instead, and all later ones, if the service fails and Whisper is here.
+    private func transcribeInCloud(_ clip: AudioClip, usesCloud: inout Bool, notice: inout String?) async throws -> [TimedSpeech] {
+        do {
+            return try await cloudClient().transcribe(clip)
+        } catch {
+            try Task.checkCancellation()
+            let interrupted = InterruptedTranscription(error)
+            guard await models.isDownloaded else { throw interrupted }
+            usesCloud = false
+            notice = "\(interrupted.reason.localizedDescription) Your words were transcribed on this Mac instead."
+            do {
+                return try await transcribeLocally(clip)
+            } catch {
+                let local = InterruptedTranscription(error)
+                let heardMore = (local.speech.last?.end ?? 0) > (interrupted.speech.last?.end ?? 0)
+                throw InterruptedTranscription(speech: heardMore ? local.speech : interrupted.speech, reason: local.reason)
+            }
+        }
     }
 
     private func cloudClient() throws -> CloudSpeechClient {
         guard let api = provider.cloudAPI else { throw PinpointError.transcriptionFailed("No speech service is chosen.") }
         switch speechKey(api) {
-        case .found(let key): return CloudSpeechClient(api: api, key: key, session: urlSession)
+        case .found(let key): return CloudSpeechClient(api: api, key: key, session: urlSession, partDuration: cloudPartDuration)
         case .denied: throw PinpointError.transcriptionFailed("macOS didn’t let Pinpoint read your \(api.name) API key.")
         case .missing: throw PinpointError.transcriptionFailed("\(api.name) needs an API key. Add it in Settings.")
         }
     }
 
     private func transcribeLocally(_ clip: AudioClip) async throws -> [TimedSpeech] {
+        try await waitForQuiet()
         if await !models.isDownloaded, await models.isRemovedByUser { return try await AppleSpeech.transcribe(clip) }
-        return try await models.loadedRunner().transcribe(clip.samples())
+        let runner = try await models.loadedRunner()
+        var windows = try clip.windows()
+        var speech: [TimedSpeech] = []
+        do {
+            while let window = try windows.next() {
+                guard AudioLevel.containsSpeech(window.samples[...]) else { continue }
+                try await waitForQuiet()
+                try Task.checkCancellation()
+                speech += try await runner.transcribe(window.samples).map {
+                    TimedSpeech(start: window.start + $0.start, end: window.start + $0.end, text: $0.text)
+                }
+            }
+        } catch {
+            throw InterruptedTranscription(speech: speech, reason: error)
+        }
+        return speech
     }
 }
 

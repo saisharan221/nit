@@ -85,7 +85,8 @@ public enum SecretRedactor {
     }
 
     /// Also hides what follows a label like `Password: …`, which `redact` leaves alone since testers write that in notes.
-    /// For generated text and titles, where a wrong guess costs one word and a missed one shows a password.
+    /// For titles, speech, what other apps call their windows, and everything that is exported: there a wrong guess costs
+    /// one word and a missed one shows a password.
     static func redactLabelled(_ text: String) -> String {
         redact(text).replacingOccurrences(of: labelledSecret, with: "$1\(placeholder)", options: .regularExpression)
     }
@@ -140,6 +141,7 @@ public enum SecretRedactor {
         Rule(#"(?i)\bbearer\s+(?=\S*\d|\S{20})[A-Za-z0-9._~+/=-]+"#, template: "Bearer \(placeholder)"),
         Rule(#"\beyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*){0,4}"#),
         Rule(#"\bsk[-_](?=[A-Za-z_-]*\d)[A-Za-z0-9_-]{8,}"#),
+        Rule(#"\bgsk_[A-Za-z0-9_-]{12,}"#),
         Rule(#"\blin_(?:api|oauth)_[A-Za-z0-9]{6,}"#),
         Rule(#"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{6,}"#),
         Rule(#"\bxox[abeprs]-[A-Za-z0-9-]{8,}"#),
@@ -179,7 +181,7 @@ extension QASession {
         session.recentEvents = recentEvents.map { $0.redacted() }
         session.keyframes = keyframes.map { $0.redacted() }
         for index in session.transcriptSegments.indices {
-            session.transcriptSegments[index].text = SecretRedactor.redact(session.transcriptSegments[index].text)
+            session.transcriptSegments[index].text = SecretRedactor.redactLabelled(session.transcriptSegments[index].text)
         }
         return session
     }
@@ -188,15 +190,16 @@ extension QASession {
 extension PinItem {
     func redacted() -> PinItem {
         var pin = self
-        pin.title = SecretRedactor.redact(title)
+        pin.title = SecretRedactor.redactLabelled(title)
         pin.note = SecretRedactor.redact(note)
         pin.expectedBehavior = SecretRedactor.redact(expectedBehavior)
-        pin.rawVoiceTranscript = rawVoiceTranscript.map(SecretRedactor.redact)
-        pin.windowTitle = windowTitle.map(SecretRedactor.redact)
+        pin.rawVoiceTranscript = rawVoiceTranscript.map(SecretRedactor.redactLabelled)
+        pin.appName = SecretRedactor.redactLabelled(appName)
+        pin.windowTitle = windowTitle.map(SecretRedactor.redactLabelled)
         pin.url = url.map(SecretRedactor.sanitizeURL)
         pin.reproSteps = reproSteps.map { $0.redacted() }
         pin.consoleErrors = consoleErrors.map(SecretRedactor.redact)
-        pin.componentHint = componentHint.map(SecretRedactor.redact)
+        pin.componentHint = componentHint.map(SecretRedactor.redactLabelled)
         pin.failedRequests = failedRequests.map { request in
             FailedRequestSummary(
                 method: request.method,
@@ -216,12 +219,12 @@ extension ActionEvent {
             id: id,
             timestamp: timestamp,
             kind: kind,
-            appName: appName,
-            windowTitle: windowTitle.map(SecretRedactor.redact),
+            appName: SecretRedactor.redactLabelled(appName),
+            windowTitle: windowTitle.map(SecretRedactor.redactLabelled),
             url: url.map(SecretRedactor.sanitizeURL),
             elementRole: elementRole,
-            elementTitle: elementTitle.map(SecretRedactor.redact),
-            summary: SecretRedactor.redact(summary)
+            elementTitle: elementTitle.map(SecretRedactor.redactLabelled),
+            summary: SecretRedactor.redactLabelled(summary)
         )
     }
 }
@@ -229,6 +232,7 @@ extension ActionEvent {
 extension KeyframeRef {
     func redacted() -> KeyframeRef {
         var keyframe = self
+        keyframe.appName = SecretRedactor.redactLabelled(appName)
         keyframe.url = url.map(SecretRedactor.sanitizeURL)
         return keyframe
     }

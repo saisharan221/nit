@@ -260,7 +260,8 @@ public enum MCPServer {
         return [
             tool(
                 "pinpoint_list_sessions",
-                "List recent Pinpoint QA sessions, newest first, with their IDs, titles, times, highlight titles and first spoken words.",
+                "List recent Pinpoint QA sessions, newest first, with their IDs, titles, times, highlight titles, first "
+                    + "spoken words and whether everything said is transcribed.",
                 ["limit": ["type": "integer", "minimum": 1, "maximum": 50, "default": 10]]
             ),
             tool(

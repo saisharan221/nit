@@ -68,6 +68,8 @@ public final class SessionController: ObservableObject {
     )
 
     private var liveSessionID: String?
+    /// Who reads what is said in the live session. Changing the setting never sends a recording made before elsewhere.
+    private var sessionProvider = TranscriptionProvider.local
     /// When the live session was ended. From then on nothing more is captured; what was is still being saved.
     private(set) var captureEnd: Date?
     /// The session finalized last, for opening its review.
@@ -196,7 +198,7 @@ public final class SessionController: ObservableObject {
 
     /// The first session ever fetches the model while it is still being recorded.
     private func fetchWhisperIfNeeded() {
-        guard settingsStore.load().transcriptionProvider == .local, !whisperModel.isDownloaded else { return }
+        guard sessionProvider == .local, !whisperModel.isDownloaded else { return }
         whisperModel.downloadIfWanted()
     }
 
@@ -250,11 +252,17 @@ public final class SessionController: ObservableObject {
     /// Finalizes sessions a crash or force-quit left open, so what they captured can still be reviewed and shipped.
     func recoverInterruptedSessions() async {
         // The user's voice never outlives a crash, even if what they said is lost with it.
-        let silenced = await store.discardLeftoverAudio(except: transcribingSessionIDs.union([liveSessionID].compactMap(\.self)))
-        for summary in await store.listSessions(limit: Self.recentSessionLimit) where summary.id != liveSessionID {
+        let (silenced, failure) = await store.discardLeftoverAudio()
+        if let failure { report(failure) }
+        for id in silenced { await giveUpTranscript(of: id) }
+        for summary in await store.listSessions(limit: Self.recentSessionLimit) where !store.isInUse(summary.id) {
+            let isAbandoned = summary.transcriptionStatus == .pending
+            if isAbandoned { await giveUpTranscript(of: summary.id) }
             guard summary.endedAt == nil else {
                 try? await store.discardStagedVideo(sessionID: summary.id)
-                if silenced.contains(summary.id) { _ = try? await store.finalizeSession(id: summary.id, markdown: Self.markdown) }
+                if isAbandoned || silenced.contains(summary.id) {
+                    _ = try? await store.finalizeSession(id: summary.id, markdown: Self.markdown)
+                }
                 continue
             }
             guard let session = try? await store.recoverVideo(sessionID: summary.id),
@@ -293,13 +301,15 @@ public final class SessionController: ObservableObject {
         isTransitioning = true
         defer { isTransitioning = false }
         do {
-            let session = try await store.createSession()
+            let settings = settingsStore.load()
+            let session = try await store.createSession(isRecording: true)
             guard !isQuitting else {
                 try await store.deleteSession(id: session.id)
                 return false
             }
             let status = LiveSessionStatus(startedAt: session.startedAt)
             liveSessionID = session.id
+            sessionProvider = settings.transcriptionProvider
             liveSession = status
             sessionGeneration += 1
             userMutedInSession = false
@@ -307,7 +317,6 @@ public final class SessionController: ObservableObject {
             tracker.start()
             hud.show(status)
             errorMessage = nil
-            let settings = settingsStore.load()
             applyWebBridge(settings)
             registerHotKeys(Set(HotKeyAction.allCases))
             voice.beginSession { [store] in store.audioClipURL($0, sessionID: session.id) }
@@ -351,7 +360,7 @@ public final class SessionController: ObservableObject {
         // A pin still being captured is dropped; a finished one is waited for.
         invalidatePinFlows()
         async let hasVideo = finishVideo()
-        let clips = voice.endSession()
+        let clips = await voice.endSession()
         await pinSaves?.value
         let isRecorded = await hasVideo
         let windows = narrationWindows
@@ -363,14 +372,24 @@ public final class SessionController: ObservableObject {
             } else {
                 try await store.discardStagedVideo(sessionID: id)
             }
-            try await store.updateSession(id) { $0.recentEvents = events }
+            try await store.updateSession(id) {
+                $0.recentEvents = events
+                $0.transcriptionStatus = clips.isEmpty ? .none : .pending
+            }
             let session = try await store.finalizeSession(id: id, endedAt: endedAt, markdown: Self.markdown)
             finalizedSessionID = id
-            if !clips.isEmpty { startTranscribing(clips, of: session, windows: windows) }
+            if clips.isEmpty {
+                discardAudio(of: id)
+                await store.release(id)
+            } else {
+                startTranscribing(clips, of: session, windows: windows, provider: sessionProvider)
+            }
             await refreshRecentSessions()
         } catch {
-            store.discardTemporaryAudio(sessionID: id)
             report(error)
+            discardAudio(of: id)
+            if !clips.isEmpty { await giveUpTranscript(of: id) }
+            await store.release(id)
         }
     }
 
@@ -378,7 +397,6 @@ public final class SessionController: ObservableObject {
     private func stopCapturing() {
         cutOffCapture()
         sessionGeneration += 1
-        _ = voice.endSession()
         narrationWindows = [:]
         liveSession = nil
         liveSessionID = nil
@@ -418,12 +436,15 @@ public final class SessionController: ObservableObject {
 
     // MARK: Transcription
 
-    private func startTranscribing(_ clips: [AudioClip], of session: QASession, windows: [PinItem.ID: NarrationWindow]) {
+    private func startTranscribing(
+        _ clips: [AudioClip], of session: QASession, windows: [PinItem.ID: NarrationWindow], provider: TranscriptionProvider
+    ) {
         let id = session.id
         transcribingSessionIDs.insert(id)
         let task = Task { [previous = lastTranscription] in
             await previous?.value
-            await transcribe(clips, of: session, windows: windows)
+            await transcribe(clips, of: session, windows: windows, provider: provider)
+            await store.release(id)
             transcriptions[id] = nil
             editedWhileTranscribing[id] = nil
             transcribingSessionIDs.remove(id)
@@ -438,30 +459,65 @@ public final class SessionController: ObservableObject {
     }
 
     /// The recordings are gone before the bundle is written, however this ends.
-    private func transcribe(_ clips: [AudioClip], of session: QASession, windows: [PinItem.ID: NarrationWindow]) async {
+    private func transcribe(
+        _ clips: [AudioClip], of session: QASession, windows: [PinItem.ID: NarrationWindow], provider: TranscriptionProvider
+    ) async {
         do {
-            if let outcome = try? await hear(clips, sessionID: session.id) {
+            if let outcome = try? await hear(clips, sessionID: session.id, provider: provider) {
                 transcriptionNotices[session.id] = outcome.notice
-                let transcript = SessionTranscript(outcome.passages, startedAt: session.startedAt, windows: windows)
+                let transcript = SessionTranscript(
+                    outcome.passages, startedAt: session.startedAt, windows: windows, status: outcome.status
+                )
                 try await save(transcript, sessionID: session.id)
             } else {
                 transcriptionNotices[session.id] = "Transcribing was stopped, so what you said is missing."
+                await giveUpTranscript(of: session.id)
             }
             try await store.finalizeSession(id: session.id, markdown: Self.markdown)
             await refreshRecentSessions()
         } catch {
             transcriptionNotices[session.id] = "What you said couldn’t be saved. \(error.localizedDescription)"
+            await giveUpTranscript(of: session.id)
         }
     }
 
-    private func hear(_ clips: [AudioClip], sessionID: String) async throws -> SessionTranscriber.Outcome {
-        defer { store.discardTemporaryAudio(sessionID: sessionID) }
+    private func hear(
+        _ clips: [AudioClip], sessionID: String, provider: TranscriptionProvider
+    ) async throws -> SessionTranscriber.Outcome {
+        defer { discardAudio(of: sessionID) }
         return try await SessionTranscriber(
-            provider: settingsStore.load().transcriptionProvider,
+            provider: provider,
             models: whisperModel,
             speechKey: environment.speechKey,
-            urlSession: environment.speechSession
+            urlSession: environment.speechSession,
+            waitForQuiet: { [weak self] in try await self?.waitUntilNotRecording() }
         ).transcribe(clips)
+    }
+
+    /// Reading speech keeps the Mac busy, which would show in a recording made meanwhile.
+    private func waitUntilNotRecording() async throws {
+        while liveSession != nil {
+            let (recording, end) = AsyncStream.makeStream(of: Void.self)
+            let subscription = $liveSession.sink { if $0 == nil { end.finish() } }
+            for await _ in recording {}
+            subscription.cancel()
+            try Task.checkCancellation()
+        }
+    }
+
+    /// Reports a recording of the user's voice that is still there afterwards.
+    private func discardAudio(of id: String) {
+        do { try store.discardTemporaryAudio(sessionID: id) } catch { report(error) }
+    }
+
+    /// Nobody is going to read what was said in this session any more.
+    private func giveUpTranscript(of id: String) async {
+        _ = try? await store.updateSession(id) {
+            switch $0.transcriptionStatus {
+            case .completed, .partial: break
+            case .none, .pending, .failed: $0.transcriptionStatus = $0.transcriptSegments.isEmpty ? .failed : .partial
+            }
+        }
     }
 
     /// Goes through the open review, if there is one, so an edit saved there earlier can't land on top of this.
@@ -484,13 +540,17 @@ public final class SessionController: ObservableObject {
         for id in transcriptions.keys { cancelTranscription(of: id) }
         await lastTranscription.value(within: .seconds(2))
         // A last compressed copy may have been written since.
-        for id in transcribingSessionIDs { store.discardTemporaryAudio(sessionID: id) }
+        for id in transcribingSessionIDs {
+            discardAudio(of: id)
+            await giveUpTranscript(of: id)
+            _ = try? await store.finalizeSession(id: id, markdown: Self.markdown)
+        }
     }
 
     private func cancelTranscription(of id: String) {
         guard let task = transcriptions[id] else { return }
         task.cancel()
-        store.discardTemporaryAudio(sessionID: id)
+        discardAudio(of: id)
     }
 
     // MARK: Video
@@ -725,13 +785,15 @@ public final class SessionController: ObservableObject {
     private func discardSession(_ id: String) async {
         // First, so nothing said for a cancelled pin is still written while the session is being deleted.
         stopCapturing()
+        _ = await voice.endSession()
         recording?.discard()
         recording = nil
         _ = await finishVideo()
         await keyframeTask?.value
         // Even if the rest of the folder can't be deleted.
-        store.discardTemporaryAudio(sessionID: id)
+        discardAudio(of: id)
         do { try await store.deleteSession(id: id) } catch { report(error) }
+        await store.release(id)
     }
 
     // MARK: Review
@@ -745,7 +807,7 @@ public final class SessionController: ObservableObject {
     private func showReview(of id: String) async throws {
         if review.reveal(sessionID: id) { return }
         guard await review.finishEditing() else { return }
-        let wasTranscribing = transcribingSessionIDs.contains(id)
+        let wasTranscribing = try await isTranscriptPending(id)
         var session = try await store.loadSession(id: id)
         if wasTranscribing, !transcribingSessionIDs.contains(id) { session = try await store.loadSession(id: id) }
         review.show(
@@ -846,7 +908,7 @@ public final class SessionController: ObservableObject {
     private func writeBrief(
         of id: String, reviewed: QASession? = nil, copyGeneration: Int
     ) async throws -> Bool {
-        try requireTranscript(of: id)
+        try await requireTranscript(of: id)
         let stored = try await store.loadSession(id: id)
         let session = reviewed.map(stored.asReviewed) ?? stored
         guard session.pins.isEmpty || session.hasExportableContent else {
@@ -860,7 +922,7 @@ public final class SessionController: ObservableObject {
     private func writePin(
         _ pinID: PinItem.ID, of id: String, reviewed: QASession, copyGeneration: Int
     ) async throws -> Bool {
-        try requireTranscript(of: id)
+        try await requireTranscript(of: id)
         let session = try await store.loadSession(id: id).asReviewed(reviewed)
         guard let pin = session.pins.first(where: { $0.id == pinID }) else {
             throw PinpointError.storageFailed("this pin no longer exists.")
@@ -870,9 +932,18 @@ public final class SessionController: ObservableObject {
     }
 
     /// Nothing leaves Pinpoint with half of what was said missing.
-    private func requireTranscript(of id: String) throws {
-        guard transcribingSessionIDs.contains(id) else { return }
+    private func requireTranscript(of id: String) async throws {
+        guard try await isTranscriptPending(id) else { return }
         throw PinpointError.nothingToExport("What you said is still being transcribed. Try again in a moment.")
+    }
+
+    /// A session left pending by a Pinpoint that is gone is given up instead.
+    private func isTranscriptPending(_ id: String) async throws -> Bool {
+        if transcribingSessionIDs.contains(id) { return true }
+        guard try await store.loadSession(id: id).transcriptionStatus == .pending else { return false }
+        if store.isInUse(id) { return true }
+        await giveUpTranscript(of: id)
+        return false
     }
 
     /// Returns false, leaving the clipboard alone, when a newer copy was requested meanwhile.
@@ -899,7 +970,7 @@ public final class SessionController: ObservableObject {
     private func ship(
         _ pinIDs: [PinItem.ID], of id: String, reviewed: QASession, grouped: Bool
     ) async throws -> QASession {
-        try requireTranscript(of: id)
+        try await requireTranscript(of: id)
         guard !isShipping else { throw PinpointError.linearRequestFailed("Pins are already being shipped.") }
         isShipping = true
         defer { isShipping = false }

@@ -194,7 +194,8 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         var visible: EventTracker.TrackedApp? = browser
         var active: EventTracker.TrackedApp?
         let tracker = EventTracker(
-            lookUpURL: { _, _ in "https://app.test/chat" }, frontmostApp: { active }, topVisibleApp: { visible }
+            lookUpURL: { _, _ in "https://app.test/chat" }, frontmostApp: { active }, topVisibleApp: { visible },
+            isOnScreen: { _ in true }
         )
         var context = await tracker.currentContext()
         #expect(context.appName == "Strawberry" && context.url == "https://app.test/chat")
@@ -211,6 +212,39 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
 
         let lost = EventTracker(lookUpURL: { _, _ in nil }, frontmostApp: { nil }, topVisibleApp: { nil })
         #expect(await lost.currentContext().appName == "Unknown")
+    }
+
+    @MainActor private final class Screen {
+        var visible: EventTracker.TrackedApp?
+        var isLastActiveThere = true
+        init(visible: EventTracker.TrackedApp?) { self.visible = visible }
+    }
+
+    /// L2: the app under test quit, or its last window was closed, while Pinpoint was in front.
+    @Test func anAppThatIsGoneIsNoLongerNamed() async {
+        let gone = EventTracker.TrackedApp(pid: -5, name: "Gone", bundleID: "com.example.gone")
+        let editor = EventTracker.TrackedApp(pid: -6, name: "Editor", bundleID: "com.example.editor")
+        let screen = Screen(visible: gone)
+        let tracker = EventTracker(
+            lookUpURL: { _, _ in nil }, frontmostApp: { nil }, topVisibleApp: { screen.visible }, isOnScreen: { _ in screen.isLastActiveThere }
+        )
+        tracker.start()
+        screen.visible = editor
+        #expect(await tracker.currentContext().appName == "Gone")
+        screen.isLastActiveThere = false
+        #expect(await tracker.currentContext().appName == "Editor")
+        tracker.stop()
+
+        // No such process.
+        let real = EventTracker(lookUpURL: { _, _ in nil }, frontmostApp: { nil }, topVisibleApp: { screen.visible })
+        screen.visible = gone
+        real.start()
+        screen.visible = editor
+        #expect(await real.currentContext().appName == "Editor")
+        real.stop()
+
+        #expect(EventTracker.hasWindow(-5, in: [Self.window(pid: -6), Self.window(pid: -5)]))
+        #expect(!EventTracker.hasWindow(-5, in: [Self.window(pid: -6), Self.window(pid: -5, layer: 25), Self.window(pid: -5, alpha: 0)]))
     }
 
     @Test func scrubsEverythingItStoresAndReports() async throws {

@@ -78,7 +78,7 @@ private func tone(seconds: Double, amplitude: Float, sampleRate: Int = PCMResamp
         #expect(meter.level == 0)
     }
 
-    @Test func resamplesTheMicrophoneTo16kMono() throws {
+    @Test func resamplesTheMicrophoneTo16kMono() async throws {
         let input = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
         let buffer = try #require(AVAudioPCMBuffer(pcmFormat: input, frameCapacity: 4800))
         buffer.frameLength = 4800
@@ -89,13 +89,15 @@ private func tone(seconds: Double, amplitude: Float, sampleRate: Int = PCMResamp
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let writer = AudioClipWriter { folder.appending(path: "audio.tmp-\($0).wav") }
-        writer.open()
+        let generation = writer.open()
         let levels = LevelLog()
-        let sink = AudioTapSink(inputFormat: input, writer: writer, onLevel: { levels.append($0) })
-        for _ in 0..<10 { sink.receive(buffer) }
+        let sink = AudioTapSink(inputFormat: input, writer: writer, generation: generation, onLevel: { levels.append($0) })
+        for index in 0..<10 {
+            sink.receive(buffer, at: AVAudioTime(hostTime: mach_absolute_time() + AVAudioTime.hostTime(forSeconds: Double(index) / 10)))
+        }
 
         // One second of audio, less the converter's filter delay of a few milliseconds.
-        let clips = writer.finish()
+        let clips = await writer.finish()
         #expect(clips.count == 1)
         #expect(try abs(clips[0].samples().count - 16_000) < 320)
         // Ten buffers in a burst are reported once, not ten times.
@@ -295,7 +297,13 @@ private final class LevelLog: @unchecked Sendable {
         let began = Date()
         let runner = try await model.loadedRunner()
         let loaded = Date()
-        let speech = try await runner.transcribe(clip.samples())
+        var speech: [TimedSpeech] = []
+        var windows = try clip.windows()
+        while let window = try windows.next() {
+            speech += try await runner.transcribe(window.samples).map {
+                TimedSpeech(start: window.start + $0.start, end: window.start + $0.end, text: $0.text)
+            }
+        }
         print("whisper: load \(loaded.timeIntervalSince(began)) s, read \(Date().timeIntervalSince(loaded)) s")
         for line in speech { print("whisper: [\(line.start)–\(line.end)] \(line.text)") }
         #expect(speech.contains { $0.start > 30 })

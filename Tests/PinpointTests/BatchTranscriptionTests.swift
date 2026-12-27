@@ -19,6 +19,28 @@ extension SessionStore {
     }
 }
 
+extension AudioClipWriter {
+    func append(_ sound: AVAudioPCMBuffer, endingAt end: Date) { append(sound, startingAt: end - sound.seconds) }
+}
+
+@MainActor
+extension SessionAudioRecorder {
+    func append(_ sound: AVAudioPCMBuffer, endingAt end: Date) { append(sound, startingAt: end - sound.seconds) }
+}
+
+extension AVAudioPCMBuffer {
+    fileprivate var seconds: Double { Double(frameLength) / format.sampleRate }
+}
+
+extension AudioClip {
+    func samples() throws -> [Float] {
+        var windows = try windows()
+        var samples: [Float] = []
+        while let window = try windows.next() { samples += window.samples }
+        return samples
+    }
+}
+
 private let start = Date(timeIntervalSince1970: 1_798_000_000)
 
 private func sound(_ seconds: Double, amplitude: Float = 0.2) throws -> AVAudioPCMBuffer {
@@ -40,15 +62,15 @@ private func audioFiles(in folder: URL) -> [String] {
     ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix("audio.tmp-") }.sorted()
 }
 
-private func clip(in folder: URL, _ sounds: [AVAudioPCMBuffer]) throws -> AudioClip {
+private func clip(in folder: URL, _ sounds: [AVAudioPCMBuffer]) async throws -> AudioClip {
     let writer = AudioClipWriter { folder.appending(path: "audio.tmp-\($0).wav") }
     writer.open()
     var end = start
     for sound in sounds {
         end += Double(sound.frameLength) / Double(PCMResampler.sampleRate)
-        try writer.append(sound, endingAt: end)
+        writer.append(sound, endingAt: end)
     }
-    return try #require(writer.finish().first)
+    return try #require(await writer.finish().first)
 }
 
 @MainActor
@@ -115,7 +137,7 @@ private func installModel(_ variant: WhisperModelVariant = .accurate, in base: U
             writer.open()
             try writer.append(sound(0.5, amplitude: 0), endingAt: start + 20)
 
-            let clips = writer.finish()
+            let clips = await writer.finish()
             #expect(clips.map(\.startedAt) == [start + 10, start + 19.5])
             #expect(audioFiles(in: folder) == ["audio.tmp-1.wav", "audio.tmp-2.wav"])
             #expect(try clips.map { try $0.samples().count } == [32_000, 8_000])
@@ -132,7 +154,109 @@ private func installModel(_ variant: WhisperModelVariant = .accurate, in base: U
             let writer = AudioClipWriter { folder.appending(path: "audio.tmp-\($0).wav") }
             writer.open()
             for end in [1.0, 2, 600] { try writer.append(sound(1), endingAt: start + end) }
-            #expect(writer.finish().map(\.startedAt) == [start, start + 599])
+            #expect(await writer.finish().map(\.startedAt) == [start, start + 599])
+        }
+    }
+
+    /// H1: nobody but the user can read a recording, from the start.
+    @Test func recordingsAreReadableOnlyByTheUser() async throws {
+        try await withFolder { folder in
+            @Sendable func permissions(_ name: String) throws -> Int? {
+                try FileManager.default.attributesOfItem(atPath: folder.appending(path: name).path)[.posixPermissions] as? Int
+            }
+            let writer = AudioClipWriter { folder.appending(path: "audio.tmp-\($0).wav") }
+            writer.open()
+            try writer.append(sound(1), endingAt: start)
+            writer.queue.sync {}
+            // Still being written.
+            #expect(try permissions("audio.tmp-1.wav") == 0o600)
+            let clip = try #require(await writer.finish().first)
+
+            let uploaded = Log<Int?>()
+            let key = "gsk_\(UUID().uuidString)"
+            StubbedServer.answer(key) { _ in
+                uploaded.append(try permissions("audio.tmp-1-1.m4a"))
+                return (200, #"{"text":"Hi."}"#)
+            }
+            let api = try #require(TranscriptionProvider.groq.cloudAPI)
+            _ = try await CloudSpeechClient(api: api, key: key, session: StubbedServer.session).transcribe(clip)
+            #expect(uploaded.values == [0o600])
+        }
+    }
+
+    /// H1: the file exists before the audio framework opens it.
+    @Test func aRecordingThatCannotBeOpenedLeavesNoFile() async throws {
+        try await withFolder { folder in
+            let url = folder.appending(path: "audio.tmp-1.m4a")
+            #expect(throws: (any Error).self) {
+                try TemporaryAudioFile.create(at: url, settings: [AVFormatIDKey: kAudioFormatMPEGLayer3, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1])
+            }
+            let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            #expect(files.isEmpty)
+        }
+    }
+
+    /// H2: with the disk stuck, neither the audio thread nor the main thread waits, and nothing heard is lost.
+    @MainActor
+    @Test func aSlowDiskNeverHoldsUpTheMicrophone() async throws {
+        try await withFolder { folder in
+            let voice = SessionAudioRecorder()
+            var isSuspended = true
+            let writer = AudioClipWriter { folder.appending(path: "audio.tmp-\($0).wav") }
+            writer.queue.suspend()
+            defer { if isSuspended { writer.queue.resume() } }
+            let first = writer.open()
+            try writer.append(sound(1), startingAt: start, generation: first)
+            #expect(audioFiles(in: folder).isEmpty)
+            writer.close()
+            let second = writer.open()
+            // Late audio of the microphone that was turned off.
+            try writer.append(sound(1), startingAt: start + 1, generation: first)
+            try writer.append(sound(2), startingAt: start + 5, generation: second)
+            writer.close()
+            writer.queue.resume()
+            isSuspended = false
+            let clips = await writer.finish()
+            #expect(clips.map(\.startedAt) == [start, start + 5])
+            #expect(try clips.map { try $0.samples().count } == [16_000, 32_000])
+
+            voice.beginSession { folder.appending(path: "audio.tmp-9\($0).wav") }
+            voice.beginClip(continuous: true)
+            try voice.append(sound(1), startingAt: start)
+            voice.stop()
+            #expect(await voice.endSession().count == 1)
+        }
+    }
+
+    /// H2: the time a sound was heard counts, not when its callback got its turn.
+    @Test func lateCallbacksDoNotShiftWhatWasSaid() async throws {
+        try await withFolder { folder in
+            let writer = AudioClipWriter { folder.appending(path: "audio.tmp-\($0).wav") }
+            let sink = AudioTapSink(inputFormat: PCMResampler.outputFormat, writer: writer, generation: writer.open(), onLevel: { _ in })
+            let now = mach_absolute_time()
+            let heardAt = Date() - 8
+            // Eight seconds late, and all at once.
+            for index in 0..<3 {
+                sink.receive(try sound(1), at: AVAudioTime(hostTime: now - AVAudioTime.hostTime(forSeconds: 8 - Double(index))))
+            }
+            let clips = await writer.finish()
+            try #require(clips.count == 1)
+            #expect(abs(clips[0].startedAt.timeIntervalSince(heardAt)) < 0.2)
+        }
+    }
+
+    /// M1: an hour of speech is never in memory at once.
+    @Test func aLongClipIsReadInWindowsCutAtAPause() async throws {
+        try await withFolder { folder in
+            let clip = try await clip(in: folder, [sound(25), sound(1, amplitude: 0), sound(40)])
+            var windows = try clip.windows()
+            var read: [(start: Double, seconds: Double)] = []
+            while let window = try windows.next() { read.append((window.start, Double(window.samples.count) / 16_000)) }
+            #expect(read.count >= 3 && read.allSatisfy { $0.seconds <= 29 })
+            #expect(abs(read[0].seconds - 25.5) < 0.1)
+            // Without a gap or an overlap.
+            #expect(zip(read, read.dropFirst()).allSatisfy { abs($0.start + $0.seconds - $1.start) < 0.001 })
+            #expect(abs(read.reduce(0) { $0 + $1.seconds } - 66) < 0.001)
         }
     }
 
@@ -314,7 +438,8 @@ extension LiveSessionTests {
                 #expect(result.pins[1].note == "Mine" && result.pins[2].note.isEmpty)
                 #expect(result.pins[0].note.contains("ord") && result.pins[3].note.contains("ord"))
                 #expect(!result.pins[0].isSelectedForExport)
-                #expect(result.transcriptSegments.map(\.text) == [words])
+                // In pieces, since several highlights quote it.
+                #expect(result.transcriptSegments.map(\.text).joined(separator: " ") == words)
             }
         }
     }
@@ -450,6 +575,7 @@ extension LiveSessionTests {
             let live = try #require(await store.listSessions(limit: 1).first).id
             controller.voice.beginClip(continuous: true)
             try controller.voice.append(sound(1), endingAt: Date())
+            await waitUntil { !audioFiles(in: store.directory(for: live)).isEmpty }
 
             await controller.recoverInterruptedSessions()
             for id in ids { #expect(audioFiles(in: store.directory(for: id)).isEmpty) }
@@ -459,7 +585,272 @@ extension LiveSessionTests {
         }
     }
 
+    // MARK: Review findings
+
+    private func settings(_ controller: SessionController, _ provider: TranscriptionProvider) -> PinpointSettings {
+        var settings = PinpointSettings()
+        settings.hotKeys = controller.shortcuts
+        settings.webBridgeEnabled = false
+        settings.transcriptionProvider = provider
+        return settings
+    }
+
+    /// C1: chosen when the recording began, however long it waits to be read.
+    @Test func aLocalRecordingIsNeverUploadedAfterSwitchingToACloudService() async throws {
+        let whisper = FakeWhisper([
+            .success([TimedSpeech(start: 0, end: 1, text: "First.")]), .success([TimedSpeech(start: 0, end: 1, text: "Second.")]),
+        ])
+        let uploads = Log<String>()
+        let key = "gsk_\(UUID().uuidString)"
+        StubbedServer.answer(key) {
+            uploads.append($0.url)
+            return (200, #"{"text":"From the cloud."}"#)
+        }
+        var environment = environment(whisper)
+        environment.speechKey = { _ in .found(key) }
+        environment.speechSession = StubbedServer.session
+        try await withSession(environment) { controller, store, _ in
+            try installModel(in: store.baseURL)
+            // The second one is still waiting for its turn when the setting changes.
+            for _ in 0..<2 {
+                try await begin(controller)
+                controller.voice.beginClip(continuous: true)
+                try controller.voice.append(sound(1), endingAt: Date())
+                await end(controller)
+            }
+            try controller.applySettings(settings(controller, .groq))
+            await whisper.gate.open()
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            #expect(uploads.values.isEmpty)
+            var texts: Set<String> = []
+            for summary in await store.listSessions() {
+                texts.formUnion(try await store.loadSession(id: summary.id).transcriptSegments.map(\.text))
+            }
+            #expect(texts == ["First.", "Second."])
+
+            // From the next recording on, the new choice counts.
+            try await begin(controller)
+            controller.voice.beginClip(continuous: true)
+            try controller.voice.append(sound(1), endingAt: Date())
+            await end(controller)
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            #expect(uploads.values.count == 1)
+        }
+    }
+
+    /// H1: a recording that can't be deleted is never passed over in silence.
+    @Test func audioThatCannotBeDeletedIsReported() async throws {
+        let whisper = FakeWhisper([.success([TimedSpeech(start: 0, end: 1, text: "Hi.")])])
+        try await withSession(environment(whisper)) { controller, store, _ in
+            try await begin(controller)
+            controller.voice.beginClip(continuous: true)
+            try controller.voice.append(sound(1), endingAt: Date())
+            await end(controller)
+            let id = try await onlySession(store).id
+            let file = store.audioClipURL(1, sessionID: id).path
+            #expect(chflags(file, UInt32(UF_IMMUTABLE)) == 0)
+            defer { chflags(file, 0) }
+            await whisper.gate.open()
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            #expect(controller.errorMessage?.contains("couldn't be deleted") == true)
+
+            // The next launch tries again.
+            #expect(chflags(file, 0) == 0)
+            await controller.recoverInterruptedSessions()
+            #expect(audioFiles(in: store.directory(for: id)).isEmpty)
+        }
+    }
+
+    /// H1: whatever a compressed copy is called, and even in a folder that lost its permissions.
+    @Test func everySweepFindsEveryRecording() async throws {
+        try await withSession(environment(FakeWhisper())) { _, store, _ in
+            let id = try await store.createSession().id
+            let folder = store.directory(for: id)
+            #expect(try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int == 0o700)
+            for name in ["audio.tmp-1.wav", "upload.m4a"] { try Data("voice".utf8).write(to: folder.appending(path: name)) }
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+            #expect(try store.discardTemporaryAudio(sessionID: id))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).allSatisfy {
+                !$0.hasSuffix(".wav") && !$0.hasSuffix(".m4a")
+            })
+            #expect(try !store.discardTemporaryAudio(sessionID: id))
+        }
+    }
+
+    /// H5: what readers are told comes from the session, saved together with its words.
+    @Test func theTranscriptsStateIsSavedWithItsWords() async throws {
+        let whisper = FakeWhisper([.failure(.broken), .success([TimedSpeech(start: 0, end: 1, text: "Second.")]), .failure(.broken)])
+        try await withSession(environment(whisper)) { controller, store, _ in
+            @MainActor func record(clips: Int) async throws -> String {
+                try await begin(controller)
+                let id = try #require(await store.listSessions().first { $0.endedAt == nil }).id
+                for index in 0..<clips {
+                    controller.voice.beginClip(continuous: true)
+                    try controller.voice.append(sound(1), endingAt: Date() + Double(index) * 10)
+                    controller.voice.stop()
+                }
+                await end(controller)
+                return id
+            }
+            let half = try await record(clips: 2)
+            #expect(try await store.loadSession(id: half).transcriptionStatus == .pending)
+            #expect(await store.listSessions(limit: 1).first?.transcriptionStatus == .pending)
+            await whisper.gate.open()
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            let session = try await store.loadSession(id: half)
+            #expect(session.transcriptionStatus == .partial && session.transcriptSegments.map(\.text) == ["Second."])
+            let bundle = try String(contentsOf: store.directory(for: half).appending(path: "bundle.md"), encoding: .utf8)
+            #expect(bundle.contains("Incomplete."))
+
+            let broken = try await record(clips: 1)
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            #expect(try await store.loadSession(id: broken).transcriptionStatus == .failed)
+            // Whisper has nothing more to say, which is a complete answer.
+            let quiet = try await record(clips: 1)
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            #expect(try await store.loadSession(id: quiet).transcriptionStatus == .completed)
+            let silent = try await record(clips: 0)
+            #expect(try await store.loadSession(id: silent).transcriptionStatus == .none)
+        }
+    }
+
+    /// H5: files on disk say nothing about the transcript, and older sessions still open.
+    @Test func readersGoByTheSavedState() async throws {
+        try await withSession(environment(FakeWhisper())) { controller, store, _ in
+            let id = try await store.createSession().id
+            let directory = store.directory(for: id)
+            func session(_ status: TranscriptionStatus) async throws -> QASession {
+                try await store.updateSession(id) { $0.transcriptionStatus = status }
+                return try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
+            }
+            func fromMCP() async throws -> String {
+                let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pinpoint_get_session","arguments":{"sessionId":"\#(id)"}}}"#
+                return try #require(await MCPServer.handleRequestLine(request, store: store))
+            }
+            let pending = try await session(.pending)
+            #expect(MarkdownExporter.renderSession(pending, sessionDirectory: directory).contains("Still being written"))
+            #expect(try await fromMCP().contains("Still being written"))
+            let model = SessionReviewModel(
+                session: pending, directory: directory, totalBytes: 0, groupIssues: false, actions: controller.reviewActions(for: id)
+            )
+            #expect(model.isTranscribing && !model.canCopy)
+
+            // Left over from a crash.
+            try Data("voice".utf8).write(to: directory.appending(path: "audio.tmp-1.wav"))
+            let done = try await session(.completed)
+            #expect(!MarkdownExporter.renderSession(done, sessionDirectory: directory).contains("**Transcript:**"))
+            #expect(try await !fromMCP().contains("**Transcript:**"))
+            #expect(try await MarkdownExporter.renderSession(session(.failed), sessionDirectory: directory).contains("Missing."))
+
+            var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder.pinpoint.encode(done)) as? [String: Any])
+            json["transcriptionStatus"] = nil
+            func decoded() throws -> QASession {
+                try JSONDecoder.pinpoint.decode(QASession.self, from: JSONSerialization.data(withJSONObject: json))
+            }
+            #expect(try decoded().transcriptionStatus == .none)
+            json["transcriptSegments"] = try JSONSerialization.jsonObject(
+                with: JSONEncoder.pinpoint.encode([TranscriptSegment(offsetSeconds: 1, text: "Hi.")])
+            )
+            #expect(try decoded().transcriptionStatus == .completed)
+        }
+    }
+
+    /// H5: a crash while transcribing never leaves a session waiting for words that won't come.
+    @Test func anAbandonedTranscriptIsGivenUp() async throws {
+        try await withSession(environment(FakeWhisper())) { controller, store, _ in
+            let id = try await store.createSession().id
+            try await store.updateSession(id) { $0.transcriptionStatus = .pending }
+            try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
+            #expect(await controller.copyBrief(id).value)
+            #expect(try await store.loadSession(id: id).transcriptionStatus == .failed)
+
+            try await store.updateSession(id) { $0.transcriptionStatus = .pending }
+            try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
+            await controller.recoverInterruptedSessions()
+            #expect(try await store.loadSession(id: id).transcriptionStatus == .failed)
+            let bundle = try String(contentsOf: store.directory(for: id).appending(path: "bundle.md"), encoding: .utf8)
+            #expect(bundle.contains("Missing."))
+        }
+    }
+
+    /// M4: a second Pinpoint opened meanwhile leaves the first one's session alone.
+    @Test func anotherPinpointNeverTouchesASessionInUse() async throws {
+        let whisper = FakeWhisper([.success([TimedSpeech(start: 0, end: 1, text: "Still here.")])])
+        try await withSession(environment(whisper)) { controller, store, _ in
+            let other = SessionStore(baseURL: store.baseURL)
+            let defaults = try #require(UserDefaults(suiteName: store.baseURL.lastPathComponent))
+            let second = SessionController(
+                store: other, settingsStore: SettingsStore(defaults: defaults), environment: environment(FakeWhisper())
+            )
+            try await begin(controller)
+            let id = try #require(await store.listSessions(limit: 1).first).id
+            controller.voice.beginClip(continuous: true)
+            try controller.voice.append(sound(1), endingAt: Date())
+            await waitUntil { !audioFiles(in: store.directory(for: id)).isEmpty }
+            await pin(controller)
+            await controller.pinSaves?.value
+
+            // While it is recorded, and while it is read.
+            for isRecording in [true, false] {
+                if !isRecording { await end(controller) }
+                await second.recoverInterruptedSessions()
+                #expect(try await other.pruneSessions(olderThan: .distantFuture) == 0)
+                #expect(audioFiles(in: store.directory(for: id)) == ["audio.tmp-1.wav"])
+                let session = try await store.loadSession(id: id)
+                #expect((session.endedAt == nil) == isRecording)
+                #expect(session.transcriptionStatus == (isRecording ? .none : .pending))
+                #expect(other.isInUse(id))
+            }
+            await whisper.gate.open()
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            #expect(try await store.loadSession(id: id).transcriptSegments.map(\.text) == ["Still here."])
+            #expect(!other.isInUse(id))
+            #expect(!FileManager.default.fileExists(atPath: store.directory(for: id).appending(path: ".active.lock").path))
+        }
+    }
+
+    /// M4: what a crash leaves behind is only a file. The lock went with the process.
+    @Test func aCrashedSessionDoesNotLookBusy() async throws {
+        try await withSession(environment(FakeWhisper())) { _, store, _ in
+            let id = try await store.createSession().id
+            try Data().write(to: store.directory(for: id).appending(path: ".active.lock"))
+            #expect(!store.isInUse(id))
+        }
+    }
+
+    /// M5: Whisper pauses between two windows for as long as something is being recorded.
+    @Test func whisperWaitsWhileANewSessionIsRecorded() async throws {
+        let whisper = FakeWhisper()
+        try await withSession(environment(whisper)) { controller, store, _ in
+            try await begin(controller)
+            controller.voice.beginClip(continuous: true)
+            try controller.voice.append(sound(40), endingAt: Date() + 40)
+            await end(controller)
+            await waitUntil { whisper.heard.count == 1 }
+            let first = try await onlySession(store).id
+
+            try await begin(controller)
+            await whisper.gate.open()
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(whisper.heard.count == 1 && controller.transcribingSessionIDs == [first])
+            await end(controller)
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            #expect(whisper.heard.count == 2 && abs(whisper.heard.reduce(0, +) - 40) < 0.001)
+            #expect(try await store.loadSession(id: first).transcriptionStatus == .completed)
+        }
+    }
+
     // MARK: Cloud
+
+    /// H4: some services report an error with status 200.
+    @Test(arguments: [
+        #"{"error":{"message":"over quota"}}"#, #"{"error":"over quota","text":""}"#, "{}", #"{"text":null}"#, #"{"segments":[{"start":0}]}"#,
+    ])
+    func anErrorDressedAsSuccessFallsBackToThisMac(answer: String) async throws {
+        let result = try await cloudSession(key: .found("gsk_\(UUID().uuidString)"), isModelDownloaded: true) { _ in (200, answer) }
+        #expect(result.session.transcriptSegments.map(\.text) == ["From this Mac."])
+        #expect(result.session.transcriptionStatus == .completed)
+    }
 
     /// - Returns: The finished session, the notice in its review, and how often Whisper was loaded and asked.
     private func cloudSession(
@@ -677,7 +1068,7 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
     func uploadsCompressedAudioAsAForm(provider: TranscriptionProvider, url: String, model: String) async throws {
         try await withFolder { folder in
             let requests = Log<StubbedServer.Request>()
-            let clip = try clip(in: folder, [sound(4)])
+            let clip = try await clip(in: folder, [sound(4)])
             let speech = try await client(provider) {
                 requests.append($0)
                 return (200, #"{"task":"transcribe","duration":4.0,"text":"One. Two.","segments":[{"id":0,"start":0.5,"end":1.25,"text":" One."},{"id":1,"start":2,"end":3,"text":" Two."}]}"#)
@@ -705,7 +1096,7 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
 
     @Test func textWithoutSegmentsCoversTheWholeClip() async throws {
         try await withFolder { folder in
-            let clip = try clip(in: folder, [sound(2)])
+            let clip = try await clip(in: folder, [sound(2)])
             let speech = try await client { _ in (200, #"{"text":"All of it."}"#) }.transcribe(clip)
             #expect(speech == [TimedSpeech(start: 0, end: 2, text: "All of it.")])
         }
@@ -714,7 +1105,7 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
     @Test func aLongClipIsSentInPartsCutAtAPause() async throws {
         try await withFolder { folder in
             let requests = Log<Int>()
-            let clip = try clip(in: folder, [sound(3), sound(1, amplitude: 0), sound(2)])
+            let clip = try await clip(in: folder, [sound(3), sound(1, amplitude: 0), sound(2)])
             var client = try client {
                 requests.append($0.body.count)
                 return (200, #"{"segments":[{"start":0.5,"end":1,"text":"Part \#(requests.values.count)"}]}"#)
@@ -726,10 +1117,46 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
         }
     }
 
+    /// H4: made-up times stay inside the recording.
+    @Test func impossibleTimesAreNotBelieved() async throws {
+        try await withFolder { folder in
+            let clip = try await clip(in: folder, [sound(4)])
+            let speech = try await client { _ in
+                (200, """
+                    {"segments":[{"start":-5,"end":1,"text":"A"},{"start":2,"end":1e300,"text":"B"},{"start":"NaN","end":3,"text":"C"},
+                    {"start":3,"end":1,"text":"D"},{"start":86400,"end":86401,"text":"E"},{"text":"F"}]}
+                    """)
+            }.transcribe(clip)
+            try #require(speech.map(\.text) == ["A", "B", "C", "D", "E", "F"])
+            #expect(speech.allSatisfy { $0.start >= 0 && $0.end >= $0.start && $0.end <= 4 })
+            #expect(speech[0] == TimedSpeech(start: 0, end: 1, text: "A") && speech[3].start == 3)
+        }
+    }
+
+    /// H4: with nothing on this Mac to take over, what the service read before it failed is kept.
+    @MainActor
+    @Test func aLaterPartThatFailsKeepsTheEarlierOnes() async throws {
+        try await withFolder { folder in
+            let clip = try await clip(in: folder, [sound(3), sound(1, amplitude: 0), sound(2)])
+            let requests = Log<Int>()
+            let key = "gsk_\(UUID().uuidString)"
+            StubbedServer.answer(key) {
+                requests.append($0.body.count)
+                return requests.values.count == 1 ? (200, #"{"segments":[{"start":0.5,"end":1,"text":"Kept."}]}"#) : (500, "{}")
+            }
+            let model = WhisperModelManager(variant: .accurate, baseURL: folder, backend: FakeWhisper().backend)
+            let outcome = try await SessionTranscriber(
+                provider: .groq, models: model, speechKey: { _ in .found(key) }, urlSession: StubbedServer.session, cloudPartDuration: 2
+            ).transcribe([clip])
+            #expect(outcome.passages.map(\.text) == ["Kept."] && outcome.status == .partial)
+            #expect(outcome.notice?.hasPrefix("Some of what you said is missing.") == true)
+        }
+    }
+
     @Test(arguments: [401, 403, 429, 500, 200])
     func errorsNeverRepeatTheKeyOrTheAnswer(status: Int) async throws {
         try await withFolder { folder in
-            let clip = try clip(in: folder, [sound(1)])
+            let clip = try await clip(in: folder, [sound(1)])
             let key = "gsk_secret\(status)"
             let client = try client(key: key) { _ in (status, "Incorrect API key provided: \(key)") }
             let error = await #expect(throws: PinpointError.self) { try await client.transcribe(clip) }
@@ -742,7 +1169,7 @@ private final class Log<Value: Sendable>: @unchecked Sendable {
     @Test(arguments: [(URLError.Code.timedOut, "too long"), (.notConnectedToInternet, "couldn’t be reached")])
     func explainsAMissingConnection(code: URLError.Code, message: String) async throws {
         try await withFolder { folder in
-            let clip = try clip(in: folder, [sound(1)])
+            let clip = try await clip(in: folder, [sound(1)])
             let client = try client { _ in throw URLError(code) }
             let error = await #expect(throws: PinpointError.self) { try await client.transcribe(clip) }
             #expect(error?.errorDescription?.contains(message) == true)

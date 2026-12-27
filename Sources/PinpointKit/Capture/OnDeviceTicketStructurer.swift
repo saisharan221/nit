@@ -225,7 +225,9 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
         let title = VoiceFeedbackStructurer.title(from: SecretRedactor.redactLabelled(draft.title))
         var note = VoiceFeedbackStructurer.structure(SecretRedactor.redactLabelled(draft.observed)).note
         var expected = VoiceFeedbackStructurer.structure(SecretRedactor.redactLabelled(draft.expectedBehavior)).note
-        guard !title.isEmpty, !note.isEmpty, !contradicts(title, speech), !contradicts(note, speech) else {
+        guard !title.isEmpty, !note.isEmpty, !contradicts(title, speech), !contradicts(note, speech),
+              !AppContextNaming.namesUnspokenBrowser(title, speech: speech)
+        else {
             throw Failure.unusable
         }
         if isFragment(expected) || contradicts(expected, speech) || !isWish(expected, statedIn: speech) { expected = "" }
@@ -239,11 +241,20 @@ public struct OnDeviceTicketStructurer: TicketPolishing {
         )
     }
 
-    /// Whether `text` is too short to say what should happen, or stops in the middle of saying it.
+    /// Whether `text` stops in the middle of saying what should happen. "It should work." doesn't, "from other" does.
     private static func isFragment(_ text: String) -> Bool {
         let words = SentenceEnd.words(text).filter { WhisperTextFilter.hasWords(String($0)) }
-        return words.count < 4 || words.last.map(SentenceEnd.isOpenEnded) == true
+        guard words.count >= 2, let first = words.first, let last = words.last, !SentenceEnd.isOpenEnded(last) else { return true }
+        guard words.count < 4 else { return false }
+        return SentenceEnd.isOpenEnded(first) && !["a", "an", "the"].contains(first.lowercased())
+            || wantsMore.contains(last.lowercased().filter(\.isLetter))
     }
+
+    /// Words that few short sentences end on.
+    private static let wantsMore: Set = [
+        "other", "another", "take", "get", "make", "use", "have", "need", "want", "give", "put", "add", "let", "be", "should",
+        "must", "could", "would", "can", "in", "into", "at", "by", "its", "their", "than",
+    ]
 
     /// The model likes to turn "it's cut off" into "it should be fully visible". An expectation only counts when the
     /// tester voiced one, mostly in the same words.

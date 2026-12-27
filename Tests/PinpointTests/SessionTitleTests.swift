@@ -101,6 +101,19 @@ private func summary(_ session: QASession) -> SessionSummary {
         #expect(summary(session).displayTitle == "Export is dead.")
     }
 
+    /// M2: which browser it was says nothing about what was tested.
+    @Test(arguments: ["Google Chrome", "Strawberry", "Safari"])
+    func aBrowserNeverNamesASession(browser: String) {
+        let session = QASession(id: "s", keyframes: [.init(relativePath: "keyframes/kf-001.jpg", appName: browser, byteSize: 1)])
+        #expect(summary(session).appName == browser || summary(session).appName == nil)
+        #expect(!summary(session).displayTitle.contains(browser))
+        var stored = summary(session)
+        if stored.appName == nil { return }
+        #expect(stored.displayTitle == "Walkthrough")
+        stored = summary(QASession(id: "s"))
+        #expect(stored.displayTitle == "Session")
+    }
+
     @Test func speechAroundNoiseSurvives() {
         #expect(WhisperTextFilter.clean("The modal is broken. [BLANK_AUDIO", hadSpeech: true) == "The modal is broken.")
         #expect(WhisperTextFilter.clean("AUDIO] The modal is broken.", hadSpeech: true) == "The modal is broken.")

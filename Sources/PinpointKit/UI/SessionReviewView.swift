@@ -130,8 +130,9 @@ public final class SessionReviewModel: ObservableObject {
         isTranscribing: Bool = false,
         notice: String? = nil
     ) {
+        let isTranscribing = isTranscribing || session.transcriptionStatus == .pending
         self.isTranscribing = isTranscribing
-        self.notice = notice
+        self.notice = notice ?? (isTranscribing ? nil : session.transcriptionStatus.explanation)
         self.polisher = polisher
         canPolish = polisher?.availability.isAvailable ?? false
         self.session = session

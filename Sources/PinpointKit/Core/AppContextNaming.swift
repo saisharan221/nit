@@ -48,7 +48,8 @@ enum AppContextNaming {
     static func productNames(in places: [Place]) -> [String] {
         var counts: [String: Int] = [:]
         for place in places where !isBrowser(appName: place.appName) && !["", "Unknown"].contains(place.appName) {
-            counts[place.appName, default: 0] += 1
+            let name = SecretRedactor.redactLabelled(place.appName)
+            if !name.contains(SecretRedactor.placeholder) { counts[name, default: 0] += 1 }
         }
         let pages = places.filter { isBrowser(appName: $0.appName) }.map(Page.init)
         for pages in Dictionary(grouping: pages, by: \.site).values {

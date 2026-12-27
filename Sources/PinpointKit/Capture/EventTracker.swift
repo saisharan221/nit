@@ -22,6 +22,7 @@ public final class EventTracker: EventTracking {
     private let navigationSettleDelay: Duration
     private let findFrontmostApp: @MainActor () -> TrackedApp?
     private let findTopVisibleApp: @MainActor () -> TrackedApp?
+    private let isOnScreen: @MainActor (TrackedApp) -> Bool
     /// Signals queued or being processed, so a pin can wait briefly for the click right before it.
     private var pendingSignals = 0
     private var idleWaiters: [AsyncStream<Void>.Continuation] = []
@@ -40,12 +41,19 @@ public final class EventTracker: EventTracking {
         frontmostApp: @escaping @MainActor () -> TrackedApp? = {
             NSWorkspace.shared.frontmostApplication.flatMap(TrackedApp.init)
         },
-        topVisibleApp: @escaping @MainActor () -> TrackedApp? = { EventTracker.topVisibleApp(in: EventTracker.onScreenWindows()) }
+        topVisibleApp: @escaping @MainActor () -> TrackedApp? = { EventTracker.topVisibleApp(in: EventTracker.onScreenWindows()) },
+        isOnScreen: @escaping @MainActor (TrackedApp) -> Bool = { app in
+            guard let running = NSRunningApplication(processIdentifier: app.pid), !running.isTerminated,
+                  running.bundleIdentifier == app.bundleID
+            else { return false }
+            return EventTracker.hasWindow(app.pid, in: EventTracker.onScreenWindows())
+        }
     ) {
         self.lookUpURL = lookUpURL
         self.navigationSettleDelay = navigationSettleDelay
         findFrontmostApp = frontmostApp
         findTopVisibleApp = topVisibleApp
+        self.isOnScreen = isOnScreen
     }
 
     // MARK: Lifecycle
@@ -155,10 +163,12 @@ public final class EventTracker: EventTracking {
 
     /// For a pin: reads the browser URL fresh instead of trusting a lookup from up to half a second ago.
     public func currentContext() async -> (appName: String, windowTitle: String?, url: String?) {
-        guard let app = findFrontmostApp() ?? currentApp ?? findTopVisibleApp() else { return ("Unknown", nil, nil) }
+        // The app under test may have quit or been hidden since it was last active.
+        let lastActive = currentApp.flatMap { isOnScreen($0) ? $0 : nil }
+        guard let app = findFrontmostApp() ?? lastActive ?? findTopVisibleApp() else { return ("Unknown", nil, nil) }
         async let title = Self.windowTitle(pid: app.pid)
         async let url = readURL(of: app, fresh: true)
-        return await (app.name, title.map(Self.cleaned), url)
+        return await (Self.cleaned(app.name), title.map(Self.cleaned), url)
     }
 
     private func signalProcessed() {
@@ -236,7 +246,7 @@ public final class EventTracker: EventTracking {
 
     /// One line, secrets removed before truncating so a cut can't hide one from the redactor.
     nonisolated static func cleaned(_ text: String) -> String {
-        let line = SecretRedactor.redact(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+        let line = SecretRedactor.redactLabelled(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
         return line.count > 120 ? line.prefix(119) + "…" : line
     }
 
@@ -396,11 +406,15 @@ public final class EventTracker: EventTracking {
         in windows: [[CFString: Any]],
         resolve: (pid_t) -> TrackedApp? = { NSRunningApplication(processIdentifier: $0).flatMap(TrackedApp.init) }
     ) -> TrackedApp? {
-        windows.lazy
-            .filter { $0[kCGWindowLayer] as? Int == 0 && $0[kCGWindowAlpha] as? Double != 0 }
-            .compactMap { $0[kCGWindowOwnerPID] as? pid_t }
-            .compactMap(resolve)
-            .first
+        windows.lazy.filter(isVisible).compactMap { $0[kCGWindowOwnerPID] as? pid_t }.compactMap(resolve).first
+    }
+
+    static func hasWindow(_ pid: pid_t, in windows: [[CFString: Any]]) -> Bool {
+        windows.contains { $0[kCGWindowOwnerPID] as? pid_t == pid && isVisible($0) }
+    }
+
+    private static func isVisible(_ window: [CFString: Any]) -> Bool {
+        window[kCGWindowLayer] as? Int == 0 && window[kCGWindowAlpha] as? Double != 0
     }
 }
 

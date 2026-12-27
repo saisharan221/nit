@@ -11,6 +11,8 @@ public actor SessionStore {
     public nonisolated let baseURL: URL
     private var maxUnpinnedKeyframes: Int
     private let fileManager = FileManager.default
+    /// Held from the start of a recording until everything said in it has been read.
+    private var locks: [String: SessionLock] = [:]
 
     private static let bundleName = "bundle.md"
     private static let videoName = "recording.mp4"
@@ -37,7 +39,8 @@ public actor SessionStore {
 
     // MARK: Recording
 
-    public func createSession(startedAt: Date = Date()) throws -> QASession {
+    /// - Parameter isRecording: Marks the session as in use, for other Pinpoints too, until `release(_:)`.
+    public func createSession(startedAt: Date = Date(), isRecording: Bool = false) throws -> QASession {
         let session = QASession(id: Self.makeID(for: startedAt), startedAt: startedAt)
         let directory = directory(for: session.id)
         try storage {
@@ -49,9 +52,21 @@ public actor SessionStore {
                     attributes: [.posixPermissions: 0o700]
                 )
             }
+            try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            if isRecording { locks[session.id] = try SessionLock(in: directory) }
         }
         try write(session)
         return session
+    }
+
+    /// Nobody is recording or transcribing the session any more.
+    func release(_ id: String) {
+        locks.removeValue(forKey: id)?.release()
+    }
+
+    /// Whether any running Pinpoint is recording or transcribing the session.
+    nonisolated func isInUse(_ id: String) -> Bool {
+        Self.isValidID(id) && SessionLock.isHeld(in: directory(for: id))
     }
 
     /// Saves a keyframe, then evicts the oldest unpinned keyframes beyond the cap.
@@ -152,23 +167,43 @@ public actor SessionStore {
     }
 
     /// Deletes every recording of the user's voice in a session's folder. Not isolated, so it can run in a `defer`.
-    /// Returns whether there was any.
+    /// Returns whether there was any. Throws if some is still there afterwards.
     @discardableResult
-    nonisolated func discardTemporaryAudio(sessionID: String) -> Bool {
-        guard Self.isValidID(sessionID), Self.isContained(directory(for: sessionID).path, in: sessionsURL) else { return false }
-        let files = Self.temporaryAudio(in: directory(for: sessionID))
-        for file in files { try? FileManager.default.removeItem(at: file) }
-        return !files.isEmpty
+    nonisolated func discardTemporaryAudio(sessionID: String) throws -> Bool {
+        let directory = directory(for: sessionID)
+        guard Self.isValidID(sessionID), Self.isContained(directory.path, in: sessionsURL) else { return false }
+        let found = Self.temporaryAudio(in: directory)
+        var remaining = found
+        for _ in 0..<3 where !remaining.isEmpty {
+            for file in remaining { try? FileManager.default.removeItem(at: file) }
+            remaining = Self.temporaryAudio(in: directory)
+            if !remaining.isEmpty {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            }
+        }
+        guard remaining.isEmpty else { throw PinpointError.audioNotDeleted(directory.path) }
+        return !found.isEmpty
     }
 
-    /// Deletes what a crash left behind, in any session but `active` ones. Returns the sessions that had some.
-    func discardLeftoverAudio(except active: Set<String>) -> Set<String> {
-        Set(sessionIDs().filter { !active.contains($0) && discardTemporaryAudio(sessionID: $0) })
+    /// Deletes what a crash left behind, in any session that isn't in use. Returns the sessions that had some, and why
+    /// any of it is still there.
+    func discardLeftoverAudio() -> (sessions: Set<String>, failure: (any Error)?) {
+        var sessions: Set<String> = []
+        var failure: (any Error)?
+        for id in sessionIDs() where !isInUse(id) {
+            do {
+                if try discardTemporaryAudio(sessionID: id) { sessions.insert(id) }
+            } catch {
+                sessions.insert(id)
+                failure = error
+            }
+        }
+        return (sessions, failure)
     }
 
     static func temporaryAudio(in directory: URL) -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .filter { $0.hasPrefix(temporaryAudioPrefix) }
+            .filter { $0.hasPrefix(temporaryAudioPrefix) || $0.hasSuffix(".m4a") }
             .map(directory.appendingPathComponent)
     }
 
@@ -283,14 +318,15 @@ public actor SessionStore {
         let directory = try validatedDirectory(for: id)
         guard fileManager.fileExists(atPath: directory.path) else { throw PinpointError.sessionNotFound(id) }
         try storage { try fileManager.removeItem(at: directory) }
+        release(id)
         try repairLatest()
     }
 
-    /// Deletes sessions started before `cutoff`, returning how many. Pass the live session as `activeSessionID`.
+    /// Deletes sessions started before `cutoff`, returning how many. Sessions in use are kept.
     @discardableResult
     public func pruneSessions(olderThan cutoff: Date, activeSessionID: String? = nil) throws -> Int {
         let expired = sessionIDs().filter { id in
-            guard id != activeSessionID else { return false }
+            guard id != activeSessionID, !isInUse(id) else { return false }
             return startDate(ofSession: id) < cutoff
         }
         for id in expired { try deleteSession(id: id) }
@@ -459,5 +495,38 @@ public actor SessionStore {
         return files?.reduce(0) { total, file in
             total + ((try? (file as? URL)?.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
         } ?? 0
+    }
+}
+
+/// Tells every running Pinpoint that a session's folder is in use. macOS drops it when the process ends, however that
+/// happens, so a session that crashed never looks busy.
+final class SessionLock: Sendable {
+    private static let name = ".active.lock"
+
+    private let descriptor: Int32
+    private let path: String
+
+    init(in directory: URL) throws {
+        path = directory.appendingPathComponent(Self.name).path
+        descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        guard flock(descriptor, LOCK_EX) == 0 else {
+            let code = errno
+            close(descriptor)
+            throw POSIXError(.init(rawValue: code) ?? .EIO)
+        }
+    }
+
+    /// Call once.
+    func release() {
+        unlink(path)
+        close(descriptor)
+    }
+
+    static func isHeld(in directory: URL) -> Bool {
+        let descriptor = open(directory.appendingPathComponent(name).path, O_RDONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        return flock(descriptor, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK
     }
 }

@@ -18,25 +18,60 @@ struct SessionTranscript: Equatable, Sendable {
 
     let segments: [TranscriptSegment]
     let quotes: [PinItem.ID: Quote]
+    let status: TranscriptionStatus
 
-    init(_ passages: [SpokenPassage], startedAt: Date, windows: [PinItem.ID: NarrationWindow]) {
-        let segments = passages.sorted { $0.startedAt < $1.startedAt }.map { passage in
-            (passage, TranscriptSegment(offsetSeconds: max(0, passage.startedAt.timeIntervalSince(startedAt)), text: passage.text))
-        }
-        self.segments = segments.map(\.1)
+    init(
+        _ passages: [SpokenPassage], startedAt: Date, windows: [PinItem.ID: NarrationWindow],
+        status: TranscriptionStatus = .completed
+    ) {
+        let passages = passages.sorted { $0.startedAt < $1.startedAt }
         let pins = windows.sorted { $0.value.pinnedAt < $1.value.pinnedAt }
-        let finished = NarrationFinisher.finish(pins.map(\.value), passages: segments.map(\.0))
+        let finished = NarrationFinisher.finish(pins.map(\.value), passages: passages)
+        // Where each segment is from.
+        var pieces: [(passage: Int, words: Range<Int>)] = []
+        var segments: [TranscriptSegment] = []
+        for (index, passage) in passages.enumerated() {
+            let quoted = finished.compactMap { $0?.quoted[index] }
+            for (words, piece) in passage.split(for: quoted) {
+                pieces.append((index, words))
+                segments.append(TranscriptSegment(offsetSeconds: max(0, piece.startedAt.timeIntervalSince(startedAt)), text: piece.text))
+            }
+        }
+        self.segments = segments
+        self.status = status
         quotes = Dictionary(uniqueKeysWithValues: zip(pins, finished).compactMap { pin, finished in
-            finished.map { (pin.key, Quote(narration: $0.narration, sources: $0.sources.map { segments[$0].1.id })) }
+            finished.map { finished in
+                let sources = zip(pieces, segments).filter { finished.quoted[$0.0.passage]?.overlaps($0.0.words) == true }
+                return (pin.key, Quote(narration: finished.narration, sources: sources.map(\.1.id)))
+            }
         })
     }
+}
+
+extension SpokenPassage {
+    /// One piece for each stretch that other highlights quote, so correcting the words of one never touches another's.
+    /// A passage quoted once at most stays whole.
+    fileprivate func split(for quoted: [Range<Int>]) -> [(words: Range<Int>, piece: SpokenPassage)] {
+        let words = SentenceEnd.words(text)
+        let whole = 0..<words.count
+        guard quoted.count > 1, words.count == heard.count else { return [(whole, self)] }
+        let cuts = Set([0, words.count] + quoted.flatMap { [$0.lowerBound, $0.upperBound] }).sorted()
+        return zip(cuts, cuts.dropFirst()).map { lower, upper in
+            (lower..<upper, SpokenPassage(
+                startedAt: startOfWord(lower), text: words[lower..<upper].joined(separator: " "), heard: Array(heard[lower..<upper])
+            ))
+        }
+    }
+
+    /// A word starts when the one before it is over.
+    fileprivate func startOfWord(_ index: Int) -> Date { index == 0 ? startedAt : heard[index - 1] }
 }
 
 /// What a pin quotes once everything said in its session has been read.
 struct FinishedNarration: Equatable {
     let narration: PinNarration
-    /// Indexes into the passages it quotes.
-    let sources: [Int]
+    /// Which words of which passages, by index.
+    let quoted: [Int: Range<Int>]
 }
 
 /// Gives every pin the words said around it, and the rest of the sentence that was still being said when its drawing
@@ -49,8 +84,11 @@ enum NarrationFinisher {
 
     private struct Word {
         let text: Substring
+        let startedAt: Date
         let heardAt: Date
         let passage: Int
+        /// Within its passage.
+        let index: Int
     }
 
     /// - Parameters:
@@ -59,14 +97,21 @@ enum NarrationFinisher {
     /// - Returns: One element per window; nil where nothing was said.
     static func finish(_ windows: [NarrationWindow], passages: [SpokenPassage]) -> [FinishedNarration?] {
         let words = passages.enumerated().flatMap { index, passage in
-            zip(SentenceEnd.words(passage.text), passage.heard).map { Word(text: $0, heardAt: $1, passage: index) }
+            zip(SentenceEnd.words(passage.text), passage.heard).enumerated().map { word in
+                Word(
+                    text: word.element.0, startedAt: passage.startOfWord(word.offset), heardAt: word.element.1,
+                    passage: index, index: word.offset
+                )
+            }
         }
         func position(after date: Date) -> Int { words.firstIndex { $0.heardAt > date } ?? words.count }
 
         var taken = 0
         return windows.map { window in
             let start = position(after: window.start)
-            let done = position(after: window.end)
+            var done = position(after: window.end)
+            // Done in the middle of the first word: it still belongs to this pin.
+            if done == start, start < words.count, words[start].startedAt <= window.end { done += 1 }
             guard start < done else { return nil }
             // If the pin before finished its sentence with all of this one's words, both quote them.
             let lower = max(start, taken) < done ? max(start, taken) : start
@@ -78,10 +123,10 @@ enum NarrationFinisher {
             let frozen = min(max(lower, position(after: window.pinnedAt)), upper)
             return FinishedNarration(
                 narration: PinNarration(
-                    before: SecretRedactor.redact(joined(words[lower..<frozen])),
-                    during: SecretRedactor.redact(joined(words[frozen..<upper]))
+                    before: SecretRedactor.redactLabelled(joined(words[lower..<frozen])),
+                    during: SecretRedactor.redactLabelled(joined(words[frozen..<upper]))
                 ),
-                sources: passages.indices.filter { index in quoted.contains { $0.passage == index } }
+                quoted: Dictionary(grouping: quoted, by: \.passage).mapValues { $0[0].index..<$0[$0.count - 1].index + 1 }
             )
         }
     }

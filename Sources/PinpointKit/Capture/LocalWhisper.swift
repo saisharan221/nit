@@ -372,7 +372,7 @@ struct TimedSpeech: Sendable, Equatable {
 
 /// Turns 16 kHz samples into words.
 protocol WhisperTranscribing: Sendable {
-    /// Reads all of `samples` once.
+    /// Reads all of `samples` once: one of `AudioWindows`, never longer.
     func transcribe(_ samples: [Float]) async throws -> [TimedSpeech]
 }
 
@@ -393,31 +393,18 @@ final class WhisperRunner: WhisperTranscribing, @unchecked Sendable {
         } ?? []
     }
 
-    /// Whisper reads 30 s at a time, so longer audio is cut at pauses. The pieces are decoded here rather than by
-    /// WhisperKit, which would run 16 at once, skip one that fails without a word, and give none a second opinion.
     func transcribe(_ samples: [Float]) async throws -> [TimedSpeech] {
-        // The chunker leaves out a last piece shorter than a second.
+        // WhisperKit stops a second before the end, where it would otherwise make things up.
         let padded = samples + [Float](repeating: 0, count: PCMResampler.sampleRate)
-        let chunks = try await VADAudioChunker().chunkAll(
-            audioArray: padded, maxChunkLength: PCMResampler.sampleRate * 30, decodeOptions: nil
-        )
-        var speech: [TimedSpeech] = []
-        for chunk in chunks where AudioLevel.containsSpeech(chunk.audioSamples[...]) {
-            try Task.checkCancellation()
-            let offset = Double(chunk.seekOffsetIndex) / Double(PCMResampler.sampleRate)
-            speech += try await decode(chunk.audioSamples).map { segment in
-                let range = [segment.start, segment.end].map {
-                    min(max(0, Int($0 * Float(PCMResampler.sampleRate))), chunk.audioSamples.count)
-                }
-                let heard = chunk.audioSamples[range[0]..<max(range[0], range[1])]
-                return TimedSpeech(
-                    start: offset + Double(segment.start),
-                    end: offset + Double(segment.end),
-                    text: WhisperTextFilter.clean(segment.text, hadSpeech: AudioLevel.containsSpeech(heard))
-                )
-            }
+        return try await decode(padded).map { segment in
+            let range = [segment.start, segment.end].map { min(max(0, Int($0 * Float(PCMResampler.sampleRate))), padded.count) }
+            let heard = padded[range[0]..<max(range[0], range[1])]
+            return TimedSpeech(
+                start: Double(segment.start),
+                end: Double(segment.end),
+                text: WhisperTextFilter.clean(segment.text, hadSpeech: AudioLevel.containsSpeech(heard))
+            )
         }
-        return speech
     }
 
     private func decode(_ samples: [Float]) async throws -> [TranscriptionSegment] {

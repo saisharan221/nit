@@ -43,12 +43,13 @@ struct CloudSpeechClient: Sendable {
     /// Keeps no cookies, cache or credentials on disk.
     static let ephemeralSession = URLSession(configuration: .ephemeral)
     private static let bitRate = 32_000
+    /// About 14 MB at `bitRate`. Both services refuse files over 25 MB.
+    static let defaultPartDuration: TimeInterval = 3600
 
     let api: CloudSpeechAPI
     let key: String
     var session = ephemeralSession
-    /// About 14 MB at `bitRate`. Both services refuse files over 25 MB.
-    var partDuration: TimeInterval = 3600
+    var partDuration = defaultPartDuration
 
     private struct Part {
         let url: URL
@@ -58,17 +59,67 @@ struct CloudSpeechClient: Sendable {
     }
 
     private struct Response: Decodable {
-        struct Segment: Decodable { let start: Double, end: Double, text: String }
+        struct Segment: Decodable {
+            /// Nil when it isn't a number a clip could have.
+            let start, end: Double?
+            let text: String
+
+            enum CodingKeys: CodingKey { case start, end, text }
+
+            init(from decoder: any Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                start = (try? values.decode(Double.self, forKey: .start)).flatMap { $0.isFinite ? $0 : nil }
+                end = (try? values.decode(Double.self, forKey: .end)).flatMap { $0.isFinite ? $0 : nil }
+                text = try values.decode(String.self, forKey: .text)
+            }
+        }
+
         let text: String?
         let segments: [Segment]?
+        private let hasError: Bool
+
+        enum CodingKeys: CodingKey { case text, segments, error }
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            text = try values.decodeIfPresent(String.self, forKey: .text)
+            segments = try values.decodeIfPresent([Segment].self, forKey: .segments)
+            hasError = try values.contains(.error) && !values.decodeNil(forKey: .error)
+        }
+
+        /// Some services answer an error with status 200. An answer without words in it says nothing was said, but one
+        /// that doesn't mention any isn't a transcript.
+        var isTranscript: Bool { !hasError && (text != nil || segments != nil) }
+
+        /// Every time lies within the part, so a made-up one can't move words out of the session.
+        func speech(in part: Part) -> [TimedSpeech] {
+            var previousEnd = 0.0
+            let timed = (segments ?? []).compactMap { segment -> TimedSpeech? in
+                guard !segment.text.allSatisfy(\.isWhitespace) else { return nil }
+                func inside(_ time: Double?) -> Double? {
+                    time.flatMap { (0...part.duration + 1).contains($0) ? min($0, part.duration) : nil }
+                }
+                let start = inside(segment.start) ?? previousEnd
+                let end = max(inside(segment.end) ?? start, start)
+                previousEnd = end
+                return TimedSpeech(start: part.start + start, end: part.start + end, text: segment.text)
+            }
+            guard timed.isEmpty, let text, !text.allSatisfy(\.isWhitespace) else { return timed }
+            return [TimedSpeech(start: part.start, end: part.start + part.duration, text: text)]
+        }
     }
 
+    /// Throws `InterruptedTranscription` with the parts read so far when a later one fails.
     func transcribe(_ clip: AudioClip) async throws -> [TimedSpeech] {
         var parts: [Part] = []
         defer { for part in parts { try? FileManager.default.removeItem(at: part.url) } }
         try compress(clip, into: &parts)
         var speech: [TimedSpeech] = []
-        for part in parts { speech += try await transcribe(part) }
+        for part in parts {
+            do { speech += try await transcribe(part) } catch where !speech.isEmpty {
+                throw InterruptedTranscription(speech: speech, reason: error)
+            }
+        }
         return speech
     }
 
@@ -90,7 +141,7 @@ struct CloudSpeechClient: Sendable {
                 let name = "\(clip.url.deletingPathExtension().lastPathComponent)-\(parts.count + 1).m4a"
                 let url = clip.url.deletingLastPathComponent().appendingPathComponent(name)
                 parts.append(Part(url: url, start: parts.last.map { $0.start + $0.duration } ?? 0))
-                output = try AVAudioFile(forWriting: url, settings: settings)
+                output = try TemporaryAudioFile.create(at: url, settings: settings)
             }
             try output?.write(from: block)
             parts[parts.count - 1].duration += Double(block.frameLength) / source.processingFormat.sampleRate
@@ -118,13 +169,10 @@ struct CloudSpeechClient: Sendable {
                 : "\(api.name) couldn’t be reached.")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200, let answer = try? JSONDecoder().decode(Response.self, from: data) else {
+        guard status == 200, let answer = try? JSONDecoder().decode(Response.self, from: data), answer.isTranscript else {
             throw PinpointError.transcriptionFailed(explanation(of: status))
         }
-        if let segments = answer.segments, !segments.isEmpty {
-            return segments.map { TimedSpeech(start: part.start + $0.start, end: part.start + $0.end, text: $0.text) }
-        }
-        return answer.text.map { [TimedSpeech(start: part.start, end: part.start + part.duration, text: $0)] } ?? []
+        return answer.speech(in: part)
     }
 
     private func explanation(of status: Int) -> String {

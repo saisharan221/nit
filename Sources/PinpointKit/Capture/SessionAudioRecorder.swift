@@ -23,14 +23,21 @@ public final class SessionAudioRecorder: VoiceRecording {
 
     /// Call when a session starts.
     func beginSession(writingTo url: @escaping @Sendable (_ number: Int) -> URL) {
-        writer = AudioClipWriter(url: url)
+        writer = AudioClipWriter(url: url, onFailure: Self.onMain { [weak self] generation in
+            // Not about a microphone that is off by now.
+            guard let self, isRecording, writer?.isOpen(generation) == true else { return }
+            stop()
+            errorMessage = "Your voice couldn’t be saved, so the microphone is off. Check that your disk has space."
+        })
     }
 
-    /// Stops recording and hands over everything the session recorded.
-    func endSession() -> [AudioClip] {
+    /// Stops recording at once, and hands over everything the session recorded as soon as it is on disk.
+    func endSession() async -> [AudioClip] {
         stop()
-        defer { writer = nil }
-        return writer?.finish() ?? []
+        let ended = writer
+        // The next session may start before this one is on disk.
+        writer = nil
+        return await ended?.finish() ?? []
     }
 
     /// Asks for the microphone on first use. On failure, sets `errorMessage` and throws the same error.
@@ -77,8 +84,8 @@ public final class SessionAudioRecorder: VoiceRecording {
     }
 
     /// Writes audio that is already in Whisper's format, as the microphone tap does.
-    func append(_ buffer: AVAudioPCMBuffer, endingAt end: Date) throws {
-        try writer?.append(buffer, endingAt: end)
+    func append(_ buffer: AVAudioPCMBuffer, startingAt start: Date) {
+        writer?.append(buffer, startingAt: start)
     }
 
     // MARK: Engine
@@ -94,20 +101,15 @@ public final class SessionAudioRecorder: VoiceRecording {
         let sink = AudioTapSink(
             inputFormat: format,
             writer: writer,
+            // Before the engine runs, so its first buffer isn't lost.
+            generation: writer.open(),
             onLevel: Self.onMain { [weak self] level in
                 guard let self, attempt == current, isRecording else { return }
                 levelMeter.receive(level)
-            },
-            onFailure: Self.onMain { [weak self] _ in
-                guard let self, attempt == current, isRecording else { return }
-                stop()
-                errorMessage = "Your voice couldn’t be saved, so the microphone is off. Check that your disk has space."
             }
         )
         engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.tap(feeding: sink))
         self.engine = engine
-        // Before the engine runs, so its first buffer isn't lost.
-        writer.open()
         engine.prepare()
         do { try engine.start() } catch {
             throw PinpointError.voiceUnavailable("the microphone couldn't be started.")
@@ -151,7 +153,7 @@ public final class SessionAudioRecorder: VoiceRecording {
     // closure would trap.
 
     private nonisolated static func tap(feeding sink: AudioTapSink) -> AVAudioNodeTapBlock {
-        { buffer, _ in sink.receive(buffer) }
+        { buffer, time in sink.receive(buffer, at: time) }
     }
 
     private nonisolated static func onMain<Value: Sendable>(

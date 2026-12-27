@@ -19,8 +19,7 @@ public enum MarkdownExporter {
             "- **Started:** \(format(session.startedAt, "yyyy-MM-dd HH:mm:ss xxx"))",
             "- **Duration:** \(duration)",
             "- **Highlights:** \(pins.count)\(isPartial ? " selected of \(session.pins.count)" : "")",
-            session.endedAt != nil && !SessionStore.temporaryAudio(in: sessionDirectory).isEmpty
-                ? "- **Transcript:** Still being written. Read this session again in a moment." : nil,
+            session.transcriptionStatus.explanation.map { "- **Transcript:** \($0)" },
             video.map { "- **Video:** `\($0.path)`" },
             "- **Session JSON:** `\(sessionDirectory.appendingPathComponent("session.json").path)`",
         ].compactMap(\.self).joined(separator: "\n")
@@ -161,7 +160,7 @@ public enum MarkdownExporter {
     }
 
     static func block(_ label: String, _ text: String) -> String? {
-        nonEmpty(SecretRedactor.redact(text)).map { "**\(label):** \($0)" }
+        nonEmpty(SecretRedactor.redactLabelled(text)).map { "**\(label):** \($0)" }
     }
 
     /// The verbatim dictation, unless the note already says the same apart from fillers and punctuation.
@@ -179,7 +178,7 @@ public enum MarkdownExporter {
     /// The fence is longer than any run of backticks inside, so nothing a page logs can close the block early.
     private static func codeBlock(_ label: String, _ lines: [String]) -> String? {
         guard !lines.isEmpty else { return nil }
-        let text = SecretRedactor.redact(lines.joined(separator: "\n"))
+        let text = SecretRedactor.redactLabelled(lines.joined(separator: "\n"))
         let longestRun = text.split { $0 != "`" }.map(\.count).max() ?? 0
         let fence = String(repeating: "`", count: max(4, longestRun + 1))
         return "**\(label):**\n\n\(fence)text\n\(text)\n\(fence)"
@@ -200,7 +199,7 @@ public enum MarkdownExporter {
 
     /// Window titles and element labels come from arbitrary pages, so keep them from breaking out of their line.
     static func singleLine(_ text: String) -> String {
-        SecretRedactor.redact(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+        SecretRedactor.redactLabelled(text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
     }
 
     /// Already-redacted URLs pass through, since re-parsing would percent-encode the placeholder.

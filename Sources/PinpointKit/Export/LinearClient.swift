@@ -42,13 +42,12 @@ public struct LinearClient: LinearShipping {
         if pins.isEmpty {
             return [try await shipWalkthrough(session, directory: directory, destination: destination, authorization: authorization, onProgress: onProgress)]
         }
-        let found = try await reconcile(pins, teamID: team.id, authorization: authorization, onProgress: onProgress)
+        let found = try await reconcile(pins, of: session, teamID: team.id, authorization: authorization, onProgress: onProgress)
         let foundPinIDs = Set(found.flatMap(\.pinIDs))
         pins.removeAll { foundPinIDs.contains($0.id) }
         guard !pins.isEmpty else { return found.map(\.issue) }
-        var assetURLs = pins.reduce(into: [String: String]()) { $0.merge($1.uploadedAssetURLs) { kept, _ in kept } }
+        var assetURLs = Self.uploadedURLs(session, pins)
         let video = grouped ? Self.recording(of: session, in: directory) : .none
-        if grouped, let path = session.videoPath { assetURLs[path] = session.uploadedVideoURL }
         let missing = (pins.flatMap { [$0.annotatedImagePath, $0.croppedImagePath] } + [video.path]).compactMap(\.self)
             .filter { assetURLs[$0] == nil }
         try await uploadAssets(missing, in: directory, authorization: authorization) { path, url in
@@ -60,7 +59,7 @@ public struct LinearClient: LinearShipping {
 
         if grouped {
             let pinIDs = pins.map(\.id)
-            let key = "pinpoint-session-\(session.id)-\(Self.keyPart(pinIDs[0]))"
+            let key = "\(Self.sessionKeyPrefix)\(session.id)-\(Self.keyPart(pinIDs[0]))"
             try await onProgress(.submitting(pinIDs: pinIDs, key: key, grouped: true))
             let issue = try await createIssue(
                 title: session.exportedTitle ?? Self.groupedTitle(for: pins),
@@ -83,7 +82,7 @@ public struct LinearClient: LinearShipping {
                     try await onProgress(.submitting(pinIDs: [pin.id], key: key, grouped: false))
                 }
                 let issue = try await createIssue(
-                    title: SecretRedactor.redact(pin.displayTitle),
+                    title: SecretRedactor.redactLabelled(pin.displayTitle),
                     description: Self.marked(LinearTicket.description(of: pin, assetURLs: assetURLs), key: key),
                     destination: destination,
                     authorization: authorization
@@ -113,9 +112,12 @@ public struct LinearClient: LinearShipping {
     ) async throws -> LinearIssueResult {
         let key = "pinpoint-walkthrough-\(session.id)"
         if session.walkthroughLinearSubmissionKey == key,
-           let issue = try await findIssue(key: key, teamID: destination.teamID, authorization: authorization) {
-            try await onProgress(.created(pinIDs: [], issue: issue))
-            return issue
+           let found = try await findIssue(key: key, teamID: destination.teamID, authorization: authorization) {
+            let context = found.lacksContext
+                ? LinearTicket.context(of: session, pins: [], trails: [], isWhole: true, assetURLs: Self.uploadedURLs(session, []))
+                : nil
+            try await finish(found.issue, pinIDs: [], context: context, key: key, authorization: authorization, onProgress: onProgress)
+            return found.issue
         }
         let video = Self.recording(of: session, in: directory)
         if video.path == nil, session.transcriptSegments.allSatisfy({ $0.text.allSatisfy(\.isWhitespace) }) {
@@ -125,8 +127,7 @@ public struct LinearClient: LinearShipping {
                     : "There is nothing to ship: nothing was said and the recording is too large for Linear."
             )
         }
-        var assetURLs: [String: String] = [:]
-        if let path = session.videoPath { assetURLs[path] = session.uploadedVideoURL }
+        var assetURLs = Self.uploadedURLs(session, [])
         try await uploadAssets([video.path].compactMap(\.self).filter { assetURLs[$0] == nil }, in: directory, authorization: authorization) { path, url in
             assetURLs[path] = url
             try await onProgress(.uploaded(relativePath: path, assetURL: url))
@@ -159,9 +160,11 @@ public struct LinearClient: LinearShipping {
 
     // MARK: Steps
 
-    /// Looks up every submission key a pending pin carries and links the pins to issues that already exist.
+    /// Looks up every submission key a pending pin carries and links the pins to issues that already exist, adding the
+    /// context comment to any that was filed without it.
     private func reconcile(
         _ pins: [PinItem],
+        of session: QASession,
         teamID: String,
         authorization: String,
         onProgress: @Sendable (LinearShipEvent) async throws -> Void
@@ -169,18 +172,26 @@ public struct LinearClient: LinearShipping {
         var found: [(pinIDs: [PinItem.ID], issue: LinearIssueResult)] = []
         var seen: Set<String> = []
         for key in pins.compactMap(\.linearSubmissionKey) where seen.insert(key).inserted {
-            guard let issue = try await findIssue(key: key, teamID: teamID, authorization: authorization) else { continue }
-            let pinIDs = pins.filter { $0.linearSubmissionKey == key }.map(\.id)
-            try await onProgress(.created(pinIDs: pinIDs, issue: issue))
-            found.append((pinIDs, issue))
+            guard let match = try await findIssue(key: key, teamID: teamID, authorization: authorization) else { continue }
+            let pins = pins.filter { $0.linearSubmissionKey == key }
+            let isWhole = key.hasPrefix(Self.sessionKeyPrefix)
+            let trails = isWhole ? MarkdownExporter.deltaTrails(of: pins) : pins.map { [MarkdownExporter.fullTrail(of: $0)] }
+            let context = match.lacksContext
+                ? LinearTicket.context(
+                    of: session, pins: pins, trails: trails, isWhole: isWhole, assetURLs: Self.uploadedURLs(session, pins)
+                )
+                : nil
+            let pinIDs = pins.map(\.id)
+            try await finish(match.issue, pinIDs: pinIDs, context: context, key: key, authorization: authorization, onProgress: onProgress)
+            found.append((pinIDs, match.issue))
         }
         return found
     }
 
-    private func findIssue(key: String, teamID: String, authorization: String) async throws -> LinearIssueResult? {
+    private func findIssue(key: String, teamID: String, authorization: String) async throws -> FoundIssue? {
         let data: IssuesData = try await send(Self.request(
             Self.issueLookupQuery,
-            variables: ["teamId": teamID, "marker": Self.marker(key)],
+            variables: ["teamId": teamID, "marker": Self.marker(key), "contextMarker": Self.contextMarker(key)],
             authorization: authorization
         ))
         return data.issues.nodes.first
@@ -303,7 +314,7 @@ public struct LinearClient: LinearShipping {
         do { try await onProgress(.created(pinIDs: pinIDs, issue: issue)) } catch { failure = error }
         if let context {
             do {
-                try await createComment(context + "\n\n<!-- pinpoint-context: \(key) -->", on: issue, authorization: authorization)
+                try await createComment(context + "\n\n" + Self.contextMarker(key), on: issue, authorization: authorization)
             } catch {
                 Self.logger.error("The context comment on \(issue.identifier) failed: \(error.localizedDescription)")
             }
@@ -360,9 +371,10 @@ public struct LinearClient: LinearShipping {
         success uploadFile { uploadUrl assetUrl headers { key value } } } }
         """
     static let issueLookupQuery = """
-        query IssueLookup($teamId: ID!, $marker: String!) { \
+        query IssueLookup($teamId: ID!, $marker: String!, $contextMarker: String!) { \
         issues(filter: { team: { id: { eq: $teamId } }, description: { contains: $marker } }, first: 1) { \
-        nodes { id identifier url title } } }
+        nodes { id identifier url title \
+        comments(filter: { body: { contains: $contextMarker } }, first: 1) { nodes { id } } } } }
         """
     static let issueCreateMutation = """
         mutation IssueCreate($input: IssueCreateInput!) { \
@@ -429,14 +441,25 @@ public struct LinearClient: LinearShipping {
 
     // MARK: Content
 
+    /// Of issues that hold several highlights.
+    private static let sessionKeyPrefix = "pinpoint-session-"
+
     static func marker(_ key: String) -> String { "<!-- pinpoint-id: \(key) -->" }
+
+    static func contextMarker(_ key: String) -> String { "<!-- pinpoint-context: \(key) -->" }
+
+    private static func uploadedURLs(_ session: QASession, _ pins: [PinItem]) -> [String: String] {
+        var urls = pins.reduce(into: [String: String]()) { $0.merge($1.uploadedAssetURLs) { kept, _ in kept } }
+        if let path = session.videoPath { urls[path] = session.uploadedVideoURL }
+        return urls
+    }
 
     static func marked(_ description: String, key: String) -> String { description + "\n\n" + marker(key) }
 
     private static func keyPart(_ id: PinItem.ID) -> String { id.uuidString.lowercased() }
 
     static func groupedTitle(for pins: [PinItem]) -> String {
-        let first = SecretRedactor.redact(pins[0].displayTitle)
+        let first = SecretRedactor.redactLabelled(pins[0].displayTitle)
         return pins.count == 1 ? first : "QA session: \(first) (+\(pins.count - 1) more)"
     }
 
@@ -445,7 +468,7 @@ public struct LinearClient: LinearShipping {
         let opening = session.transcriptSegments.map { WhisperTextFilter.removingBrackets(from: $0.text) }
             .filter { !$0.isEmpty }.prefix(3).joined(separator: " ")
         let title = VoiceFeedbackStructurer.structure(opening).title
-        return title.isEmpty ? "QA walkthrough" : "Walkthrough: \(title)"
+        return title.isEmpty ? "QA walkthrough" : "Walkthrough: \(SecretRedactor.redactLabelled(title))"
     }
 
     /// The session's video, as far as Linear can take it.
@@ -519,8 +542,27 @@ public struct LinearClient: LinearShipping {
         let fileUpload: Payload
     }
 
+    /// An issue from an earlier attempt.
+    struct FoundIssue: Decodable {
+        private struct Comments: Decodable {
+            struct Comment: Decodable { let id: String }
+            let nodes: [Comment]
+        }
+        private enum CodingKeys: CodingKey { case comments }
+
+        let issue: LinearIssueResult
+        /// Linear said there is no context comment. False when it said nothing, so none is ever posted twice.
+        let lacksContext: Bool
+
+        init(from decoder: any Decoder) throws {
+            issue = try LinearIssueResult(from: decoder)
+            let comments = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(Comments.self, forKey: .comments)
+            lacksContext = comments?.nodes.isEmpty == true
+        }
+    }
+
     struct IssuesData: Decodable {
-        struct Connection: Decodable { let nodes: [LinearIssueResult] }
+        struct Connection: Decodable { let nodes: [FoundIssue] }
         let issues: Connection
     }
 

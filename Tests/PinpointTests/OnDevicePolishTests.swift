@@ -201,6 +201,30 @@ private func withReview(
         #expect(result.note == "It is hard coded.")
     }
 
+    /// L3: short, but whole.
+    @Test(arguments: [
+        ("It should work.", true), ("Should work.", true), ("It should scroll.", true),
+        ("From other.", false), ("To.", false), ("And.", false), ("Work.", false), ("It should.", false), ("Work and.", false),
+    ])
+    func aShortExpectationIsKeptWhenItIsWhole(expected: String, isKept: Bool) async throws {
+        let result = try await structurer { _ in
+            Draft(title: "Search broken", observed: "Search is broken.", expectedBehavior: expected, kind: "bug")
+        }.polish(TicketInput(note: "Search is broken. It should work and it should scroll to the one from other places."))
+        #expect(result.expectedBehavior == (isKept ? expected : ""))
+    }
+
+    /// M2: a browser nobody mentioned isn't what the issue is about.
+    @Test func aTitleNamingAnUnspokenBrowserIsRefused() async throws {
+        func title(_ title: String, note: String) async -> String? {
+            try? await structurer { _ in
+                Draft(title: title, observed: "Search is broken.", expectedBehavior: "", kind: "bug")
+            }.polish(TicketInput(note: note)).title
+        }
+        #expect(await title("Search broken in Strawberry", note: "Search is broken.") == nil)
+        #expect(await title("Search broken in Chrome", note: "Search is broken in Chrome.") == "Search broken in Chrome")
+        #expect(await title("Search broken", note: "Search is broken.") == "Search broken")
+    }
+
     @Test func dropsAnExpectationThatWasTurnedAround() async throws {
         func expectation(_ expected: String) async throws -> String {
             try await structurer { _ in
