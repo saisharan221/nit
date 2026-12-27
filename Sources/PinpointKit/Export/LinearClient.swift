@@ -24,8 +24,9 @@ public struct LinearClient: LinearShipping {
         grouped: Bool,
         onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void = { _ in }
     ) async throws -> [LinearIssueResult] {
+        let session = session.exportsWalkthrough ? session : session.withoutWalkthrough()
         var pins = session.pins.filter(\.isSelectedForExport)
-        guard !pins.isEmpty || session.hasNarrationOrVideo else { return [] }
+        guard !pins.isEmpty || session.canShipWalkthrough else { return [] }
         let authorization = try Self.authorization(for: apiKey)
         let team = try await findTeam(key: teamKey, authorization: authorization)
         if pins.isEmpty {
@@ -97,19 +98,26 @@ public struct LinearClient: LinearShipping {
         onProgress: @Sendable (LinearShipEvent) async throws -> Void
     ) async throws -> LinearIssueResult {
         let key = "pinpoint-walkthrough-\(session.id)"
-        if session.groupedLinearSubmissionKey == key,
+        if session.walkthroughLinearSubmissionKey == key,
            let issue = try await findIssue(key: key, teamID: teamID, authorization: authorization) {
             try await onProgress(.created(pinIDs: [], issue: issue))
             return issue
         }
         let video = Self.recording(of: session, in: directory)
+        if video.path == nil, session.transcriptSegments.allSatisfy({ $0.text.allSatisfy(\.isWhitespace) }) {
+            throw PinpointError.nothingToExport(
+                video == .none
+                    ? "There is nothing to ship: nothing was said and the recording is missing."
+                    : "There is nothing to ship: nothing was said and the recording is too large for Linear."
+            )
+        }
         var assetURLs: [String: String] = [:]
         if let path = session.videoPath { assetURLs[path] = session.uploadedVideoURL }
         try await uploadAssets([video.path].compactMap(\.self).filter { assetURLs[$0] == nil }, in: directory, authorization: authorization) { path, url in
             assetURLs[path] = url
             try await onProgress(.uploaded(relativePath: path, assetURL: url))
         }
-        try await onProgress(.submitting(pinIDs: [], key: key, grouped: true))
+        try await onProgress(.submitting(pinIDs: [], key: key, grouped: false))
         let issue = try await createIssue(
             title: Self.walkthroughTitle(of: session),
             description: Self.marked(
@@ -126,13 +134,11 @@ public struct LinearClient: LinearShipping {
     /// The session cut down to the requested pins that have no issue yet, so shipping twice never files duplicates.
     /// Shipping only some of the highlights leaves out the narration and recording, as every export does.
     static func unshipped(_ session: QASession, pinIDs: [PinItem.ID]) -> QASession {
-        var session = session
-        if !session.exportsWalkthrough {
-            session.transcriptSegments = []
-            session.recentEvents = []
-            session.videoPath = nil
-        }
-        session.pins = session.pins.filter { pinIDs.contains($0.id) && $0.linearIssueIdentifier == nil }
+        let pins = session.pins.filter { pinIDs.contains($0.id) && $0.linearIssueIdentifier == nil }
+        // With every highlight filed already, what remains isn't a walkthrough that never had any.
+        let isStoryTold = session.exportsWalkthrough && session.pins.isEmpty == pins.isEmpty
+        var session = isStoryTold ? session : session.withoutWalkthrough()
+        session.pins = pins
         for index in session.pins.indices { session.pins[index].isSelectedForExport = true }
         return session
     }

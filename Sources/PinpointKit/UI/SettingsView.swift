@@ -659,7 +659,10 @@ private struct VoiceSettings: View {
     var body: some View {
         SettingsGroup(title: "Voice & Capture") {
             toggle("Auto-record voice on start", $settings.autoNarrateOnStart)
-            if !settings.autoNarrateOnStart { toggle("Listen while pinning", $settings.autoListenOnPin) }
+            if !settings.autoNarrateOnStart {
+                toggle("Listen while pinning", $settings.autoListenOnPin)
+                    .help("Only while you draw. Muting a session keeps it muted until you unmute it.")
+            }
             toggle("Record lightweight H.265 video", $settings.recordSessionVideo)
                 .help("The active display, without sound, about 4 MB a minute. It pauses while you type a password.")
             SettingsRow(title: "Whisper model") {

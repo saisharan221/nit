@@ -182,8 +182,8 @@ private final class CopyHost {
         (5, 3, "3 Highlights", true),
         (5, 1, "1 Highlight", true),
         (1, 1, "Walkthrough", true),
+        (5, 0, "0 Highlights", false),
         // Nothing was said or recorded either.
-        (5, 0, "Walkthrough", false),
         (0, 0, "Walkthrough", false),
     ])
     func labelsSayExactlyWhatIsCopied(total: Int, selected: Int, subject: String, canCopy: Bool) {

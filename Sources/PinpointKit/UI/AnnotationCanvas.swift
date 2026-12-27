@@ -112,8 +112,13 @@ final class AnnotationCanvas: ObservableObject {
     private func finishMark() {
         dragStart = nil
         defer { draft = nil }
-        if case .box(let rect)? = draft, min(rect.width, rect.height) < Self.minimumDrag { return }
-        if let draft { marks.append(draft) }
+        switch draft {
+        case .box(let rect) where min(rect.width, rect.height) < Self.minimumDrag: return
+        // Dragged out and back to where it began: it points at nothing.
+        case .arrow(let start, let end) where hypot(end.x - start.x, end.y - start.y) < Self.minimumDrag: return
+        case let mark?: marks.append(mark)
+        case nil: return
+        }
     }
 
     /// Takes back the last mark, or the one being drawn. No-op when there is nothing.

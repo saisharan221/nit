@@ -19,7 +19,9 @@ struct WalkthroughView: View {
                         .accessibilityLabel("Session recording")
                 }
                 if !model.session.exportsWalkthrough {
-                    Text("Only the checked highlights are copied and shipped, without the walkthrough.")
+                    Text(model.selectedCount == 0
+                        ? "Every highlight is unchecked, so nothing is copied or shipped."
+                        : "Only the checked highlights are copied and shipped, without the walkthrough.")
                         .font(.system(size: 12))
                         .foregroundStyle(PinpointTheme.inkSecondary)
                 }

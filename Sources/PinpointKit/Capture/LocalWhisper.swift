@@ -608,6 +608,10 @@ final class WhisperLiveTranscription {
     private(set) var decodedEnd = 0
     /// The open segment as last read, and where its first word begins.
     private var open = (text: "", start: 0)
+    /// When the audio read last was heard. Decoding takes a moment, so this is earlier than when its words arrive.
+    private(set) var heardUntil = Date.distantPast
+    /// Moments up to which everything is to be read, oldest first. No decode reads past the first one.
+    private var marks: [(end: Int, moment: Date)] = []
     /// Advanced by `discard()` and `cancel()`, so a decode under way can't bring back words.
     private let generation = DecodeGeneration()
     private var chain: Task<Void, Never>?
@@ -640,18 +644,27 @@ final class WhisperLiveTranscription {
         open.text = ""
     }
 
+    /// Reads what was heard up to now and nothing said after, however long the decodes ahead of it take.
+    /// - Parameter moment: When its last word was heard at the latest.
+    @discardableResult
+    func settle(at moment: Date = Date()) -> Task<Void, Never> {
+        marks.append((store.endIndex, moment))
+        return enqueue(force: true)
+    }
+
     /// Decodes whatever hasn't been, giving up after `timeout`. Keeps listening. Returns whether it got to the end.
     @discardableResult
-    func flush(timeout: Duration) async -> Bool {
-        await enqueue(force: true).value(within: timeout) != nil
+    func flush(timeout: Duration, at moment: Date = Date()) async -> Bool {
+        await settle(at: moment).value(within: timeout) != nil
     }
 
     /// Stops the periodic decode, reads the tail and commits it. Past `timeout` the unread part of the tail is given up
     /// for good, so it neither shows up late nor holds up the next recording.
-    func finish(timeout: Duration) async {
+    /// - Parameter stoppedAt: When the microphone was turned off.
+    func finish(timeout: Duration, stoppedAt: Date = Date()) async {
         loop?.cancel()
         loop = nil
-        if await !flush(timeout: timeout) { cancel() }
+        if await !flush(timeout: timeout, at: stoppedAt) { cancel() }
         commitOpen()
     }
 
@@ -673,6 +686,7 @@ final class WhisperLiveTranscription {
         generation.advance()
         decodes.values.forEach { $0.cancel() }
         decodes.removeAll()
+        marks.removeAll()
         chain = nil
     }
 
@@ -691,8 +705,11 @@ final class WhisperLiveTranscription {
 
     private func decodeOnce(force: Bool) async {
         guard !Task.isCancelled else { return }
-        let end = store.endIndex
-        guard end - decodedEnd >= (force ? 1 : Self.decodeStride) else { return }
+        let mark = marks.isEmpty ? nil : marks.removeFirst()
+        // A periodic decode got to the mark this one was for.
+        guard mark != nil || !force else { return }
+        let end = mark?.end ?? store.endIndex
+        guard end - decodedEnd >= (mark == nil ? Self.decodeStride : 1) else { return }
         let (start, window) = store.samples(from: max(segmentStart, end - Self.maxWindow), to: end)
         segmentStart = start
         let hadSpeech = AudioLevel.containsSpeech(window[...])
@@ -715,6 +732,7 @@ final class WhisperLiveTranscription {
             endsInPause: AudioLevel.endsInSilence(window, seconds: LiveSegmentPlanner.pauseSeconds)
         )
         decodedEnd = end
+        heardUntil = mark?.moment ?? store.date(of: end)
         segmentStart = plan.nextStart
         if let committed = plan.committed { commit(committed, start: start + AudioLevel.speechStart(in: window[...])) }
         let tail = window[min(plan.nextStart - start, window.count)...]

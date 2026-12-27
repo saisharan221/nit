@@ -32,11 +32,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Saves the live session and pending review edits before quitting.
+    /// Saves the live session and pending review edits before quitting. Stays open if the user wants to keep edits that
+    /// couldn't be saved.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task {
-            await controller.prepareToQuit()
-            sender.reply(toApplicationShouldTerminate: true)
+            sender.reply(toApplicationShouldTerminate: await controller.prepareToQuit())
         }
         return .terminateLater
     }

@@ -37,6 +37,7 @@ private actor RenderGate {
 func withController(
     _ environment: SessionEnvironment,
     recordsVideo: Bool = false,
+    configure: (inout PinpointSettings) -> Void = { _ in },
     _ body: @MainActor (SessionController, SessionStore, NSPasteboard) async throws -> Void
 ) async throws {
     let name = "pinpoint.tests.\(UUID().uuidString)"
@@ -51,7 +52,7 @@ func withController(
     let settingsStore = SettingsStore(defaults: defaults)
     var settings = PinpointSettings()
     settings.webBridgeEnabled = false
-    // Never this Mac's microphone or screen.
+    // Never this Mac's microphone or screen. Set `startNarration` before turning narration on.
     settings.autoNarrateOnStart = false
     settings.recordSessionVideo = recordsVideo
     // No background screenshots, and no shortcut anyone uses.
@@ -60,6 +61,7 @@ func withController(
         let modifiers = UInt32(controlKey | optionKey | shiftKey | cmdKey)
         settings.hotKeys[action] = HotKeyBinding(keyCode: UInt32(keyCode), modifiers: modifiers, key: action.label)
     }
+    configure(&settings)
     try settingsStore.save(settings)
     let store = SessionStore(baseURL: base)
     var environment = environment

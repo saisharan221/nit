@@ -27,11 +27,23 @@ private func waitUntil(_ condition: @MainActor () async -> Bool) async {
 private final class ScriptedDecoder: WhisperTranscribing, @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String]
+    private var lengths: [Int] = []
+    private let delay: Duration
 
-    init(_ lines: [String]) { self.lines = lines }
+    init(_ lines: [String], delay: Duration = .zero) {
+        self.lines = lines
+        self.delay = delay
+    }
+
+    /// How much audio each read got.
+    var sampleCounts: [Int] { lock.withLock { lengths } }
 
     func transcribe(_ samples: [Float], isCurrent: @escaping @Sendable () -> Bool) async -> WhisperDecode? {
-        let line = lock.withLock { lines.isEmpty ? "" : lines.removeFirst() }
+        let line = lock.withLock {
+            lengths.append(samples.count)
+            return lines.isEmpty ? "" : lines.removeFirst()
+        }
+        if delay > .zero { try? await Task.sleep(for: delay) }
         return WhisperDecode(segments: [.init(start: 0, text: line)])
     }
 }
@@ -39,18 +51,20 @@ private final class ScriptedDecoder: WhisperTranscribing, @unchecked Sendable {
 private let speech = (0..<AudioBufferStore.sampleRate).map { 0.2 * sin(Float($0) * 0.09) }
 private let pause = [Float](repeating: 0, count: AudioBufferStore.sampleRate * 3 / 2)
 
-/// Writes something to the file, like a recorder would, and counts its stops.
+/// Counts what a recorder is told to do.
 private final class FakeRecording: SessionVideoRecording, @unchecked Sendable {
     private let lock = NSLock()
-    private var stops = 0
+    private var calls: [String] = []
     let isPlayable: Bool
 
     init(isPlayable: Bool = true) { self.isPlayable = isPlayable }
 
-    var stopCount: Int { lock.withLock { stops } }
+    var history: [String] { lock.withLock { calls } }
 
+    func beginCutoff() { lock.withLock { calls.append("cutoff") } }
+    func discard() { lock.withLock { calls.append("discard") } }
     func stop() async -> Bool {
-        lock.withLock { stops += 1 }
+        lock.withLock { calls.append("stop") }
         return isPlayable
     }
 }
@@ -63,6 +77,13 @@ private func makeImage(width: Int = 800, height: Int = 600, gray: CGFloat = 1) -
     context.setFillColor(CGColor(srgbRed: gray, green: gray, blue: gray, alpha: 1))
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     return context.makeImage()!
+}
+
+/// What a pin runs into while it is drawn, set once there is a controller to ask.
+@MainActor
+private final class PinProbe {
+    var onDraw: () -> Void = {}
+    var startMicrophone: () -> Void = {}
 }
 
 // MARK: - A session, start to end
@@ -174,7 +195,7 @@ extension LiveSessionTests {
             await controller.captureTask?.value
             #expect(controller.liveSession == nil)
             #expect(await store.listSessions().isEmpty)
-            #expect(recording.stopCount == 1)
+            #expect(recording.history.last == "discard" && !recording.history.contains("stop"))
         }
     }
 
@@ -186,11 +207,11 @@ extension LiveSessionTests {
         })
         try await withController(environment, recordsVideo: true) { controller, store, _ in
             controller.startSession()
-            await waitUntil { controller.liveSession != nil }
+            await waitUntil { controller.recording != nil }
             await controller.prepareToQuit()
             let session = try await onlySession(store)
             #expect(session.videoPath == "recording.mp4")
-            #expect(recording.stopCount == 1)
+            #expect(recording.history == ["cutoff", "stop"])
             let path = store.directory(for: session.id).appending(path: "recording.mp4").path
             let bundle = try String(contentsOf: store.directory(for: session.id).appending(path: "bundle.md"), encoding: .utf8)
             #expect(bundle.contains("- **Video:** `\(path)`"))
@@ -208,6 +229,200 @@ extension LiveSessionTests {
             let session = try await onlySession(store)
             #expect(session.endedAt != nil && session.videoPath == nil)
             #expect(controller.errorMessage == nil)
+        }
+    }
+
+    /// C1: a muted session stays muted through every pin; only the user turns the microphone back on.
+    @Test(arguments: [true, false])
+    func anExplicitMuteOutlivesEveryPin(narrates: Bool) async throws {
+        let display = CGMainDisplayID()
+        var environment = SessionEnvironment(
+            hasScreenRecording: true,
+            captureDisplay: { _ in FreezeFrame(image: makeImage(), displayID: display) }
+        )
+        let pins = PinProbe()
+        environment.annotate = { _ in
+            pins.onDraw()
+            return PinDraft()
+        }
+        environment.startNarration = { pins.startMicrophone() }
+        try await withController(environment, configure: { $0.autoNarrateOnStart = narrates }) { controller, _, _ in
+            var listened: [Bool] = []
+            pins.onDraw = { listened.append(controller.listensWhilePinning || controller.voice.isRecording) }
+            pins.startMicrophone = {
+                controller.voice.transcribe(AudioBufferStore(), with: ScriptedDecoder([]), continuous: true)
+            }
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil && controller.voice.isRecording == narrates }
+            @MainActor func pin() async {
+                controller.pinIssue()
+                await controller.captureTask?.value
+            }
+            await pin()
+            // Pin-only voice has nothing to mute until it listens, so it is turned on first.
+            if !narrates {
+                controller.toggleVoice()
+                await waitUntil { controller.voice.isRecording }
+            }
+            controller.toggleVoice()
+            #expect(controller.userMutedInSession && !controller.voice.isRecording)
+            await pin()
+            await pin()
+            #expect(controller.userMutedInSession)
+            controller.toggleVoice()
+            await waitUntil { controller.voice.isRecording }
+            #expect(!controller.userMutedInSession)
+            await pin()
+            #expect(listened == [true, false, false, true])
+            await controller.prepareToQuit()
+        }
+    }
+
+    /// Narration that is on but has no microphone isn't replaced by pin-only listening either.
+    @Test func pinOnlyListeningNeedsNarrationOff() async throws {
+        var environment = SessionEnvironment(hasScreenRecording: true)
+        environment.startNarration = { throw PinpointError.permissionDenied(.microphone) }
+        try await withController(environment, configure: { $0.autoNarrateOnStart = true }) { controller, _, _ in
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(!controller.voice.isRecording && !controller.listensWhilePinning)
+            await controller.prepareToQuit()
+        }
+    }
+
+    /// C2: by the time End returns, nothing captures anymore.
+    @Test func endingCutsEverythingOffAtOnce() async throws {
+        let recording = FakeRecording()
+        let environment = SessionEnvironment(hasScreenRecording: true, startVideo: { _, _ in recording })
+        try await withController(environment, recordsVideo: true) { controller, store, _ in
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            controller.voice.transcribe(AudioBufferStore(), with: ScriptedDecoder([]), continuous: true)
+            await waitUntil { controller.recording != nil }
+
+            controller.endSession()
+            let end = try #require(controller.captureEnd)
+            #expect(recording.history == ["cutoff"])
+            #expect(!controller.voice.isRecording)
+            #expect(controller.activeHotKeys == [.toggleSession])
+            controller.pinIssue()
+            controller.toggleVoice()
+            controller.endSession()
+            #expect(controller.captureTask == nil && !controller.voice.isRecording)
+            #expect(controller.captureEnd == end)
+
+            await controller.prepareToQuit()
+            #expect(recording.history == ["cutoff", "stop"])
+            let session = try await onlySession(store)
+            let endedAt = try #require(session.endedAt)
+            #expect(abs(endedAt.timeIntervalSince(end)) < 0.002)
+            #expect(session.pins.isEmpty)
+        }
+    }
+
+    /// C2: a recorder that is still starting when the session ends never becomes part of anything.
+    @Test func aRecorderThatStartsTooLateIsTornDown() async throws {
+        let recording = FakeRecording()
+        let environment = SessionEnvironment(hasScreenRecording: true, startVideo: { _, _ in
+            // Like ScreenCaptureKit, it doesn't notice being cancelled.
+            await Task.detached { try? await Task.sleep(for: .milliseconds(150)) }.value
+            return recording
+        })
+        try await withController(environment, recordsVideo: true) { controller, store, _ in
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            await controller.prepareToQuit()
+            #expect(recording.history == ["discard"])
+            let session = try await onlySession(store)
+            #expect(session.endedAt != nil && session.videoPath == nil)
+        }
+    }
+
+    /// H5: quitting waits for the user when edits can't be saved, and works once they are given up.
+    @Test func quittingStopsForEditsThatCannotBeSaved() async throws {
+        try await withController(SessionEnvironment(hasScreenRecording: true)) { controller, store, _ in
+            let pin = PinItem(title: "A", appName: "Arc")
+            var actions = controller.reviewActions(for: "s")
+            actions.onUpdatePin = { _ in throw PinpointError.storageFailed("disk full") }
+            let model = SessionReviewModel(
+                session: QASession(id: "s", pins: [pin]), directory: store.directory(for: "s"),
+                totalBytes: 0, groupIssues: false, actions: actions
+            )
+            controller.review.model = model
+            model.binding(pin.id, \.title, default: "").wrappedValue = "B"
+            var discards = false
+            controller.review.confirmDiscard = { _ in discards }
+            #expect(await controller.prepareToQuit() == false)
+            #expect(model.hasUnsavedEdits)
+
+            // Still running, so a session can start as usual.
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            #expect(controller.liveSession != nil)
+            discards = true
+            #expect(await controller.prepareToQuit())
+            #expect(controller.liveSession == nil)
+        }
+    }
+
+    /// M3: Whisper is still busy when the user is done, and they keep talking. H1: each pin links to its own passage.
+    @Test func whatIsSaidAfterDoneBelongsToTheNextPin() async throws {
+        let display = CGMainDisplayID()
+        var environment = SessionEnvironment(
+            hasScreenRecording: true,
+            captureDisplay: { _ in FreezeFrame(image: makeImage(), displayID: display) }
+        )
+        let audio = AudioBufferStore()
+        let pins = PinProbe()
+        environment.annotate = { _ in
+            pins.onDraw()
+            return PinDraft()
+        }
+        pins.onDraw = { audio.append(speech) }
+        try await withController(environment) { controller, store, _ in
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            let decoder = ScriptedDecoder(
+                ["The button", "The button is cut off", "The button is cut off. The footer overlaps."],
+                delay: .milliseconds(200)
+            )
+            controller.voice.transcribe(audio, with: decoder, continuous: true)
+            audio.append(speech)
+            await waitUntil { decoder.sampleCounts.count == 1 }
+
+            controller.pinIssue()
+            await controller.captureTask?.value
+            pins.onDraw = {}
+            audio.append(speech + pause)
+            await waitUntil { (try? await onlySession(store).pins.count) == 1 }
+            #expect(decoder.sampleCounts.prefix(2) == [speech.count, speech.count * 2])
+            await waitUntil { (try? await onlySession(store).transcriptSegments.count) == 1 }
+
+            controller.pinIssue()
+            await controller.captureTask?.value
+            await controller.prepareToQuit()
+            let session = try await onlySession(store)
+            #expect(session.pins.map(\.note) == ["The button is cut off", "The footer overlaps."])
+            // One passage holds both, so correcting it reaches both.
+            let segments = session.transcriptSegments.map(\.id)
+            #expect(segments.count == 1)
+            #expect(session.pins.map(\.sourceSegmentIDs) == [segments, segments])
+        }
+    }
+
+    /// H4: only a recording that plays is worth linking.
+    @Test func recoveryDeletesARecordingThatDoesNotPlay() async throws {
+        try await withController(SessionEnvironment()) { controller, store, _ in
+            let id = try await store.createSession().id
+            try await store.addTranscriptSegment(TranscriptSegment(offsetSeconds: 4, text: "Look"), sessionID: id)
+            let video = try await store.videoURL(sessionID: id)
+            for url in [video, VideoFile.stagingURL(for: video)] { try Data("not a video".utf8).write(to: url) }
+            await controller.recoverInterruptedSessions()
+            let recovered = try await store.loadSession(id: id)
+            #expect(recovered.endedAt != nil && recovered.videoPath == nil)
+            let files = try FileManager.default.contentsOfDirectory(atPath: store.directory(for: id).path)
+            #expect(!files.contains { $0.hasPrefix("recording") })
         }
     }
 
@@ -344,9 +559,33 @@ extension LiveSessionTests {
         for absent in ["Walkthrough Timeline", "And now the totals", "Wrong total"] { #expect(!markdown.contains(absent)) }
         #expect(SessionSummary(session: partial, directory: URL(fileURLWithPath: "/tmp/s"), totalBytes: 0).narrationPreview == nil)
 
+        // Unchecking the rest doesn't bring it back.
         partial.pins[0].isSelectedForExport = false
-        let story = MarkdownExporter.renderSession(partial, sessionDirectory: URL(fileURLWithPath: "/tmp/s"))
-        #expect(story.contains("And now the totals") && !story.contains("Highlight #"))
+        let nothing = MarkdownExporter.renderSession(partial, sessionDirectory: URL(fileURLWithPath: "/tmp/s"))
+        for absent in ["Walkthrough Timeline", "And now the totals", "Highlight #"] { #expect(!nothing.contains(absent)) }
+    }
+
+    /// H6: the only highlight, unchecked, isn't the same as never having made one.
+    @Test func uncheckingTheOnlyPinExportsNothing() async throws {
+        try await withStore { store in
+            let id = try await store.createSession().id
+            try Data("video".utf8).write(to: try await store.videoURL(sessionID: id))
+            let directory = store.directory(for: id)
+            var only = session
+            only.pins.removeLast()
+            only.videoPath = "recording.mp4"
+            #expect(only.exportsWalkthrough && only.hasExportableContent)
+            #expect(MarkdownExporter.renderSession(only, sessionDirectory: directory).contains("- **Video:**"))
+
+            only.pins[0].isSelectedForExport = false
+            #expect(!only.exportsWalkthrough && !only.hasExportableContent && !only.canShipWalkthrough)
+            let markdown = MarkdownExporter.renderSession(only, sessionDirectory: directory)
+            for absent in ["Video", "Walkthrough", "choppy"] { #expect(!markdown.contains(absent)) }
+
+            only.pins = []
+            #expect(only.exportsWalkthrough && only.hasExportableContent && only.canShipWalkthrough)
+            #expect(MarkdownExporter.renderSession(only, sessionDirectory: directory).contains("- **Video:**"))
+        }
     }
 
     @Test func thereIsNoTimelineWhenOnlyHighlightsHappened() {
@@ -415,6 +654,16 @@ extension LiveSessionTests {
         canvas.undo()
         canvas.undo()
         #expect(canvas.marks.isEmpty)
+    }
+
+    /// L1: dragged out and back, an arrow has no length and points at nothing.
+    @Test func anArrowThatReturnsToItsStartIsDropped() {
+        canvas.tool = .arrow
+        drag(CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 200), CGPoint(x: 100, y: 100))
+        drag(CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 200), CGPoint(x: 103, y: 102))
+        #expect(canvas.marks.isEmpty && canvas.finishedDraft() == PinDraft())
+        drag(CGPoint(x: 100, y: 100), CGPoint(x: 107, y: 100))
+        #expect(canvas.marks.count == 1)
     }
 
     @Test func ignoresStrayClicksButKeepsAMarkStillBeingDrawn() {
@@ -550,12 +799,25 @@ extension LiveSessionTests {
 }
 
 @Suite struct VideoFileWriterTests {
+    /// Secure Input and the clock it is watched on, both set by the test.
     private final class SecureInput: @unchecked Sendable {
         private let lock = NSLock()
         private var on = false
-        var isOn: Bool {
-            get { lock.withLock { on } }
-            set { lock.withLock { on = newValue } }
+        private var seconds = 0.0
+        private(set) lazy var timeline = SecureInputTimeline(
+            isOn: { [unowned self] in lock.withLock { on } },
+            now: { [unowned self] in VideoFileWriterTests.time(lock.withLock { seconds }) }
+        )
+
+        func turn(_ on: Bool, at seconds: Double) {
+            pass(to: seconds)
+            lock.withLock { self.on = on }
+            timeline.sample()
+        }
+
+        func pass(to seconds: Double) {
+            lock.withLock { self.seconds = seconds }
+            timeline.sample()
         }
     }
 
@@ -570,12 +832,28 @@ extension LiveSessionTests {
         return try #require(buffer)
     }
 
-    private func withWriter(_ body: (VideoFileWriter, SecureInput, URL) async throws -> Void) async throws {
-        let url = FileManager.default.temporaryDirectory.appending(path: "pinpoint-\(UUID().uuidString).mp4")
-        defer { try? FileManager.default.removeItem(at: url) }
+    private func withWriter(
+        isPlayable: @escaping @Sendable (URL) async -> Bool = VideoFile.isPlayable,
+        _ body: (VideoFileWriter, SecureInput, URL) async throws -> Void
+    ) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "pinpoint-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "recording.mp4")
         let secure = SecureInput()
-        let writer = try VideoFileWriter(url: url, width: 640, height: 400, start: Self.time(0)) { secure.isOn }
+        let writer = try VideoFileWriter(
+            url: url, width: 640, height: 400, start: Self.time(0), secureInput: secure.timeline, isPlayable: isPlayable
+        )
         try await body(writer, secure, url)
+    }
+
+    private func finish(_ writer: VideoFileWriter, at seconds: Double) async -> Bool {
+        writer.cutOff(at: Self.time(seconds))
+        return await writer.finish()
+    }
+
+    private func files(beside url: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
     }
 
     /// Appends like the stream does, waiting for the encoder instead of dropping.
@@ -592,7 +870,9 @@ extension LiveSessionTests {
         try await withWriter { writer, _, url in
             // The first frame arrives late, and the screen doesn't change at the end.
             for seconds in [0.4, 0.6, 1, 1.4] { #expect(try await append(writer, at: seconds)) }
-            #expect(await writer.finish(at: Self.time(3)))
+            #expect(try files(beside: url) == ["recording.mp4.tmp"])
+            #expect(await finish(writer, at: 3))
+            #expect(try files(beside: url) == ["recording.mp4"])
             let asset = AVURLAsset(url: url)
             #expect(try await asset.load(.isPlayable))
             #expect(abs(try await asset.load(.duration).seconds - 3) < 0.1)
@@ -607,20 +887,94 @@ extension LiveSessionTests {
     @Test func skipsFramesWhileAPasswordIsTyped() async throws {
         try await withWriter { writer, secure, url in
             #expect(try await append(writer, at: 0))
-            secure.isOn = true
+            secure.pass(to: 0.9)
+            secure.turn(true, at: 1)
             let hidden = try makeFrame()
-            #expect(!writer.queue.sync { writer.append(hidden, at: Self.time(1)) })
-            secure.isOn = false
+            #expect(!writer.queue.sync { writer.append(hidden, at: Self.time(1.1)) })
+            secure.turn(false, at: 1.5)
             #expect(try await append(writer, at: 2))
-            #expect(await writer.finish(at: Self.time(3)))
+            #expect(await finish(writer, at: 3))
             #expect(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    /// H2: the frame was drawn while a password was typed, and only reaches the encoder once Secure Input is off again.
+    @Test func aLateFrameIsJudgedByWhenItWasDrawn() async throws {
+        try await withWriter { writer, secure, _ in
+            #expect(try await append(writer, at: 0))
+            secure.pass(to: 0.9)
+            secure.turn(true, at: 1)
+            secure.turn(false, at: 3)
+            secure.pass(to: 10)
+            let frame = try makeFrame()
+            // Inside, and within 250 ms of either end, which no sample can place exactly.
+            for hidden in [0.8, 1, 2, 3, 3.2] {
+                #expect(!writer.queue.sync { writer.append(frame, at: Self.time(hidden)) })
+            }
+            #expect(try await append(writer, at: 3.3))
+            writer.cancel()
+        }
+    }
+
+    /// C2 and H3: every way a recording can fail leaves nothing on disk, and a late finish can't bring it back.
+    @Test func aRecordingThatDoesNotPlayIsDeleted() async throws {
+        try await withWriter(isPlayable: { _ in false }) { writer, _, url in
+            let isRecording = try await append(writer, at: 0)
+            #expect(isRecording)
+            #expect(await finish(writer, at: 1) == false)
+            writer.queue.sync {}
+            #expect(try files(beside: url).isEmpty && !writer.isPublished)
+        }
+        // Given up on, e.g. after a timeout, while it was being checked.
+        let (checking, started) = AsyncStream.makeStream(of: Void.self)
+        try await withWriter(isPlayable: { _ in
+            started.finish()
+            try? await Task.sleep(for: .milliseconds(100))
+            return true
+        }) { writer, _, url in
+            let isRecording = try await append(writer, at: 0)
+            #expect(isRecording)
+            async let isFinished = finish(writer, at: 1)
+            for await _ in checking {}
+            writer.cancel()
+            #expect(try files(beside: url).isEmpty)
+            #expect(await isFinished == false)
+            #expect(try files(beside: url).isEmpty && !writer.isPublished)
+        }
+    }
+
+    @Test func givingUpMidRecordingDeletesTheFileAtOnce() async throws {
+        try await withWriter { writer, _, url in
+            let isRecording = try await append(writer, at: 0)
+            #expect(isRecording)
+            writer.cancel()
+            #expect(try files(beside: url).isEmpty)
+            #expect(await finish(writer, at: 1) == false)
+            #expect(try files(beside: url).isEmpty)
+        }
+    }
+
+    /// H4: a crash leaves the staged file. It is kept if it plays, and so is a finished one.
+    @Test func recoveryKeepsARecordingThatPlays() async throws {
+        try await withStore { store in
+            for isFinished in [true, false] {
+                let id = try await store.createSession().id
+                let target = try await store.videoURL(sessionID: id)
+                try await withWriter { writer, _, url in
+                    #expect(try await append(writer, at: 0))
+                    #expect(await finish(writer, at: 1))
+                    try FileManager.default.copyItem(at: url, to: isFinished ? target : VideoFile.stagingURL(for: target))
+                }
+                #expect(try await store.recoverVideo(sessionID: id).videoPath == "recording.mp4")
+                #expect(try files(beside: target).filter { $0.hasPrefix("recording") } == ["recording.mp4"])
+            }
         }
     }
 
     @Test func aRecordingWithoutFramesLeavesNoFile() async throws {
         try await withWriter { writer, _, url in
-            #expect(await writer.finish(at: Self.time(1)) == false)
-            #expect(!FileManager.default.fileExists(atPath: url.path))
+            #expect(await finish(writer, at: 1) == false)
+            #expect(try files(beside: url).isEmpty)
             // Too late, and harmless.
             let frame = try makeFrame()
             #expect(!writer.queue.sync { writer.append(frame, at: Self.time(2)) })
@@ -628,13 +982,14 @@ extension LiveSessionTests {
         }
     }
 
-    @Test func framesAfterTheEndAreIgnored() async throws {
+    /// C2: not even a frame drawn before the cutoff that was still on its way.
+    @Test func framesAfterTheCutoffAreIgnored() async throws {
         try await withWriter { writer, _, url in
             #expect(try await append(writer, at: 0))
-            writer.end(at: Self.time(1))
+            writer.cutOff(at: Self.time(1))
             let late = try makeFrame()
-            #expect(!writer.queue.sync { writer.append(late, at: Self.time(1.5)) })
-            #expect(await writer.finish(at: Self.time(9)))
+            for seconds in [0.5, 1.5] { #expect(!writer.queue.sync { writer.append(late, at: Self.time(seconds)) }) }
+            #expect(await finish(writer, at: 9))
             #expect(abs(try await AVURLAsset(url: url).load(.duration).seconds - 1) < 0.1)
         }
     }
@@ -697,5 +1052,14 @@ extension LiveSessionTests {
         #expect(model.linearIssues.map(\.identifier) == ["VID-9"])
         #expect(!model.canShip)
         #expect(!self.model(narrated: false).canShip)
+    }
+
+    /// H6: with the only highlight unchecked, Copy and Ship are off.
+    @Test func uncheckingEveryHighlightLeavesNothingToCopyOrShip() {
+        let pin = PinItem(index: 1, appName: "A")
+        let model = model(pins: [pin])
+        #expect(model.canCopy && model.canShip && model.copySubject == "Walkthrough")
+        model.binding(pin.id, \.isSelectedForExport, default: true).wrappedValue = false
+        #expect(!model.canCopy && !model.canShip && model.copySubject == "0 Highlights")
     }
 }

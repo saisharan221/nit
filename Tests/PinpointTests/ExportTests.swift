@@ -905,7 +905,72 @@ extension [LinearStub.Call] {
             #expect((issues[0]["description"] as? String)?.contains("uploads.linear.app/recording.mp4") == true)
             let shipped = try await store.loadSession(id: session.id)
             #expect(shipped.walkthroughIssueIdentifier == "VID-1")
-            #expect(shipped.groupedLinearSubmissionKey == nil)
+            #expect(shipped.groupedLinearSubmissionKey == nil && shipped.walkthroughLinearSubmissionKey == nil)
+        }
+    }
+
+    /// M1: a walkthrough whose issue was never saved, and a group of highlights in the same state, are both found again.
+    @Test func theWalkthroughAndAGroupNeverShareASubmissionKey() throws {
+        let pin = makePin(title: "First")
+        var session = QASession(id: "s", pins: [pin])
+        session.record(.submitting(pinIDs: [], key: "walkthrough", grouped: false))
+        session.record(.submitting(pinIDs: [pin.id], key: "group", grouped: true))
+        #expect(session.walkthroughLinearSubmissionKey == "walkthrough" && session.groupedLinearSubmissionKey == "group")
+        let loaded = try JSONDecoder.pinpoint.decode(QASession.self, from: JSONEncoder.pinpoint.encode(session))
+        #expect(loaded.walkthroughLinearSubmissionKey == "walkthrough")
+
+        let issue = LinearIssueResult(id: "i", identifier: "VID-1", url: "u", title: "T")
+        session.record(.created(pinIDs: [pin.id], issue: issue))
+        #expect(session.walkthroughLinearSubmissionKey == "walkthrough" && session.groupedLinearSubmissionKey == nil)
+        session.record(.created(pinIDs: [], issue: issue))
+        #expect(session.walkthroughLinearSubmissionKey == nil && session.walkthroughIssueIdentifier == "VID-1")
+    }
+
+    /// M2: whatever the caller passes in, unchecked highlights take the story and the recording with them.
+    @Test func shipSessionItselfKeepsAWalkthroughWithUncheckedHighlightsPrivate() async throws {
+        try await withWalkthrough(["First", "Second"]) { _, session, directory in
+            var partial = session
+            partial.pins[1].isSelectedForExport = false
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            let client = LinearClient(urlSession: urlSession)
+            _ = try await client.shipSession(partial, directory: directory, apiKey: "k", teamKey: "VID", grouped: true)
+            #expect(uploadedFilenames(calls()) == ["pin-001-annotated.png"])
+            let description = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
+            #expect(!description.contains("choppy") && !description.contains("recording"))
+        }
+        try await withWalkthrough(["Only"]) { _, session, directory in
+            var unchecked = session
+            unchecked.pins[0].isSelectedForExport = false
+            var shipped = session
+            shipped.pins[0].linearIssueIdentifier = "VID-1"
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            for session in [unchecked, LinearClient.unshipped(unchecked, pinIDs: []), LinearClient.unshipped(shipped, pinIDs: [])] {
+                let results = try await LinearClient(urlSession: urlSession).shipSession(
+                    session, directory: directory, apiKey: "k", teamKey: "VID", grouped: true
+                )
+                #expect(results.isEmpty)
+            }
+            #expect(calls().isEmpty)
+        }
+    }
+
+    /// M7: nothing was said, and Linear can't take the recording.
+    @Test(arguments: [LinearClient.maxVideoBytes + 1, nil])
+    func aSilentWalkthroughWithoutAnAttachableRecordingIsNotFiled(videoBytes: Int?) async throws {
+        try await withWalkthrough([], videoBytes: videoBytes ?? 64) { store, session, directory in
+            var silent = session
+            silent.transcriptSegments = []
+            if videoBytes == nil { try FileManager.default.removeItem(at: directory.appendingPathComponent("recording.mp4")) }
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            let error = await #expect(throws: PinpointError.self) {
+                try await LinearClient(urlSession: urlSession).shipSession(
+                    silent, directory: directory, apiKey: "k", teamKey: "VID", grouped: false,
+                    onProgress: persisting(to: store, sessionID: session.id)
+                )
+            }
+            #expect(error?.errorDescription?.contains(videoBytes == nil ? "missing" : "too large") == true)
+            #expect(calls().operations("issueCreate").isEmpty && calls().operations("fileUpload").isEmpty)
+            #expect(try await store.loadSession(id: session.id).walkthroughLinearSubmissionKey == nil)
         }
     }
 

@@ -33,11 +33,15 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
     /// cancelling it. Exactly one of the callbacks fires, after the overlay is gone.
     /// - Parameters:
     ///   - listensImmediately: Starts dictation now, unless something is recording or the microphone was refused.
+    ///   - resumesNarration: Turning the microphone on here starts narration, which carries on after this overlay.
+    ///   - onMute: The user turned the microphone off (true) or on here.
     ///   - onSubmit: Receives what was drawn, without a note; the host knows what was said.
     public func present(
         image: CGImage,
         on screen: NSScreen,
         listensImmediately: Bool = false,
+        resumesNarration: Bool = false,
+        onMute: @escaping (Bool) -> Void = { _ in },
         onSubmit: @escaping (PinDraft) -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
@@ -49,6 +53,8 @@ public final class PinOverlayController<Voice: VoiceTranscribing> {
         let canvas = AnnotationCanvas(bounds: screen.frame.size, tool: lastTool)
         let panel = OverlayPanel(covering: screen)
         let listening = OverlayVoiceSession(voice: voice)
+        listening.resumesNarration = resumesNarration
+        listening.onMute = onMute
         panel.onKey = { [weak self] in self?.handle($0) }
         // The first dictation shows macOS permission prompts, which open below this panel's normal level and would be
         // invisible behind the frozen screen.
@@ -132,8 +138,10 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
     /// Names the recording that stops when the overlay closes. Nil for narration, which doesn't.
     private(set) var token: UUID?
     private var isEnded = false
-    /// Narration was muted here, so listening again resumes it.
-    private var mutedNarration = false
+    /// Listening again starts narration rather than a dictation that ends with the overlay.
+    var resumesNarration = false
+    /// Called when the user turns the microphone off (true) or on.
+    var onMute: (Bool) -> Void = { _ in }
     /// Called with true before a permission prompt and false after it.
     var makeRoomForPrompt: (Bool) -> Void = { _ in }
     private let microphoneAllowed: () -> Bool
@@ -165,8 +173,8 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
             isStarting = false
             if prompting, !isEnded { makeRoomForPrompt(false) }
         }
-        let token = try await voice.start(continuous: mutedNarration)
-        guard !mutedNarration else { return }
+        let token = try await voice.start(continuous: resumesNarration)
+        guard !resumesNarration else { return }
         // Closed while the microphone started: nobody is left to show or stop this recording.
         if isEnded { voice.stop(token: token) } else { self.token = token }
     }
@@ -174,9 +182,11 @@ final class OverlayVoiceSession<Voice: VoiceTranscribing>: ObservableObject {
     /// The dock's microphone: mutes whatever is recording, or listens again.
     func toggle() {
         if voice.isRecording {
-            mutedNarration = voice.isContinuous
+            resumesNarration = voice.isContinuous
             voice.stop()
+            onMute(true)
         } else {
+            onMute(false)
             Task { try? await listen() }
         }
     }

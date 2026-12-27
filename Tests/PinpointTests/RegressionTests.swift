@@ -117,7 +117,7 @@ private final class Log {
             let model = try await review(store, sessionID: session.id, failDeletes: true)
 
             type("After", into: \.title, of: pin.id, in: model)
-            await model.delete(pin.id)?.value
+            _ = await model.delete(pin.id)?.value
             #expect(pinIDs(model) == [pin.id])
             #expect(model.unsavedPinIDs == [pin.id])
             #expect(model.errorMessage != nil)

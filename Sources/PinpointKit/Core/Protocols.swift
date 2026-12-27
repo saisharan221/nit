@@ -137,6 +137,8 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
     /// No team key is set and the workspace doesn't have exactly one team. Carries the keys it does have.
     case linearTeamKeyRequired([String])
     case linearRequestFailed(String)
+    /// Carries the whole explanation.
+    case nothingToExport(String)
     /// Carries the shortcuts macOS refused, for display.
     case shortcutsTaken([String])
 
@@ -158,6 +160,7 @@ public enum PinpointError: LocalizedError, Equatable, Sendable {
                 ? "This Linear key can’t see any team. Enter your team key in Settings."
                 : "Your Linear workspace has several teams. Enter a team key in Settings: \(keys.prefix(5).joined(separator: ", "))."
         case .linearRequestFailed(let reason): "Linear request failed: \(reason)"
+        case .nothingToExport(let reason): reason
         case .shortcutsTaken(let shortcuts):
             "Another app is using \(shortcuts.joined(separator: " and ")). Choose a different shortcut in Settings."
         }

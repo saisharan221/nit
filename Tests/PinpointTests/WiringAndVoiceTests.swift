@@ -166,11 +166,38 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         var buffer = DictationBuffer()
         #expect(buffer.update("This page", at: start) == nil)
         #expect(buffer.update("This page is slow", endsUtterance: true, at: start + 1) == nil)
-        #expect(buffer.update("Next", at: start + 5) == SpokenPassage(startedAt: start, text: "This page is slow"))
+        #expect(buffer.update("Next", at: start + 5) == SpokenPassage(
+            startedAt: start, text: "This page is slow", heard: [start, start, start + 1, start + 1]
+        ))
         buffer.update("Next thought", at: start + 6)
-        #expect(buffer.endUtterance() == SpokenPassage(startedAt: start + 5, text: "Next thought"))
+        #expect(buffer.endUtterance() == SpokenPassage(startedAt: start + 5, text: "Next thought", heard: [start + 5, start + 6]))
         #expect(buffer.endUtterance() == nil)
         #expect(buffer.text == "This page is slow Next thought")
+    }
+
+    /// H1: Whisper can commit only the first part of what it had open. The rest keeps the times it was first heard at,
+    /// so it stays with the pin it was said for.
+    @Test func wordsLeftOpenByACommitKeepTheirTimes() {
+        var buffer = DictationBuffer()
+        buffer.replaceUtterance("The header is off and", at: start + 1)
+        buffer.replaceUtterance("The header is off and the footer too", at: start + 9)
+        #expect(buffer.commitUtterance("The header is off", at: start + 10) == Array(repeating: start + 1, count: 4))
+        buffer.replaceUtterance("and the footer too now", at: start + 10)
+        #expect(buffer.text(from: start, to: start + 1) == "The header is off and")
+        #expect(buffer.text(from: start + 1, to: start + 9) == "the footer too")
+        #expect(buffer.text(from: start + 9) == "now")
+    }
+
+    /// H7: a secret is only recognizable as it was said, so it goes before a capital letter disguises it.
+    @Test(arguments: ["sk-proj-abc123DEF456ghi789", "ghp_abc123DEF456ghi789JKL012"])
+    func aSecretOpeningASentenceIsRedactedBeforeItIsCapitalized(secret: String) {
+        for spoken in [secret + " is printed in the header", "um, \(secret) is printed. \(secret) again"] {
+            let feedback = structure(spoken)
+            for text in [feedback.note, feedback.title, feedback.rawVoiceTranscript] {
+                #expect(!text.lowercased().contains(secret.dropFirst(4).lowercased()))
+            }
+            #expect(feedback.note.contains(SecretRedactor.placeholder))
+        }
     }
 
     @Test func startsOverAfterAPauseEvenWithTheSameFirstWord() {

@@ -129,6 +129,41 @@ public actor SessionStore {
         return try updateSession(sessionID) { $0.videoPath = size > 0 ? Self.videoName : nil }
     }
 
+    /// After a crash: links the recording if it plays, finished or not, and deletes whatever doesn't.
+    @discardableResult
+    public func recoverVideo(sessionID: String) async throws -> QASession {
+        let url = try videoURL(sessionID: sessionID)
+        let staging = try stagedVideoURL(sessionID: sessionID)
+        if await !VideoFile.isPlayable(url) {
+            try? fileManager.removeItem(at: url)
+            if await VideoFile.isPlayable(staging) { try storage { try fileManager.moveItem(at: staging, to: url) } }
+        }
+        try? fileManager.removeItem(at: staging)
+        return try attachVideo(sessionID: sessionID)
+    }
+
+    /// Deletes what is left of a recording that was never finished.
+    public func discardStagedVideo(sessionID: String) throws {
+        try? fileManager.removeItem(at: stagedVideoURL(sessionID: sessionID))
+    }
+
+    private func stagedVideoURL(sessionID: String) throws -> URL {
+        try containedURL(for: VideoFile.stagingURL(for: videoURL(sessionID: sessionID)).lastPathComponent, inSession: sessionID)
+    }
+
+    /// Notes which parts of the transcript each pin's text was made from.
+    public func linkNarration(_ sources: [PinItem.ID: [TranscriptSegment.ID]], sessionID: String) throws {
+        let isLinked = try loadSession(id: sessionID).pins.allSatisfy { pin in
+            sources[pin.id].map { $0 == pin.sourceSegmentIDs } ?? true
+        }
+        guard !isLinked else { return }
+        try updateSession(sessionID) { session in
+            for index in session.pins.indices {
+                if let segments = sources[session.pins[index].id] { session.pins[index].sourceSegmentIDs = segments }
+            }
+        }
+    }
+
     // MARK: Editing
 
     /// Atomic read-modify-write for anything without a dedicated method, e.g. `recentEvents` or Linear links.

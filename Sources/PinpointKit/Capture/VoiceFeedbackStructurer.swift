@@ -4,7 +4,7 @@ import Foundation
 public struct VoiceFeedback: Equatable, Sendable {
     public var title: String
     public var note: String
-    /// Exactly what was passed in.
+    /// What was passed in, word for word except for secrets.
     public var rawVoiceTranscript: String
 }
 
@@ -12,7 +12,9 @@ public struct VoiceFeedback: Equatable, Sendable {
 public enum VoiceFeedbackStructurer {
     public static let maxTitleLength = 65
 
+    /// Redacts first: capitalizing or cutting a secret can leave it unrecognizable to the redactor but not to a reader.
     public static func structure(_ transcript: String) -> VoiceFeedback {
+        let transcript = SecretRedactor.redact(transcript)
         let note = sentence(removingFillers(from: transcript))
         return VoiceFeedback(title: title(from: note), note: note, rawVoiceTranscript: transcript)
     }

@@ -220,7 +220,7 @@ private func waitUntil(_ condition: () -> Bool) async {
 
     @Test func withoutARecordingThereIsNothingToWaitFor() async {
         let start = ContinuousClock.now
-        await VoiceTranscriber().finishPendingSpeech()
+        await VoiceTranscriber().settleSpeech().value
         #expect(start.duration(to: .now) < .milliseconds(500))
     }
 }

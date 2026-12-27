@@ -44,6 +44,8 @@ public final class VoiceTranscriber: VoiceTranscribing {
     private var recording = 0
     private var recordingStartedAt = Date.distantPast
     private var recognitionStartedAt = Date.distantPast
+    /// Words that arrive after this were still said before it.
+    private var stoppedAt: Date?
     private var quickFailures = 0
 
     /// About four minutes of nonstop speech, more than one pin ever needs.
@@ -104,6 +106,8 @@ public final class VoiceTranscriber: VoiceTranscribing {
         ownership.end()
         attempt += 1
         guard isRecording else { return }
+        let stoppedAt = Date()
+        self.stoppedAt = stoppedAt
         isRecording = false
         isContinuous = false
         releaseAudio()
@@ -112,7 +116,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
         if let whisper {
             tail = Task { [weak self] in
                 await previous?.value
-                await whisper.finish(timeout: Self.speechFlushTimeout)
+                await whisper.finish(timeout: Self.speechFlushTimeout, stoppedAt: stoppedAt)
                 if self?.whisper === whisper { self?.whisper = nil }
             }
         } else {
@@ -132,13 +136,16 @@ public final class VoiceTranscriber: VoiceTranscribing {
         await tail?.value
     }
 
-    /// Whisper decodes about once a second; this reads what was said since. Apple's recognizer is never that far
-    /// behind while it records. A recording that was just stopped still has its last words coming.
-    func finishPendingSpeech() async {
-        if isRecording { await whisper?.flush(timeout: Self.speechFlushTimeout) } else { await tail?.value }
+    /// Whisper decodes about once a second; this reads what was said until now, and is done a moment later at most.
+    /// Apple's recognizer is never that far behind while it records. A recording that was just stopped still has its
+    /// last words coming.
+    func settleSpeech(at moment: Date = Date()) -> Task<Void, Never> {
+        guard isRecording else { return tail ?? Task {} }
+        guard let reading = whisper?.settle(at: moment) else { return Task {} }
+        return Task { _ = await reading.value(within: Self.speechFlushTimeout) }
     }
 
-    /// What was heard between two moments, from the latest words kept.
+    /// What was heard after `start` and no later than `end`, from the latest words kept.
     func transcript(from start: Date, to end: Date) -> String {
         dictation.text(from: start, to: end)
     }
@@ -217,6 +224,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
             transcribe(store, with: runner, continuous: continuous)
         } else if let recognizer {
             receiver = onSpeech
+            stoppedAt = nil
             isContinuous = continuous
             isRecording = true
             usesLocalWhisper = false
@@ -229,16 +237,24 @@ public final class VoiceTranscriber: VoiceTranscribing {
     func transcribe(_ store: AudioBufferStore, with runner: any WhisperTranscribing, continuous: Bool) {
         let id = recording
         receiver = onSpeech
+        stoppedAt = nil
         isContinuous = continuous
         isRecording = true
         usesLocalWhisper = true
         activeAttempt = attempt
         let live = WhisperLiveTranscription(store: store, runner: runner) { [weak self] update in
             guard let self, self.recording == id else { return }
-            self.apply(update)
+            // Final words went into the transcript in `onCommit`.
+            if case .open(let text) = update { self.dictation.replaceUtterance(text, at: self.whisper?.heardUntil ?? Date()) }
+            self.transcript = self.dictation.text
         }
-        live.onCommit = { [receiver] text, start in
-            receiver?(SpokenPassage(startedAt: store.date(of: start), text: text))
+        live.onCommit = { [weak self, weak live, receiver] text, start in
+            let startedAt = store.date(of: start)
+            let heard = self.flatMap { voice in
+                voice.recording == id ? voice.dictation.commitUtterance(text, at: live?.heardUntil ?? Date()) : nil
+            }
+            // Once a newer recording has replaced the buffer, only when it began and ended is known.
+            receiver?(SpokenPassage(startedAt: startedAt, text: text, heard: heard ?? [startedAt, live?.heardUntil ?? startedAt]))
         }
         whisper = live
         live.start()
@@ -258,17 +274,6 @@ public final class VoiceTranscriber: VoiceTranscribing {
             throw PinpointError.voiceUnavailable(Self.onDeviceUnavailable)
         }
         return recognizer
-    }
-
-    private func apply(_ update: WhisperLiveTranscription.Update) {
-        switch update {
-        case .open(let text):
-            dictation.replaceUtterance(text)
-        case .committed(let text):
-            dictation.replaceUtterance(text)
-            dictation.endUtterance()
-        }
-        transcript = dictation.text
     }
 
     /// Routes the microphone into a new request, replacing the previous one.
@@ -355,7 +360,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
         guard attempt == activeAttempt, task != nil else { return }
         switch update {
         case .text(let text, let endsUtterance, let isFinal):
-            dictation.update(text, endsUtterance: endsUtterance).map { receiver?($0) }
+            dictation.update(text, endsUtterance: endsUtterance, at: stoppedAt ?? Date()).map { receiver?($0) }
             transcript = dictation.text
             guard isFinal else { return }
             if !continueRecognition() { finishTask() }
@@ -412,6 +417,8 @@ public final class VoiceTranscriber: VoiceTranscribing {
 struct SpokenPassage: Equatable, Sendable {
     let startedAt: Date
     let text: String
+    /// The times its words have in `DictationBuffer`, which decide the pins they belong to.
+    let heard: [Date]
 }
 
 /// Whose recording is running. A caller stops only the recording its token names, so a late dismissal can't cut off
@@ -487,6 +494,8 @@ struct DictationBuffer {
     private var committed: [Word] = []
     private var utterance: [Word] = []
     private var utteranceEnded = false
+    /// When words already heard, but not among the ones just committed, were heard. They open the next utterance.
+    private var carriedTimes: [Date] = []
 
     init(wordLimit: Int? = nil) {
         self.wordLimit = wordLimit
@@ -494,8 +503,9 @@ struct DictationBuffer {
 
     var text: String { Self.joined(words) }
 
+    /// Leaves out `start` itself, so windows that touch never share a word.
     func text(from start: Date, to end: Date = .distantFuture) -> String {
-        Self.joined(words.filter { $0.heardAt >= start && $0.heardAt <= end })
+        Self.joined(words.filter { $0.heardAt > start && $0.heardAt <= end })
     }
 
     private var words: [Word] {
@@ -523,17 +533,31 @@ struct DictationBuffer {
 
     /// Replaces the current utterance outright, for a recognizer that re-reads it from the start every time.
     mutating func replaceUtterance(_ newText: String, at now: Date = Date()) {
-        let newWords = newText.split(whereSeparator: \.isWhitespace)
-        utterance = newWords.enumerated().map { index, word in
-            Word(text: word, heardAt: index < utterance.count ? utterance[index].heardAt : now)
+        let times = utterance.isEmpty ? carriedTimes : utterance.map(\.heardAt)
+        carriedTimes = []
+        utterance = newText.split(whereSeparator: \.isWhitespace).enumerated().map { index, word in
+            Word(text: word, heardAt: index < times.count ? times[index] : now)
         }
         utteranceEnded = false
+    }
+
+    /// Ends the utterance with its final words and returns when they were heard. Words after them, which open the next
+    /// utterance right away, keep their times.
+    @discardableResult
+    mutating func commitUtterance(_ finalText: String, at now: Date = Date()) -> [Date]? {
+        let times = utterance.map(\.heardAt)
+        replaceUtterance(finalText, at: now)
+        let rest = times.dropFirst(utterance.count)
+        defer { carriedTimes = Array(rest) }
+        return endUtterance()?.heard
     }
 
     /// Whatever comes next starts a new utterance. Returns the one that ended, if anything was said.
     @discardableResult
     mutating func endUtterance() -> SpokenPassage? {
-        let finished = utterance.first.map { SpokenPassage(startedAt: $0.heardAt, text: Self.joined(utterance)) }
+        let finished = utterance.first.map { first in
+            SpokenPassage(startedAt: first.heardAt, text: Self.joined(utterance), heard: utterance.map(\.heardAt))
+        }
         committed = words
         utterance = []
         utteranceEnded = false
