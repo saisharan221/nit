@@ -104,99 +104,18 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
-echo "==> Drawing icon"
-cat > "$WORK/icon.swift" <<'SWIFT'
-import AppKit
-import SwiftUI
-
-// A hand-drawn loop inside selection brackets, in ember on smoked glass, on Apple's 1024pt icon grid.
-func draw(in context: CGContext, pixels: CGFloat) {
-    context.scaleBy(x: pixels / 1024, y: pixels / 1024)
-    let isSmall = pixels <= 32
-    func color(_ hex: Int, _ alpha: CGFloat = 1) -> CGColor {
-        CGColor(srgbRed: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
-    }
-    func fill(from top: CGColor, to bottom: CGColor, between high: CGFloat = 924, and low: CGFloat = 100) {
-        let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: [top, bottom] as CFArray, locations: nil)!
-        context.drawLinearGradient(gradient, start: CGPoint(x: 512, y: high), end: CGPoint(x: 512, y: low), options: [])
-    }
-
-    // The smallest sizes get their own, sturdier shapes on whole pixels.
-    let (inset, stroke, low, arm): (CGFloat, CGFloat, CGFloat, CGFloat) = switch pixels {
-    case ...16: (64, 64, 224, 96)
-    case ...32: (96, 64, 256, 112)
-    case ...64: (96, 48, 248, 112)
-    default: (100, 40, 246, 118)
-    }
-    let bounds = CGRect(x: inset, y: inset, width: 1024 - 2 * inset, height: 1024 - 2 * inset)
-    let tile = Path(roundedRect: bounds, cornerRadius: 186, style: .continuous).cgPath
-    context.saveGState()
-    context.addPath(tile)
-    context.clip()
-    fill(from: color(0x1E2026), to: color(0x141518))
-    // A hairline of light along the rim, brightest at the top.
-    context.addPath(tile)
-    context.setLineWidth(pixels <= 16 ? 0 : isSmall ? 40 : 12)
-    context.replacePathWithStrokedPath()
-    context.clip()
-    fill(from: color(0xFFFFFF, 0.30), to: color(0xFFFFFF, 0.04), between: 924, and: 300)
-    context.restoreGState()
-
-    let ember = color(0xFF5A47)
-    context.setStrokeColor(ember)
-    context.setLineWidth(stroke)
-    context.setLineCap(isSmall ? .butt : .round)
-    context.setLineJoin(.round)
-    let (high, bend) = (1024 - low, CGFloat(isSmall ? 1 : 40))
-    for (x, y, dx, dy) in [(low, low, arm, arm), (low, high, arm, -arm), (high, low, -arm, arm), (high, high, -arm, -arm)] {
-        context.move(to: CGPoint(x: x + dx, y: y))
-        context.addArc(tangent1End: CGPoint(x: x, y: y), tangent2End: CGPoint(x: x, y: y + dy), radius: bend)
-        context.addLine(to: CGPoint(x: x, y: y + dy))
-    }
-    context.strokePath()
-
-    // A bit more than one lap that starts inside and drifts out over its own beginning, as when circling something by
-    // hand. Thinner where the pen lands and lifts.
-    context.setLineCap(.round)
-    let steps = 300, tilt = CGFloat.pi / 11
-    let middle = isSmall ? CGPoint(x: 512, y: 512) : CGPoint(x: 506, y: 502)
-    let lap = 2 * CGFloat.pi + (isSmall ? 0 : 0.9)
-    let points = (0...steps).map { step -> (center: CGPoint, width: CGFloat) in
-        let t = CGFloat(step) / CGFloat(steps)
-        let angle = 1.45 * CGFloat.pi - lap / 2 + t * lap
-        let radius = isSmall ? 1 : 0.9 + 0.57 * pow(t, 3.5)
-        let (x, y) = ((isSmall ? 152 : 184) * radius * cos(angle), (isSmall ? 132 : 138) * radius * sin(angle))
-        let pressure = sin(min(1, min(t, 1 - t) / 0.2) * .pi / 2)
-        return (
-            CGPoint(x: middle.x + x * cos(tilt) - y * sin(tilt), y: middle.y + x * sin(tilt) + y * cos(tilt)),
-            isSmall ? 80 : (pixels <= 64 ? 60 : 48) * (0.55 + 0.45 * pressure)
-        )
-    }
-    for (from, to) in zip(points, points.dropFirst()) {
-        context.setLineWidth(to.width)
-        context.move(to: from.center)
-        context.addLine(to: to.center)
-        context.strokePath()
-    }
-}
-
-let iconset = URL(fileURLWithPath: CommandLine.arguments[1])
-for points in [16, 32, 128, 256, 512] {
-    for scale in [1, 2] {
-        let pixels = points * scale
-        let context = CGContext(
-            data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        )!
-        draw(in: context, pixels: CGFloat(pixels))
-        let png = NSBitmapImageRep(cgImage: context.makeImage()!).representation(using: .png, properties: [:])!
-        let name = "icon_\(points)x\(points)\(scale == 2 ? "@2x" : "").png"
-        try png.write(to: iconset.appendingPathComponent(name))
-    }
-}
-SWIFT
+echo "==> Packaging icon"
 mkdir "$WORK/Nit.iconset"
-swift "$WORK/icon.swift" "$WORK/Nit.iconset"
+ICON_SRC="docs/images/icon.png"
+if [[ ! -f "$ICON_SRC" ]]; then
+    echo "Missing master icon at $ICON_SRC" >&2
+    exit 1
+fi
+for points in 16 32 128 256 512; do
+    sips -z "$points" "$points" "$ICON_SRC" --out "$WORK/Nit.iconset/icon_${points}x${points}.png" >/dev/null
+    double=$((points * 2))
+    sips -z "$double" "$double" "$ICON_SRC" --out "$WORK/Nit.iconset/icon_${points}x${points}@2x.png" >/dev/null
+done
 iconutil -c icns "$WORK/Nit.iconset" -o "$APP/Contents/Resources/Nit.icns"
 
 if [[ -n "${DEVELOPER_ID:-}" ]]; then
