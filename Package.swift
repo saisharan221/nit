@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "Pinpoint",
+    name: "Nit",
     platforms: [.macOS(.v14)],
     dependencies: [
         // Local Whisper on the Neural Engine. 0.x minors change API, so take patches only.
@@ -10,11 +10,11 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "PinpointKit",
+            name: "NitKit",
             dependencies: [.product(name: "WhisperKit", package: "WhisperKit")],
-            path: "Sources/PinpointKit"
+            path: "Sources/NitKit"
         ),
-        .executableTarget(name: "Pinpoint", dependencies: ["PinpointKit"], path: "Sources/Pinpoint"),
-        .testTarget(name: "PinpointTests", dependencies: ["PinpointKit"], path: "Tests/PinpointTests"),
+        .executableTarget(name: "Nit", dependencies: ["NitKit"], path: "Sources/Nit"),
+        .testTarget(name: "NitTests", dependencies: ["NitKit"], path: "Tests/NitTests"),
     ]
 )

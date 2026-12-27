@@ -1,7 +1,7 @@
-# Pinpoint — Architecture & Performance Spec (v2)
+# Nit — Architecture & Performance Spec (v2)
 
 ## 1. Product Goal
-**Pinpoint** is a featherweight native macOS menubar app ("Jam, but built for AI agents and continuous testing").
+**Nit** is a featherweight native macOS menubar app ("Jam, but built for AI agents and continuous testing").
 Browse `app.acme.dev` (or any Mac app) normally → press `⌘⇧R` and think out loud → press `⌘⇧P` whenever you spot something to freeze the screen, sketch on it and press Return → press `⌘⇧E` (or click **End**) to review the whole walkthrough and ship it as **Agent-Ready Markdown** or **Linear issues** (with embedded annotated screenshots and the recording) in one click. Nothing in between asks for typing: a session without a single pin is still a complete brief.
 
 ## 2. Hard Performance & Simplicity Budgets
@@ -14,13 +14,13 @@ Browse `app.acme.dev` (or any Mac app) normally → press `⌘⇧R` and think ou
   - Background keyframes: downscaled max width `1280px`, JPEG quality `0.55` (~60–120 KB each), rolling cap of `30` unpinned keyframes (oldest unpinned keyframes pruned automatically; pinned keyframes promoted and kept).
   - Pin assets: full-res annotated PNG (with crisp highlight box + callout badge) + tight cropped PNG of the highlighted area + reference to the immediate pre-pin keyframe.
 - **Pin latency:** `< 150ms` from `⌘⇧P` to frozen screen ready to draw on, and back in the app at once on Done: rendering, speech and storage finish in the background.
-- **Non-intrusive HUD:** Floating pill uses `NSPanel` with `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`, `level = .floating`, default `sharingType` (the pill and the sketch overlay show in other apps' screen recordings; Pinpoint's own captures leave out all its windows through `SCContentFilter`), `collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`.
+- **Non-intrusive HUD:** Floating pill uses `NSPanel` with `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`, `level = .floating`, default `sharingType` (the pill and the sketch overlay show in other apps' screen recordings; Nit's own captures leave out all its windows through `SCContentFilter`), `collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]`.
 - **Privacy & Redaction:**
   - `SessionStore` redacts every free-text and URL field at its single write boundary (notes, titles, expected behavior, raw transcripts, window titles, repro steps, URLs, including URLs embedded in text and percent-encoded redirect targets), so nothing unscrubbed can reach `session.json`, `bundle.md`, `latest.json`, MCP or Linear. Redaction always runs before any truncation.
   - Asset paths from `session.json` are resolved with `SessionStore.safeAssetURL`, which rejects absolute paths, `..` and symlinks escaping the session folder, before every read, upload or delete.
   - No video frame and no background keyframe while Secure Input is on, and no keyframe after a click on a sensitive field. A video frame counts by when it was drawn, not when it reaches the encoder, with 250 ms to spare on both sides (`SecureInputTimeline`). macOS doesn't announce Secure Input, so it is looked up every 50 ms, and `VideoFileWriter` holds every frame back for 250 ms and checks it again before encoding it. Secure Input that comes and goes between two looks can still be missed.
   - **Voice recordings are temporary.** `audio.tmp-*` and `*.m4a` files are readable only by the user from the moment they exist, and are deleted in a `defer` when transcription ends in any way, and on discard, deletion and quit. `SessionStore.discardLeftoverAudio` sweeps every session at launch after a crash. Every sweep checks that the files are gone; if not, or if the folder can't be listed even after its permissions are repaired, the user is told where they are.
-  - **Speech stays on this Mac unless the user chooses Groq or OpenAI.** The choice is fixed when a recording starts, so changing it later never uploads an earlier one. Their API keys live only in `~/.pinpoint/credentials.json` (`groq-api-key`, `openai-api-key`), and an error never repeats the key or the server's answer. Apple Speech is on-device only (`requiresOnDeviceRecognition`). Editing dictated text drops the raw transcript. A raw transcript is exported only when it says something the note doesn't, and Review then shows it with a one-click **Remove**.
+  - **Speech stays on this Mac unless the user chooses Groq or OpenAI.** The choice is fixed when a recording starts, so changing it later never uploads an earlier one. Their API keys live only in `~/.nit/credentials.json` (`groq-api-key`, `openai-api-key`), and an error never repeats the key or the server's answer. Apple Speech is on-device only (`requiresOnDeviceRecognition`). Editing dictated text drops the raw transcript. A raw transcript is exported only when it says something the note doesn't, and Review then shows it with a one-click **Remove**.
   - **Text goes to a cloud service only if the user picks one under Ticket summaries.** Apple's on-device model is the default. This choice, too, is fixed when a recording starts, along with whether highlights are rewritten automatically. A session is only sent on its own if both were on then and still are, with the same service; otherwise Apple's model does it. After that only a click on **Rewrite** uses the current choice. Editing or deleting what was said, copying, shipping, deleting a highlight or the session, opening another one, and choosing another service all cancel requests before anything leaves this Mac, even while macOS is still asking for an old Keychain key (`SessionReviewModel.cancelCloudRewrites`). It gets redacted speech, page addresses, window titles, component names and recent steps, never audio or typed notes (except one the user asks to rewrite). Saving a key for OpenAI or Groq speech also picks that service for summaries, unless the user chose Apple themselves (`keepsWritingOnDevice`). Anthropic's key is `anthropic-api-key`; OpenAI and Groq share theirs with speech.
   - **OpenAI and Anthropic also see annotated screenshots; Groq stays text-only.** The pixels are not redacted, and Settings says that they are sent. **Include annotated screenshots** (`sendScreenshotsToCloudLLM`) turns that off. It is off for whoever chose one of the two before the setting existed, since they only agreed to text, and like the service it is fixed when a recording starts. Rewriting everything sends those of the first 6 checked highlights; rewriting one highlight sends only its own, if checked. Unchecking one or turning the setting off meanwhile starts over without them. `SessionStore.readAsset` refuses any symlink on the way, and each image is shrunk to a JPEG of at most 1024 px off the main actor, with a cancellation check before each. One that can't be read is left out.
   - **API keys** are in `credentials.json` (`CredentialsStore`): `0600` from the moment it exists, in a `0700` folder, replaced atomically under a lock, never through a symlink. The Keychain ties an item to the build that saved it, so without a Developer Team ID it asked for a password after every rebuild. A key still in there moves over the first time it is needed, and is deleted there only once the file is on disk. The entry `migratedAccounts` lists every account ever saved, moved or cleared here; the Keychain is never asked about those again, even if an old item couldn't be deleted.
@@ -28,9 +28,9 @@ Browse `app.acme.dev` (or any Mac app) normally → press `⌘⇧R` and think ou
   - Never record raw typed text at all in v1 — only safe high-level interaction events (click target AX role/title, window title, sanitized URL with query tokens stripped, app switches).
   - Global hotkeys use Carbon `RegisterEventHotKey` so shortcuts work even before Accessibility is granted.
 
-## 3. Storage Layout (`~/.pinpoint/`)
+## 3. Storage Layout (`~/.nit/`)
 ```text
-~/.pinpoint/
+~/.nit/
   credentials.json           # API keys, 0600
   sessions/
     <YYYYMMDD-HHmmss>-<shortId>/
@@ -41,14 +41,17 @@ Browse `app.acme.dev` (or any Mac app) normally → press `⌘⇧R` and think ou
       pins/
         pin-001-annotated.png
         pin-001-crop.png
+  models/                    # Whisper models
 ```
+- **Coming from Pinpoint:** Nit was called Pinpoint. `PinpointMigration` runs before the menubar app starts, never for `--mcp` or the CLI, and copies `credentials.json` and `models/` from `~/.pinpoint/` when Nit has none of its own. It changes and deletes nothing there, and sessions stay where they are.
 
 ## 4. Module Ownership & File Structure
 ```text
 Package.swift
-Sources/Pinpoint/
+Sources/Nit/
   Core/                         # Wave 1 (Foundation & Contracts)
     Models.swift                # Codable Session, Pin, ActionEvent, KeyframeRef, TelemetryPlaceholder
+    PinpointMigration.swift     # One-time copy of API keys and Whisper models from ~/.pinpoint
     Protocols.swift             # ScreenCapturing, EventTracking, VoiceRecording, LinearShipping
     SessionStore.swift          # Actor-isolated disk storage, rolling keyframe pruning, JSON persistence
     AppContextNaming.swift      # Names the site being tested instead of the browser it is open in
@@ -67,7 +70,7 @@ Sources/Pinpoint/
     NarrationWindow.swift       # Which words a pin quotes, carried on to the end of a sentence still being said at Done
     OnDeviceTicketStructurer.swift # Speech -> title / note / expected / type, Apple's on-device model
     CloudTicketSynthesizer.swift # Whole session -> title, summary and highlights in one request: Anthropic, OpenAI or Groq
-    TelemetryBridge.swift       # Loopback HTTP listener for web/pinpoint-bridge.js, live only during a session
+    TelemetryBridge.swift       # Loopback HTTP listener for web/nit-bridge.js, live only during a session
   UI/                           # Wave 2B (Craft macOS UI)
     MenuBarView.swift           # Menubar popover (Start/End, Pin, Permissions badges, Recent sessions)
     FloatingHUDController.swift # Non-activating floating pill (LIVE dot, timer, pin count, Pin/End)
@@ -80,31 +83,31 @@ Sources/Pinpoint/
   Export/                       # Wave 2C (Agent Export, MCP, Linear & Packaging)
     MarkdownExporter.swift      # Clean Agent-Ready Markdown bundle (repro steps, URLs, absolute image paths)
     WalkthroughTimeline.swift   # Speech, navigation and highlights in order, for exports and Review
-    MCPServer.swift             # Zero-daemon stdio JSON-RPC MCP server (`Pinpoint --mcp`) + CLI (`--latest`, `--list`)
+    MCPServer.swift             # Zero-daemon stdio JSON-RPC MCP server (`Nit --mcp`) + CLI (`--latest`, `--list`)
     LinearClient.swift          # Linear GraphQL client: fileUpload (multipart/PUT), team lookup, issueCreate/Update, commentCreate/Update
     LinearTicket.swift          # What an issue says: clean description, technical first comment
-    CredentialsStore.swift      # API keys in ~/.pinpoint/credentials.json (0600)
+    CredentialsStore.swift      # API keys in ~/.nit/credentials.json (0600)
     KeychainHelper.swift        # Finds a key: credentials.json, then the old Keychain item, then LINEAR_API_KEY for Linear
-    AgentConnector.swift        # Connects AI apps: edits only the `pinpoint` entry in their config, installs a skill
+    AgentConnector.swift        # Connects AI apps: edits only the `nit` entry in their config, installs a skill
   App/                          # Wave 3 (Wiring)
     SessionController.swift     # @MainActor coordinator tying Capture + Store + HUD + Overlay + Export
-    PinpointApp.swift           # @main entry: checks CLI/MCP flags (`--mcp`, `--latest`, `--list`) BEFORE launching NSApplication, else MenuBarExtra + AppDelegate + hotkeys
-Tests/PinpointTests/
+    NitApp.swift           # @main entry: checks CLI/MCP flags (`--mcp`, `--latest`, `--list`) BEFORE launching NSApplication, else MenuBarExtra + AppDelegate + hotkeys
+Tests/NitTests/
   CoreTests.swift
   CaptureTests.swift
   ExportTests.swift
 web/
-  pinpoint-bridge.js            # Optional snippet for web apps; copied into the app for Settings → Copy Snippet
+  nit-bridge.js            # Optional snippet for web apps; copied into the app for Settings → Copy Snippet
 scripts/
-  build-app.sh                  # Builds release binary + Pinpoint.app bundle + Info.plist + DevID/local cert/ad-hoc sign
-  install-local.sh              # Copies dist/Pinpoint.app -> /Applications/Pinpoint.app and opens it
+  build-app.sh                  # Builds release binary + Nit.app bundle + Info.plist + DevID/local cert/ad-hoc sign
+  install-local.sh              # Copies dist/Nit.app -> /Applications/Nit.app and opens it
   notarize-dmg.sh               # Developer ID sign + create DMG + notarytool submit + staple (team release)
 ```
 
 ## 5. Flow-State Walkthrough (Continuous Voice + Video + Sketching)
 - **The transcript belongs to the session, not to a pin, and is made once, at the end.** Narration starts with the session (`autoNarrateOnStart`). `SessionAudioRecorder` streams each unmuted span to its own `audio.tmp-<n>.wav` with the moment it began; muting tears the audio engine down. No speech model runs while a session does. Without a microphone the session simply goes on muted.
 - **Ending never waits for speech.** The session is saved and Review opens; then `SessionTranscriber` reads the clips off the main actor, one after the other, skipping silent ones. A failing cloud service falls back to a downloaded Whisper model; otherwise, or when Whisper finds no words where the service had read some, Review says what is missing. Until it is done nothing can be copied or shipped, and MCP says the transcript is still being written. `QASession.transcriptionStatus` holds that state (none, pending, completed, partial, failed) and is saved in the same write as the words; readers never guess it from files. Whisper reads windows of up to 29 s, and waits between them while another session is being recorded. Quitting waits up to 20 s. The words go through Review's own write queue, never into a highlight the user wrote in meanwhile (`QASession.take`), and only then are highlights rewritten.
-- **A crash during a session costs its narration:** what was recorded is deleted unread at the next launch. A session that is being recorded or transcribed holds a `flock` on `.active.lock`, so a second Pinpoint leaves it alone. macOS drops the lock when the process ends.
+- **A crash during a session costs its narration:** what was recorded is deleted unread at the next launch. A session that is being recorded or transcribed holds a `flock` on `.active.lock`, so a second Nit leaves it alone. macOS drops the lock when the process ends.
 - **Whisper's memory:** loaded at launch only for the local engine, unloaded after 5 minutes without a session or transcription, and loaded again on demand (`WhisperModelManager`).
 - **A mute holds** (`userMutedInSession`): no pin turns the microphone back on until the user does. `autoListenOnPin` applies only when `autoNarrateOnStart` is off.
 - **End means now.** `cutOffCapture()` runs before `endSession()` or `prepareToQuit()` does anything else: no later frame, word, click or keyframe is taken, and only the start shortcut stays registered. Finalizing only saves what was already in. A recorder that is still starting tears itself down.
@@ -130,7 +133,7 @@ scripts/
 - **Lifecycle:** `TelemetryBridge` opens an `NWListener` on `127.0.0.1:47892` (`webBridgeEnabled`, `webBridgePort`) when a session starts and closes it, with all it received, when the session ends. There is no socket when idle.
 - **Any page can call it, so requests are untrusted:** 64 KiB and 2 seconds per request, 32 connections, one request each. Text and URLs go through `SecretRedactor` before they are stored, and nothing is accepted during Secure Input. CORS and `Access-Control-Allow-Private-Network` headers are on every response.
 - **Matching:** reports are filed under the browser's `Origin` header, not the address the page claims, so one site can't write into another site's pins. A pin takes the last 8 unique console errors, the last 8 failed requests (both at most 2 minutes old) and the last component clicked within 15 seconds, all from its own site and none later than the pin. If its URL couldn't be read, it uses the page last heard from in the previous 30 seconds.
-- **Snippet:** off on public sites until opted in with `?pinpoint=1`, because Chrome 142+ asks every visitor for permission when a page calls this device.
+- **Snippet:** for local development. It is always on at `localhost` and does nothing on any other site, unless that browser opened it once with `?nit=1`.
 - **Response bodies are never read.** A failed `fetch` is reported at once with its method, URL, status, status text and duration. Logged objects appear as `[Object]`, so the page's getters never run.
 - **Review** shows everything the page reported, and each item can be removed before export.
 - **Session briefs** print the full repro trail for the first pin and only `Steps since Highlight #N` after that. A step recorded too late for the pin before it goes under `Earlier steps`. A pin exported on its own keeps its full trail.
@@ -143,21 +146,21 @@ scripts/
 - Hardened-runtime entitlements must include `com.apple.security.automation.apple-events` and `com.apple.security.device.audio-input`.
 
 ## 8. AI App Integration (Zero-Daemon MCP + 1-Click Copy + CLI)
-- **Primary unlock:** Every finished session writes `bundle.md` inside its folder and atomically updates `~/.pinpoint/latest.json`, the single authoritative pointer. `latest.md` is a best-effort copy for humans; `--latest` and MCP always read the bundle `latest.json` points at, so they can never disagree.
-- **Built-in stdio MCP mode (`Pinpoint --mcp`):** Handled in `main.swift` BEFORE launching AppKit/SwiftUI so it starts in `< 20ms` with zero Dock icon or GUI window. Exposes 3 read-only tools over JSON-RPC 2.0 stdio:
-  1. `pinpoint_list_sessions` (limit: Int = 10) — recent QA sessions with ID, title, timestamps, pin count, highlight titles.
-  2. `pinpoint_get_latest_session` (includeImages: Bool = true) — returns the full agent-ready Markdown brief + absolute paths + optional MCP `image` content blocks (annotated PNGs downscaled <= 1280px JPEG/PNG base64 so models see every pin visually without blowing context).
-  3. `pinpoint_get_session` (sessionId: String, includeImages: Bool = true) — fetches a specific session by ID.
-- **Built-in CLI mode:** `Pinpoint --latest` prints the latest session's `bundle.md` to stdout; `Pinpoint --list` prints recent sessions as JSON.
+- **Primary unlock:** Every finished session writes `bundle.md` inside its folder and atomically updates `~/.nit/latest.json`, the single authoritative pointer. `latest.md` is a best-effort copy for humans; `--latest` and MCP always read the bundle `latest.json` points at, so they can never disagree.
+- **Built-in stdio MCP mode (`Nit --mcp`):** Handled in `main.swift` BEFORE launching AppKit/SwiftUI so it starts in `< 20ms` with zero Dock icon or GUI window. Exposes 3 read-only tools over JSON-RPC 2.0 stdio:
+  1. `nit_list_sessions` (limit: Int = 10) — recent QA sessions with ID, title, timestamps, pin count, highlight titles.
+  2. `nit_get_latest_session` (includeImages: Bool = true) — returns the full agent-ready Markdown brief + absolute paths + optional MCP `image` content blocks (annotated PNGs downscaled <= 1280px JPEG/PNG base64 so models see every pin visually without blowing context).
+  3. `nit_get_session` (sessionId: String, includeImages: Bool = true) — fetches a specific session by ID.
+- **Built-in CLI mode:** `Nit --latest` prints the latest session's `bundle.md` to stdout; `Nit --list` prints recent sessions as JSON.
 - **`Copy Walkthrough`** in the Review window (and **Copy Brief** in the menubar) copies the clean Markdown brief (with absolute image and video paths) straight to the clipboard for pasting into any AI chat. With only some highlights checked it reads **`Copy N Highlights`**. **Copy Highlight** copies only the open one.
-- **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Codex, Cursor, Antigravity or VS Code. It changes only the `pinpoint` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. Symlinks are followed only to regular files inside the home folder (Antigravity links to `~/.gemini/config`). A config it can't read is never written, and a `pinpoint` entry some other server owns is never changed or removed.
+- **`AgentConnector`** writes `command: <app binary>, args: ["--mcp"]` into Claude Desktop, Claude Code, Codex, Cursor, Antigravity or VS Code. It changes only the `nit` entry, keeps comments and formatting, checks the result still parses, and replaces the file atomically. Symlinks are followed only to regular files inside the home folder (Antigravity links to `~/.gemini/config`). A config it can't read is never written, and a `nit` entry some other server owns is never changed or removed.
 
 ## 7. Linear Ticket Strategy
 - Team key is empty by default: a workspace with one team is picked automatically, otherwise shipping asks for a team key and lists the choices.
-- Key resolution order: `credentials.json` (saved in Settings) → a Keychain item from an earlier version, which then moves there → `LINEAR_API_KEY` env var. A key that can't be read is reported separately from a missing one. Settings only checks that a key exists, which never prompts.
+- Key resolution order: `credentials.json` (saved in Settings) → a Keychain item from an earlier version (`com.videntic.nit`, then `com.videntic.pinpoint`), which then moves there → `LINEAR_API_KEY` env var. A key that can't be read is reported separately from a missing one. Settings only checks that a key exists, which never prompts.
 - Optional default status and label (Settings) are matched by name, ignoring case. Linear filters both by name, so long lists are never cut off: the status comes with the team lookup, and one more request finds the label among those of the team, its parent teams and the workspace. A name Linear doesn't have is left out, never an error.
 - Upload flow: `fileUpload` mutation → `PUT` the file to the signed URL with returned headers (at most 4 uploads at once) → `issueCreate` with `![Annotated](<assetUrl>)` embedded in the description → `commentCreate` with the technical context.
-- Two layers (`LinearTicket`): the description holds only what a person needs at a glance (observed, expected, page, one screenshot, recording). The first comment holds the timeline, raw voice, zoomed crop, repro steps, telemetry and window title, and is skipped when there is none of that. The issue is saved before the comment is posted, and a failed comment is logged, never an error. A retry finds the issue and its comment by the submission key in their footers (``_Tracked by Pinpoint · `<key>`_`` and ``_Pinpoint context · `<key>`_``; HTML comments in older issues), and posts only what Linear says is missing.
+- Two layers (`LinearTicket`): the description holds only what a person needs at a glance (observed, expected, page, one screenshot, recording). The first comment holds the timeline, raw voice, zoomed crop, repro steps, telemetry and window title, and is skipped when there is none of that. The issue is saved before the comment is posted, and a failed comment is logged, never an error. A retry finds the issue and its comment by the submission key in their footers (``_Tracked by Nit · `<key>`_`` and ``_Nit context · `<key>`_``; `Pinpoint` with a `pinpoint-` key, or HTML comments, in issues filed before the rename), and posts only what Linear says is missing.
 - Idempotent retries: each hosted asset URL (`PinItem.uploadedAssetURLs`) and each created issue is persisted the moment it lands, so a failure partway never re-uploads screenshots or files duplicate issues.
 - Updates (`LinearClient.updateShippedIssues`): **Rewrite All** or **Rewrite** by hand, and **Update in Linear** in Review, rewrite the title, description and context comment of issues already filed, by the same rules as shipping. Unchecked highlights are never sent. The issue is found by Linear's own ID (`linearIssueID`; by identifier for older sessions) and left alone unless the key in its footer is this session's. The key is kept (an older HTML marker becomes the footer) and tells a group of one from a single highlight, and hosted files are reused. Only an issue filed with the walkthrough (`linearIncludesWalkthrough`; for older ones, going by what is in Linear) gets it again, so deleting a highlight never adds it. Edits made in Linear to those texts are replaced. Every context comment with the issue's exact marker is rewritten, and one that can't be is reported. **Rewrite All** updates only issues whose highlights were all rewritten. Editing, deleting or leaving cancels automatic updates, and **Update in Linear** ends every rewrite first. A failed update never undoes the rewrite.
 - Supports **1 issue per selected pin** (default) OR **1 grouped session issue**. A session without highlights ships as one walkthrough issue. Grouped and walkthrough issues include the timeline (in the comment) and upload `recording.mp4` as `video/mp4` up to 45 MB. `LinearClient.shipSession` enforces the export rules itself, and refuses a walkthrough with no words and no attachable video.
