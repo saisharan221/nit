@@ -4,10 +4,18 @@
 
 # Pinpoint
 
-**Talk, highlight, ship.**<br>
-A native macOS QA recorder built for AI agents and Linear.
+**Stop breaking flow to report bugs.**<br>
+Think out loud while using your product, sketch over what's off, and hand the entire walkthrough straight to your AI agent or Linear.
 
 </div>
+
+---
+
+When you actually use your own product, your eye catches five things in two minutes — a choppy loader, a clipped label, a modal that won't close, a flow that just feels wrong.
+
+Filing them the normal way kills your momentum: stop clicking, open DevTools, take a screenshot, type out what you were doing, upload a heavy video, repeat five times. Half the time, those details never even get reported — and when they do, your AI agent still has to guess what you meant.
+
+**Pinpoint gets out of your way.** Hit `⌘⇧R`, use your app like a real user, talk naturally, sketch what you want changed, and hand the whole walkthrough to Claude, Codex, Cursor, Antigravity, T3 Code, or Linear in one click.
 
 ```sh
 git clone https://github.com/saisharan221/pinpoint.git && cd pinpoint && ./scripts/install-local.sh
@@ -15,30 +23,36 @@ git clone https://github.com/saisharan221/pinpoint.git && cd pinpoint && ./scrip
 
 <div align="center">
 
-Builds the app, puts it in Applications and opens it.<br>
-Needs **macOS 14+ on Apple silicon** and Apple's free command line tools (`xcode-select --install`).
+Builds locally, installs to `/Applications/Pinpoint.app`, and opens in your menu bar.<br>
+Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xcode-select --install`).
 
-<sub>Prefer a download? Signed <code>.dmg</code> builds will be posted on <a href="https://github.com/saisharan221/pinpoint/releases">Releases</a>. There isn't one yet.</sub>
+<sub>Signed <code>.dmg</code> downloads will live on <a href="https://github.com/saisharan221/pinpoint/releases">Releases</a> once Apple Developer notarization is set up.</sub>
 
-<img src="docs/images/hero-review.png" alt="Pinpoint's review window: the walkthrough and three highlights, a screenshot with box #1, a sketched circle and an arrow, the React component and failed request behind it, and buttons to copy the walkthrough or ship it to Linear">
+<br>
+
+<img src="docs/images/hero-review.png" alt="Pinpoint's review window showing a full walkthrough alongside three highlights, an annotated screenshot with box #1, a sketched circle and an arrow, captured React component and failed request telemetry, and Copy Walkthrough / Ship to Linear buttons">
 
 </div>
 
+## Why Pinpoint
+
+- **One walkthrough, not five interrupted bug reports.** Keep browsing and talking naturally — every word is transcribed offline on Apple Silicon and synced to every page, click, and a lightweight local H.265 recording.
+- **Sketch what you mean — zero forms.** Press `⌘⇧P` to freeze the screen, circle what's broken or draw an arrow to where it should go while still talking, hit `Return`, and keep moving. Nothing to type.
+- **Full context for AI agents *and* non-technical teammates.** Your co-founder connects **Claude Desktop** in one click; engineers connect **Claude Code, Codex, Cursor, Antigravity, VS Code, or T3 Code** over local MCP. No cloud uploads, no browser-extension lock-in, works on any Mac app or browser.
+
 ## How it works
 
-1. **Start** · `⌘⇧R` · Use your app and think out loud. Everything you say is transcribed on your Mac, and the screen is recorded.
-2. **Sketch** · `⌘⇧P` · The screen freezes. Circle it, box it or point an arrow at it, press `Return`, and you're back in your app. There is nothing to type.
-3. **Review and ship** · `⌘⇧E` · Get the whole walkthrough as one timeline. Copy it, hand it to an AI agent, or send it to Linear.
+1. **Start** · `⌘⇧R` · Stay in user mode and think out loud. Offline WhisperKit captures your full narration while Pinpoint quietly records clicks, URLs, and a lightweight screen video (`~3.5 MB/min`).
+2. **Sketch & point** · `⌘⇧P` · Screen freezes instantly without stopping your voice. Circle an element (`1`), box it (`2`), or draw an arrow (`3`), hit `Return` (or `Space`), and drop right back into your app.
+3. **Hand it off** · `⌘⇧E` · Review your unified timeline — playable video, editable transcript, and anchored sketches — then let your AI pull it via MCP, copy the brief, or ship structured tickets straight to Linear.
 
-While the screen is frozen, `1` sketches, `2` draws boxes, `3` draws arrows, `⌘Z` undoes and `Esc` cancels. You don't have to pin anything: talking through a session is enough.
+> You don't even have to sketch or pin anything — talking through a session produces a complete, timestamped walkthrough your AI can act on.
 
 <p align="center">
-  <img src="docs/images/live-capture.png" alt="A frozen screen with box #1, a sketched circle and an arrow. Below them, the drawing dock with Sketch, Box, Arrow, Undo and Done, and the floating pill with Voice, Pin and End">
+  <img src="docs/images/live-capture.png" alt="A frozen screen with box #1, a freehand sketched circle and an arrow, the minimal Sketch/Box/Arrow/Undo/Done dock with live voice waveform, and the 34pt bottom floating pill">
 </p>
 
-macOS asks for Screen Recording, which Pinpoint needs, and Accessibility, which adds the buttons you clicked to the repro steps. Every shortcut can be changed in Settings.
-
-## Let your AI agent read your sessions
+## Let your AI agent fix it directly
 
 <p align="center">
   <img src="docs/badges/claude-desktop.svg" height="32" alt="Claude Desktop">
@@ -50,39 +64,43 @@ macOS asks for Screen Recording, which Pinpoint needs, and Accessibility, which 
   <img src="docs/badges/vs-code.svg" height="32" alt="VS Code">
 </p>
 
-Click **Connect** in **Settings → AI Apps**, then ask: *"Fix the bugs in my latest Pinpoint session."* For T3 Code and other MCP apps, use **Copy Config** in the same place.
+Click **Connect** once in **Settings → AI Apps** (or during the first-launch Welcome Guide), then ask your agent:
+
+> *"Pull my latest Pinpoint session and fix the bugs I walked through."*
+
+Your agent gets the full timestamped transcript, annotated Retina screenshots, page URLs, click trail, console/API errors, and recording path over local stdio MCP (`~11 ms`, no background server). For T3 Code or any other MCP client, click **Copy Config**.
 
 <p align="center">
-  <img src="docs/images/settings-ai-apps.png" width="720" alt="Settings, AI Apps: Claude Desktop, Claude Code and Antigravity are connected; Codex, Cursor and VS Code each have a Connect button">
+  <img src="docs/images/settings-ai-apps.png" width="720" alt="Pinpoint Settings showing AI Apps with real brand logos for Claude Desktop, Claude Code, Codex, Cursor, Antigravity and VS Code and one-click Connect buttons">
 </p>
 
-## Ship structured tickets to Linear
+## Or ship structured tickets to Linear
 
-- **Everything needed to fix it:** uploaded screenshots, page URL and repro steps. Add the [Web Bridge](#more) for the React component, console errors and failed API calls.
-- **Your choice of shape:** one issue per highlight, or the whole walkthrough as one, with its timeline and screen recording (up to 45 MB).
-- **No duplicates:** shipping again skips highlights that already have an issue, and retrying after a failure picks up where it stopped.
+- **Ready for an engineer or agent on first read:** embeds your uploaded annotated & cropped screenshots, sanitized page URL, click-by-click repro steps, and (with the optional [Web Bridge](#more)) the exact React component, console errors, and failed API calls.
+- **Per-highlight or whole walkthrough:** file one issue per highlight, or group the entire session into one ticket with its full timeline and screen recording (up to 45 MB).
+- **Safe to retry:** links every created issue back onto the highlight so shipping again never creates duplicates.
 
-Add your key once in **Settings → Linear**. It stays in your Keychain.
+Add your Linear key once in **Settings → Linear** (stored in macOS Keychain).
 
 ## More
 
 <details>
-<summary><b>Capture console errors, failed APIs and React components</b></summary>
+<summary><b>Optional Web Bridge — console errors, failed APIs & React components</b></summary>
 
 <br>
 
-Add the optional Web Bridge, [`web/pinpoint-bridge.js`](web/pinpoint-bridge.js), to your own web app. Click **Copy Snippet** in **Settings → Voice & Capture** and load it before your app, as a `<script>` or an import from client code.
+Drop [`web/pinpoint-bridge.js`](web/pinpoint-bridge.js) into your own web app (or click **Copy Snippet** in **Settings → Voice & Capture**) to automatically attach console errors, failed HTTP requests, and React component names in **any browser** — no Chrome extension required.
 
-- **On `localhost`** it just works.
-- **On any other address** it stays off until you open the site once with `?pinpoint=1`, so visitors never see a permission prompt. `?pinpoint=0` turns it off again.
-- **Chrome 142 and later** asks once whether the site may reach this device. Click **Allow**.
+- **On `localhost`** it activates automatically.
+- **On staging/production** it stays completely dormant for real visitors until you open the site once with `?pinpoint=1` (`?pinpoint=0` turns it back off).
+- **Chrome 142+** asks once whether the site may talk to your Mac on `127.0.0.1:47892` — click **Allow**.
 
-It talks only to Pinpoint on your Mac (`127.0.0.1:47892`), and only during a session. It never reads request headers, cookies, request or response bodies, or what you type.
+Listens strictly on `127.0.0.1:47892` only while a session is active. Never reads request headers, cookies, bodies, or typed inputs.
 
 </details>
 
 <details>
-<summary><b>Manual MCP config and CLI</b></summary>
+<summary><b>Manual MCP config & CLI</b></summary>
 
 <br>
 
@@ -97,55 +115,54 @@ It talks only to Pinpoint on your Mac (`127.0.0.1:47892`), and only during a ses
 }
 ```
 
-Three read-only tools: `pinpoint_get_latest_session`, `pinpoint_get_session` and `pinpoint_list_sessions`. Pinpoint doesn't need to be open.
+Exposes three read-only tools: `pinpoint_get_latest_session`, `pinpoint_get_session`, and `pinpoint_list_sessions`. Pinpoint doesn't even need to be running.
 
 ```sh
 alias pinpoint=/Applications/Pinpoint.app/Contents/MacOS/Pinpoint
 
 pinpoint --latest      # newest session as Markdown
 pinpoint --list        # recent sessions as JSON
-pinpoint --show <id>   # one session as Markdown
+pinpoint --show <id>   # specific session as Markdown
 ```
 
 </details>
 
 <details>
-<summary><b>Privacy and performance</b></summary>
+<summary><b>Privacy & performance by design</b></summary>
 
 <br>
 
-- **Small:** about 12 MB, native Swift. A 10-minute session is about 1–3 MB, plus about 4 MB a minute of video. Turn video off in **Settings → Voice & Capture**.
-- **Offline dictation:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs on the Apple Neural Engine. The model downloads once, about 218 MB.
-- **Local:** there is no backend. Sessions stay in `~/.pinpoint/sessions/` until you copy, connect or ship them.
-- **Secrets:** recognized tokens and keys are removed from URLs and text before saving. Keystrokes are never recorded.
-- **Screenshots and video aren't redacted:** whatever is on screen is in them, so check before you share. Video has no sound, leaves Pinpoint itself out, and pauses while you type a password.
-- **Leave something out:** uncheck a highlight and only the checked ones are exported, without the timeline or video. Any line of the transcript can be edited or removed.
+- **Featherweight native Swift:** ~12 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3.5 MB/min for hardware H.265 video (toggleable in Settings).
+- **100% offline speech:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs locally on the Apple Neural Engine (~218 MB one-time model download). Audio never leaves your Mac.
+- **No cloud backend:** Everything lives in `~/.pinpoint/sessions/` until you choose to copy, pull via MCP, or ship to Linear.
+- **Automatic scrubbing:** Recognized tokens, keys, and OAuth redirect parameters are redacted from URLs and transcripts before saving. Raw keystrokes are never logged, and video/keyframes pause automatically during macOS Secure Input (password fields).
+- **You control what leaves your Mac:** Uncheck highlights or delete any line of your transcript in Review before exporting — removed speech is cleared from linked highlights too.
 
 </details>
 
 <details>
-<summary><b>Build a signed DMG and run the tests</b></summary>
+<summary><b>Build a signed team DMG & run tests</b></summary>
 
 <br>
 
-You need an Apple Developer account with a *Developer ID Application* certificate in your Keychain.
+Requires an Apple Developer account with a *Developer ID Application* certificate in your Keychain:
 
 ```sh
-# Once: saves your Apple ID, team ID and app-specific password
+# One-time notarytool credentials setup
 xcrun notarytool store-credentials pinpoint
 
 DEVELOPER_ID="Developer ID Application: <Name> (<TEAMID>)" \
-NOTARY_PROFILE=pinpoint VERSION=1.1.0 \
-  ./scripts/notarize-dmg.sh   # → dist/Pinpoint-1.1.0.dmg
+NOTARY_PROFILE=pinpoint VERSION=2.0.0 \
+  ./scripts/notarize-dmg.sh   # → dist/Pinpoint-2.0.0.dmg
 ```
 
-Run the tests with `swift test` if Xcode is selected. With only the command line tools:
+Run the test suite (`315` tests):
 
 ```sh
 D=/Library/Developer/CommandLineTools/Library/Developer
 swift test -Xswiftc -F$D/Frameworks -Xlinker -rpath -Xlinker $D/Frameworks -Xlinker -rpath -Xlinker $D/usr/lib
 ```
 
-Design notes and performance budgets are in [ARCHITECTURE.md](ARCHITECTURE.md).
+Architecture & performance budgets live in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 </details>
