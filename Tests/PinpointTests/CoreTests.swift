@@ -132,12 +132,18 @@ import Testing
         var settings = PinpointSettings()
         settings.linearTeamKey = "ABC"
         settings.groupLinearIssues = true
+        settings.linearDefaultStateName = "Triage"
+        settings.linearDefaultLabelName = "pinpoint"
         try store.save(settings)
         #expect(store.load() == settings)
 
         defaults.set(["linearTeamKey": "OLD"], forKey: "pinpoint.settings")
         #expect(store.load().linearTeamKey == "OLD")
         #expect(store.load().maxUnpinnedKeyframes == 30)
+        #expect(store.load().linearDefaultStateName.isEmpty && store.load().linearDefaultLabelName.isEmpty)
+
+        let legacy = try JSONDecoder().decode(PinpointSettings.self, from: Data(#"{"linearTeamKey":"ENG"}"#.utf8))
+        #expect(legacy.linearDefaultStateName.isEmpty && legacy.linearDefaultLabelName.isEmpty)
     }
 }
 

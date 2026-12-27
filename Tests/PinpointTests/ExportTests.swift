@@ -490,6 +490,20 @@ extension LinearStub {
     }
 }
 
+extension LinearStub {
+    /// A team with statuses, in a workspace whose label lookup answers with `labels`.
+    static func workspace(labels: (Int, String)) -> Handler {
+        { call, prior in
+            if call.isOperation("issueLabels") { return labels }
+            guard call.isOperation("teams") else { return LinearStub.happyPath(call, prior) }
+            return (200, """
+                {"data":{"teams":{"nodes":[{"id":"team-1","key":"VID","name":"Videntic","states":{"nodes":[
+                {"id":"state-todo","name":"Todo"},{"id":"state-triage","name":"Triage"}]}}]}}}
+                """)
+        }
+    }
+}
+
 /// Saves every step except a created issue, as when the disk fails right after Linear filed it.
 private func failingToSaveCreatedIssues(
     _ save: @escaping @Sendable (LinearShipEvent) async throws -> Void
@@ -603,6 +617,92 @@ extension [LinearStub.Call] {
             #expect(description.contains("uploads.linear.app/pin-003-annotated.png"))
             #expect(!description.contains("Hidden"))
             #expect(!description.contains(directory.path))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func newIssuesStartWithTheDefaultStatusAndLabel(grouped: Bool) async throws {
+        let labels = #"{"data":{"issueLabels":{"nodes":[{"id":"old","name":"pinpoint","retiredBy":{"id":"u"}},{"id":"label-1","name":"Pinpoint","retiredBy":null}]}}}"#
+        try await withSession { session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (200, labels)))
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped,
+                defaultStateName: " triage ", defaultLabelName: " pinpoint "
+            )
+            let issues = calls().operations("issueCreate").map(\.input)
+            #expect(issues.count == (grouped ? 1 : 2))
+            for issue in issues {
+                #expect(issue["stateId"] as? String == "state-triage")
+                #expect(issue["labelIds"] as? [String] == ["label-1"])
+            }
+            // The statuses come with the team, and the label is looked up once.
+            #expect(calls().operations("teams").count == 1)
+            let lookups = calls().operations("issueLabels")
+            #expect(lookups.count == 1)
+            #expect(lookups.first?.variables["name"] as? String == "pinpoint")
+            #expect(lookups.first?.variables["teamId"] as? String == "team-1")
+        }
+    }
+
+    @Test func aWalkthroughStartsWithTheDefaultStatusAndLabel() async throws {
+        let labels = #"{"data":{"issueLabels":{"nodes":[{"id":"label-1","name":"pinpoint"}]}}}"#
+        try await withWalkthrough([]) { _, session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (200, labels)))
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "", grouped: false,
+                defaultStateName: "TODO", defaultLabelName: "pinpoint"
+            )
+            let issue = try #require(calls().operations("issueCreate").first?.input)
+            #expect(issue["stateId"] as? String == "state-todo")
+            #expect(issue["labelIds"] as? [String] == ["label-1"])
+        }
+    }
+
+    @Test(arguments: [
+        (200, #"{"data":{"issueLabels":{"nodes":[]}}}"#),
+        (400, #"{"errors":[{"message":"Label lookup failed"}]}"#),
+    ])
+    func anUnknownStatusOrLabelNeverStopsAShip(status: Int, body: String) async throws {
+        try await withSession { session, directory in
+            let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (status, body)))
+            let results = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: false,
+                defaultStateName: "Nope", defaultLabelName: "nope"
+            )
+            #expect(results.map(\.identifier) == ["VID-1", "VID-2"])
+            for issue in calls().operations("issueCreate").map(\.input) {
+                #expect(issue["stateId"] == nil && issue["labelIds"] == nil)
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func onlyAGroupedIssueShortensLaterTrails(grouped: Bool) async throws {
+        try await withSession { session, directory in
+            var session = session
+            let start = session.startedAt
+            let save = ActionEvent(timestamp: start + 5, kind: .click, appName: "Chrome", summary: "Clicked Save")
+            let menu = ActionEvent(timestamp: start + 15, kind: .click, appName: "Chrome", summary: "Clicked Menu")
+            session.pins = [
+                PinItem(index: 1, createdAt: start + 10, title: "One", appName: "Chrome", reproSteps: [save]),
+                PinItem(index: 2, createdAt: start + 20, title: "Two", appName: "Chrome", reproSteps: [save, menu]),
+            ]
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "k", teamKey: "VID", grouped: grouped
+            )
+            let bodies = calls().operations("issueCreate").compactMap { $0.input["description"] as? String }
+            func count(_ text: String, in body: String) -> Int { body.components(separatedBy: text).count - 1 }
+            if grouped {
+                let body = try #require(bodies.first)
+                #expect(count("**Repro Trail:**", in: body) == 1)
+                #expect(count("**Steps since Highlight #1:**\n\n1. ", in: body) == 1)
+                #expect(count("Clicked Save", in: body) == 1 && count("Clicked Menu", in: body) == 1)
+            } else {
+                try #require(bodies.count == 2)
+                #expect(!bodies[1].contains("Steps since"))
+                #expect(bodies[1].contains("Clicked Save") && bodies[1].contains("Clicked Menu"))
+            }
         }
     }
 

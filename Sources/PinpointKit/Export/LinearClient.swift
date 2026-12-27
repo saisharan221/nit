@@ -22,6 +22,8 @@ public struct LinearClient: LinearShipping {
         apiKey: String,
         teamKey: String,
         grouped: Bool,
+        defaultStateName: String = "",
+        defaultLabelName: String = "",
         onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void = { _ in }
     ) async throws -> [LinearIssueResult] {
         let session = session.exportsWalkthrough ? session : session.withoutWalkthrough()
@@ -29,8 +31,13 @@ public struct LinearClient: LinearShipping {
         guard !pins.isEmpty || session.canShipWalkthrough else { return [] }
         let authorization = try Self.authorization(for: apiKey)
         let team = try await findTeam(key: teamKey, authorization: authorization)
+        let destination = Destination(
+            teamID: team.id,
+            stateID: team.stateID(named: defaultStateName),
+            labelID: await findLabelID(named: defaultLabelName, teamID: team.id, authorization: authorization)
+        )
         if pins.isEmpty {
-            return [try await shipWalkthrough(session, directory: directory, teamID: team.id, authorization: authorization, onProgress: onProgress)]
+            return [try await shipWalkthrough(session, directory: directory, destination: destination, authorization: authorization, onProgress: onProgress)]
         }
         let found = try await reconcile(pins, teamID: team.id, authorization: authorization, onProgress: onProgress)
         let foundPinIDs = Set(found.flatMap(\.pinIDs))
@@ -45,7 +52,11 @@ public struct LinearClient: LinearShipping {
             assetURLs[path] = url
             try await onProgress(.uploaded(relativePath: path, assetURL: url))
         }
-        let sections = pins.map { Self.description(of: $0, directory: directory, assetURLs: assetURLs) }
+        // Read together, later highlights only need the steps no earlier one showed.
+        let trails = grouped ? MarkdownExporter.deltaTrails(of: pins) : pins.map { [MarkdownExporter.fullTrail(of: $0)] }
+        let sections = zip(pins, trails).map {
+            Self.description(of: $0, directory: directory, assetURLs: assetURLs, trails: $1)
+        }
 
         if grouped {
             let pinIDs = pins.map(\.id)
@@ -57,7 +68,7 @@ public struct LinearClient: LinearShipping {
                     Self.groupedDescription(of: session, pins: pins, sections: sections, video: video, assetURLs: assetURLs),
                     key: key
                 ),
-                teamID: team.id,
+                destination: destination,
                 authorization: authorization
             )
             try await onProgress(.created(pinIDs: pinIDs, issue: issue))
@@ -74,7 +85,7 @@ public struct LinearClient: LinearShipping {
                 let issue = try await createIssue(
                     title: SecretRedactor.redact(pin.displayTitle),
                     description: Self.marked(description, key: key),
-                    teamID: team.id,
+                    destination: destination,
                     authorization: authorization
                 )
                 created.append(issue)
@@ -93,13 +104,13 @@ public struct LinearClient: LinearShipping {
     private func shipWalkthrough(
         _ session: QASession,
         directory: URL,
-        teamID: String,
+        destination: Destination,
         authorization: String,
         onProgress: @Sendable (LinearShipEvent) async throws -> Void
     ) async throws -> LinearIssueResult {
         let key = "pinpoint-walkthrough-\(session.id)"
         if session.walkthroughLinearSubmissionKey == key,
-           let issue = try await findIssue(key: key, teamID: teamID, authorization: authorization) {
+           let issue = try await findIssue(key: key, teamID: destination.teamID, authorization: authorization) {
             try await onProgress(.created(pinIDs: [], issue: issue))
             return issue
         }
@@ -124,7 +135,7 @@ public struct LinearClient: LinearShipping {
                 Self.groupedDescription(of: session, pins: [], sections: [], video: video, assetURLs: assetURLs),
                 key: key
             ),
-            teamID: teamID,
+            destination: destination,
             authorization: authorization
         )
         try await onProgress(.created(pinIDs: [], issue: issue))
@@ -189,6 +200,16 @@ public struct LinearClient: LinearShipping {
         return team
     }
 
+    /// Nil when there is no such label or the lookup fails: a label is never worth failing a ship for.
+    private func findLabelID(named name: String, teamID: String, authorization: String) async -> String? {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let data: LabelsData? = try? await send(Self.request(
+            Self.labelQuery, variables: ["name": name, "teamId": teamID], authorization: authorization
+        ))
+        return data?.issueLabels.nodes.first { $0.retiredBy == nil }?.id
+    }
+
     /// A few at a time, handing each hosted URL to `onUploaded` as it lands. Files missing from disk, or outside the
     /// session folder, are skipped.
     private func uploadAssets(
@@ -241,12 +262,15 @@ public struct LinearClient: LinearShipping {
     private func createIssue(
         title: String,
         description: String,
-        teamID: String,
+        destination: Destination,
         authorization: String
     ) async throws -> LinearIssueResult {
+        var input: [String: Any] = ["teamId": destination.teamID, "title": title, "description": description]
+        if let stateID = destination.stateID { input["stateId"] = stateID }
+        if let labelID = destination.labelID { input["labelIds"] = [labelID] }
         let data: IssueCreateData = try await send(Self.request(
             Self.issueCreateMutation,
-            variables: ["input": ["teamId": teamID, "title": title, "description": description]],
+            variables: ["input": input],
             authorization: authorization
         ))
         guard data.issueCreate.success, let issue = data.issueCreate.issue else {
@@ -272,9 +296,19 @@ public struct LinearClient: LinearShipping {
     // MARK: Requests
 
     static let teamQuery = """
-        query Team($key: String!) { teams(filter: { key: { eq: $key } }) { nodes { id key name } } }
+        query Team($key: String!) { teams(filter: { key: { eq: $key } }) { \
+        nodes { id key name states { nodes { id name } } } } }
         """
-    static let allTeamsQuery = "query AllTeams { teams(first: 50) { nodes { id key name } } }"
+    static let allTeamsQuery = """
+        query AllTeams { teams(first: 50) { nodes { id key name states { nodes { id name } } } } }
+        """
+    /// Only labels an issue in this team can carry: Linear rejects the issue over a label group or another team's label.
+    static let labelQuery = """
+        query Label($name: String!, $teamId: ID!) { \
+        issueLabels(filter: { name: { eqIgnoreCase: $name }, isGroup: { eq: false }, \
+        or: [{ team: { null: true } }, { team: { id: { eq: $teamId } } }] }) { \
+        nodes { id name retiredBy { id } } } }
+        """
     static let fileUploadMutation = """
         mutation FileUpload($contentType: String!, $filename: String!, $size: Int!) { \
         fileUpload(contentType: $contentType, filename: $filename, size: $size) { \
@@ -347,13 +381,20 @@ public struct LinearClient: LinearShipping {
     // MARK: Content
 
     /// Drops assets that weren't uploaded: local paths are dead links in Linear and expose the reporter's username.
-    static func description(of pin: PinItem, directory: URL, assetURLs: [String: String]) -> String {
+    static func description(
+        of pin: PinItem,
+        directory: URL,
+        assetURLs: [String: String],
+        trails: [MarkdownExporter.Trail]? = nil
+    ) -> String {
         var pin = pin
         let hadScreenshot = pin.annotatedImagePath != nil
         pin.annotatedImagePath = pin.annotatedImagePath.flatMap { assetURLs[$0] == nil ? nil : $0 }
         pin.croppedImagePath = pin.croppedImagePath.flatMap { assetURLs[$0] == nil ? nil : $0 }
         pin.beforeKeyframePath = nil
-        let markdown = MarkdownExporter.renderPin(pin, sessionDirectory: directory, assetURLOverrides: assetURLs)
+        let markdown = MarkdownExporter.renderPin(
+            pin, trails: trails, sessionDirectory: directory, assetURLOverrides: assetURLs
+        )
         guard hadScreenshot, pin.annotatedImagePath == nil else { return markdown }
         return markdown + "\n\n_The screenshot file was missing when this issue was filed._"
     }
@@ -428,11 +469,37 @@ public struct LinearClient: LinearShipping {
         let errors: [Failure]
     }
 
-    struct Team: Decodable { let id, key, name: String }
+    /// Where a new issue goes, and the status and label it starts with.
+    struct Destination {
+        let teamID: String
+        let stateID, labelID: String?
+    }
+
+    struct Team: Decodable {
+        struct State: Decodable { let id, name: String }
+        struct States: Decodable { let nodes: [State] }
+        let id, key, name: String
+        let states: States?
+
+        func stateID(named name: String) -> String? {
+            let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return states?.nodes.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.id
+        }
+    }
 
     struct TeamsData: Decodable {
         struct Connection: Decodable { let nodes: [Team] }
         let teams: Connection
+    }
+
+    struct LabelsData: Decodable {
+        struct Label: Decodable {
+            struct User: Decodable { let id: String }
+            let id: String
+            let retiredBy: User?
+        }
+        struct Connection: Decodable { let nodes: [Label] }
+        let issueLabels: Connection
     }
 
     struct UploadTarget: Decodable {

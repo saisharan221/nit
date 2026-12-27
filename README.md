@@ -156,7 +156,10 @@ NOTARY_PROFILE=pinpoint VERSION=2.0.0 \
   ./scripts/notarize-dmg.sh   # → dist/Pinpoint-2.0.0.dmg
 ```
 
-Run the test suite (`315` tests):
+**Building locally?** Create a self-signed *Code Signing* certificate named `Pinpoint Local Dev` in Keychain Access and trust it for code signing.
+`build-app.sh` picks it up automatically, so macOS keeps your Screen Recording, Accessibility and Mic permissions across rebuilds.
+
+Run the test suite (`321` tests):
 
 ```sh
 D=/Library/Developer/CommandLineTools/Library/Developer

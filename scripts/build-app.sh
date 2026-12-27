@@ -1,12 +1,14 @@
 #!/bin/bash
-# Builds dist/Pinpoint.app. Ad-hoc signed by default; set DEVELOPER_ID="Developer ID Application: …"
-# for a hardened-runtime build that can be notarized.
+# Builds dist/Pinpoint.app. Set DEVELOPER_ID="Developer ID Application: …" for a hardened-runtime build that can be
+# notarized. Otherwise signs with the LOCAL_SIGN_IDENTITY certificate ("Pinpoint Local Dev") if the Keychain has it, so
+# macOS keeps the app's permissions across rebuilds, and ad hoc if not.
 # Optional: VERSION, BUILD_NUMBER, PINPOINT_SCRATCH_PATH (SwiftPM build directory).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 VERSION="${VERSION:-0.1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
+LOCAL_SIGN_IDENTITY="${LOCAL_SIGN_IDENTITY:-Pinpoint Local Dev}"
 SCRATCH="${PINPOINT_SCRATCH_PATH:-.build}"
 APP="dist/Pinpoint.app"
 WORK="$(mktemp -d)"
@@ -156,8 +158,11 @@ if [[ -n "${DEVELOPER_ID:-}" ]]; then
     # Without these, the hardened runtime blocks dictation and reading the browser URL.
     codesign --force --options runtime --timestamp --entitlements scripts/Pinpoint.entitlements \
         --sign "$DEVELOPER_ID" "$APP"
+elif [[ "$(security find-identity -v -p codesigning)" == *"\"$LOCAL_SIGN_IDENTITY\""* ]]; then
+    echo "==> Signing as $LOCAL_SIGN_IDENTITY"
+    codesign --force --deep --sign "$LOCAL_SIGN_IDENTITY" "$APP"
 else
-    echo "==> Signing ad hoc"
+    echo "==> Signing ad hoc (add a \"$LOCAL_SIGN_IDENTITY\" code-signing certificate to keep permissions across rebuilds)"
     codesign --force --deep --sign - "$APP"
 fi
 codesign --verify --deep --strict "$APP"

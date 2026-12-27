@@ -568,6 +568,9 @@ public struct SessionSummary: Codable, Identifiable, Equatable, Sendable {
 public struct PinpointSettings: Codable, Equatable, Sendable {
     /// Empty picks the workspace's only team.
     public var linearTeamKey = ""
+    /// Status and label names for new issues. Empty, or a name Linear doesn't have, leaves them out.
+    public var linearDefaultStateName = ""
+    public var linearDefaultLabelName = ""
     public var maxUnpinnedKeyframes = 30
     public var keyframeMinIntervalSeconds = 2.5
     public var maxKeyframeWidth = 1280
@@ -596,6 +599,10 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = Self()
         linearTeamKey = try values.decodeIfPresent(String.self, forKey: .linearTeamKey) ?? defaults.linearTeamKey
+        linearDefaultStateName = try values.decodeIfPresent(String.self, forKey: .linearDefaultStateName)
+            ?? defaults.linearDefaultStateName
+        linearDefaultLabelName = try values.decodeIfPresent(String.self, forKey: .linearDefaultLabelName)
+            ?? defaults.linearDefaultLabelName
         maxUnpinnedKeyframes = try values.decodeIfPresent(Int.self, forKey: .maxUnpinnedKeyframes)
             ?? defaults.maxUnpinnedKeyframes
         keyframeMinIntervalSeconds = try values.decodeIfPresent(Double.self, forKey: .keyframeMinIntervalSeconds)

@@ -113,6 +113,8 @@ public protocol LinearShipping: Sendable {
     /// Ships pins where `isSelectedForExport` is true. Returns one result per selected pin in pin order,
     /// or exactly one result when `grouped`, or when there are no pins and the walkthrough itself is shipped.
     /// Files already uploaded are reused.
+    /// New issues get the team's status named `defaultStateName` and the label named `defaultLabelName`, in any case. A
+    /// name that is empty or not found is left out rather than stopping the ship.
     /// `onProgress` runs after every upload and every created issue; persist what it reports before returning.
     func shipSession(
         _ session: QASession,
@@ -120,6 +122,8 @@ public protocol LinearShipping: Sendable {
         apiKey: String,
         teamKey: String,
         grouped: Bool,
+        defaultStateName: String,
+        defaultLabelName: String,
         onProgress: @escaping @Sendable (LinearShipEvent) async throws -> Void
     ) async throws -> [LinearIssueResult]
 }

@@ -721,6 +721,7 @@ public final class SessionController: ObservableObject {
             onBeginCopy: { [weak self] in self?.beginCopy() ?? 0 },
             onCopyBrief: { [weak self] in try await self?.writeBrief(of: id, copyGeneration: $0) ?? false },
             onCopyPin: { [weak self] in try await self?.writePin($0, of: id, copyGeneration: $1) ?? false },
+            onCopyText: { [weak self] in try self?.copyToClipboard($0, copyGeneration: $1) ?? false },
             onShipToLinear: { [weak self] pinIDs, grouped in
                 guard let self else { throw CancellationError() }
                 return try await ship(pinIDs, of: id, grouped: grouped)
@@ -779,11 +780,11 @@ public final class SessionController: ObservableObject {
     }
 
     /// Returns false, leaving the clipboard alone, when a newer copy was requested meanwhile.
-    private func copyToClipboard(_ markdown: String, copyGeneration: Int) throws -> Bool {
+    private func copyToClipboard(_ text: String, copyGeneration: Int) throws -> Bool {
         guard copyGeneration == self.copyGeneration else { return false }
         environment.pasteboard.clearContents()
-        guard environment.pasteboard.setString(markdown, forType: .string) else {
-            throw PinpointError.storageFailed("the clipboard didn't accept the brief.")
+        guard environment.pasteboard.setString(text, forType: .string) else {
+            throw PinpointError.storageFailed("the clipboard didn't accept the copy.")
         }
         return true
     }
@@ -807,7 +808,7 @@ public final class SessionController: ObservableObject {
         guard let apiKey = resolved.key else {
             throw resolved == .denied ? PinpointError.linearAPIKeyDenied : PinpointError.linearAPIKeyMissing
         }
-        let teamKey = settingsStore.load().linearTeamKey
+        let settings = settingsStore.load()
 
         // Read from disk rather than trusting the window's copy.
         let session = try await store.loadSession(id: id)
@@ -819,8 +820,10 @@ public final class SessionController: ObservableObject {
                 pending,
                 directory: store.directory(for: id),
                 apiKey: apiKey,
-                teamKey: teamKey,
-                grouped: grouped
+                teamKey: settings.linearTeamKey,
+                grouped: grouped,
+                defaultStateName: settings.linearDefaultStateName,
+                defaultLabelName: settings.linearDefaultLabelName
             ) { [store] event in
                 _ = try await store.updateSession(id) { $0.record(event) }
             }

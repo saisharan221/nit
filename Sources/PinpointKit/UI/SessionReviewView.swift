@@ -10,6 +10,7 @@ public struct SessionReviewActions {
     public var onBeginCopy: @MainActor () -> Int
     public var onCopyBrief: @MainActor (_ copyGeneration: Int) async throws -> Bool
     public var onCopyPin: @MainActor (PinItem.ID, _ copyGeneration: Int) async throws -> Bool
+    public var onCopyText: @MainActor (_ text: String, _ copyGeneration: Int) throws -> Bool
     public var onShipToLinear: @MainActor (_ pinIDs: [PinItem.ID], _ grouped: Bool) async throws -> QASession
     public var onOpenFolder: @MainActor () -> Void
     public var onReexportBundle: @MainActor () async throws -> Void
@@ -21,6 +22,7 @@ public struct SessionReviewActions {
     ///   - onCopyBrief: Copies the walkthrough, or just the selected pins if only some are. Pending edits are already saved when this runs. Returns false,
     ///     leaving the clipboard alone, if a newer copy was requested meanwhile.
     ///   - onCopyPin: The same for just this pin, selected or not.
+    ///   - onCopyText: The same for a short text that is ready to copy, such as a link.
     ///   - onShipToLinear: Ship exactly `pinIDs`: selected pins that have no issue yet, so shipping twice never
     ///     files duplicates. Empty ships the walkthrough itself. Return the session with `linearIssueIdentifier` and `linearIssueURL` filled in.
     ///   - onReexportBundle: Called after edits or a deletion are saved, to keep `bundle.md` current for MCP.
@@ -31,6 +33,7 @@ public struct SessionReviewActions {
         onBeginCopy: @escaping @MainActor () -> Int,
         onCopyBrief: @escaping @MainActor (_ copyGeneration: Int) async throws -> Bool,
         onCopyPin: @escaping @MainActor (PinItem.ID, _ copyGeneration: Int) async throws -> Bool,
+        onCopyText: @escaping @MainActor (_ text: String, _ copyGeneration: Int) throws -> Bool = { _, _ in false },
         onShipToLinear: @escaping @MainActor (_ pinIDs: [PinItem.ID], _ grouped: Bool) async throws -> QASession,
         onOpenFolder: @escaping @MainActor () -> Void,
         onReexportBundle: @escaping @MainActor () async throws -> Void
@@ -41,6 +44,7 @@ public struct SessionReviewActions {
         self.onBeginCopy = onBeginCopy
         self.onCopyBrief = onCopyBrief
         self.onCopyPin = onCopyPin
+        self.onCopyText = onCopyText
         self.onShipToLinear = onShipToLinear
         self.onOpenFolder = onOpenFolder
         self.onReexportBundle = onReexportBundle
@@ -300,8 +304,20 @@ public final class SessionReviewModel: ObservableObject {
     /// Copies one pin and nothing else, whether or not it is selected. Returns the same as `copyBrief()`.
     func copyPin(_ id: PinItem.ID) async -> Bool { await copy { try await self.actions.onCopyPin(id, $0) } }
 
-    /// Keeps a copy still being prepared from replacing something copied directly.
-    func outdatePendingCopies() { _ = actions.onBeginCopy() }
+    /// Copies `text` right away, outdating any copy still being prepared. Returns the same as `copyBrief()`.
+    func copyText(_ text: String) -> Bool {
+        do {
+            return try actions.onCopyText(text, actions.onBeginCopy())
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// One `VID-1 https://…` line per issue.
+    nonisolated static func linkText(for issues: [(identifier: String, url: URL)]) -> String {
+        issues.map { "\($0.identifier) \($0.url.absoluteString)" }.joined(separator: "\n")
+    }
 
     private func copy(_ write: @MainActor (_ copyGeneration: Int) async throws -> Bool) async -> Bool {
         // Before anything is awaited, so copies rank in the order they were asked for.
@@ -806,7 +822,10 @@ private struct PinDetail: View {
                 .accessibilityLabel("Title")
 
             if let identifier = pin.linearIssueIdentifier, let url = pin.linearIssueURL.flatMap(URL.init(string:)) {
-                LinearIssueLink(identifier: identifier, url: url)
+                HStack(spacing: 12) {
+                    LinearIssueLink(identifier: identifier, url: url)
+                    CopyIssueLinksButton(model: model, issues: [(identifier, url)])
+                }
             }
         }
     }
@@ -971,6 +990,42 @@ private struct LinearIssueLink: View {
     }
 }
 
+private struct CopyIssueLinksButton: View {
+    let model: SessionReviewModel
+    let issues: [(identifier: String, url: URL)]
+    @State private var didCopy = false
+
+    private var title: String { issues.count == 1 ? "Copy \(issues[0].identifier)" : "Copy \(issues.count) Links" }
+
+    var body: some View {
+        HoverReader { isHovered in
+            Button(action: copy) {
+                // Both labels take up the space, so the button keeps its width.
+                ZStack(alignment: .leading) {
+                    Text(title).monospacedDigit().opacity(didCopy ? 0 : 1)
+                    if didCopy { Text("Copied") }
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isHovered ? PinpointTheme.ink : PinpointTheme.inkSecondary)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+        }
+        .fixedSize()
+        .accessibilityLabel(didCopy ? "Copied" : title)
+        .help(issues.count == 1 ? "Copy the issue number and link" : "Copy every issue number and link")
+    }
+
+    private func copy() {
+        guard model.copyText(SessionReviewModel.linkText(for: issues)) else { return }
+        didCopy = true
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            didCopy = false
+        }
+    }
+}
+
 private struct CapturedContext: View {
     let model: SessionReviewModel
     let pin: PinItem
@@ -1079,9 +1134,7 @@ private struct CapturedContext: View {
     }
 
     private func copy(_ url: String) {
-        model.outdatePendingCopies()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url, forType: .string)
+        guard model.copyText(url) else { return }
         didCopyURL = true
         Task {
             try? await Task.sleep(for: .seconds(2))
@@ -1161,15 +1214,19 @@ private struct ReviewActionBar: View {
         VStack(alignment: .leading, spacing: 12) {
             if let message = model.errorMessage { InlineError(message: message) }
             if !model.linearIssues.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 12) {
-                        FieldLabel("In Linear")
-                        ForEach(model.linearIssues, id: \.identifier) {
-                            LinearIssueLink(identifier: $0.identifier, url: $0.url)
+                HStack(spacing: 12) {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 12) {
+                            FieldLabel("In Linear")
+                            ForEach(model.linearIssues, id: \.identifier) {
+                                LinearIssueLink(identifier: $0.identifier, url: $0.url)
+                            }
                         }
                     }
+                    .scrollIndicators(.never)
+                    // Outside the scroll view, so many issues never push it out of sight.
+                    CopyIssueLinksButton(model: model, issues: model.linearIssues)
                 }
-                .scrollIndicators(.never)
             }
             HStack(spacing: 8) {
                 if model.selectedCount > 0 {

@@ -22,20 +22,13 @@ public enum MarkdownExporter {
             "- **Session JSON:** `\(sessionDirectory.appendingPathComponent("session.json").path)`",
         ].compactMap(\.self).joined(separator: "\n")
 
-        // Each pin stores its own full trail, so after the first only the steps not yet shown are worth repeating.
-        var shown: Set<ActionEvent.ID> = []
-        var sections: [String] = []
-        for (index, pin) in pins.enumerated() {
-            let trails = index == 0
-                ? [fullTrail(of: pin)]
-                : newTrails(of: pin, since: pins[index - 1], shown: shown)
-            shown.formUnion(pin.reproSteps.map(\.id))
-            let section = renderPin(
+        var sections = zip(pins, deltaTrails(of: pins)).map { pin, trails in
+            renderPin(
                 pin, heading: "###", offset: session.offset(of: pin), trails: trails,
                 sessionDirectory: sessionDirectory, assetURLOverrides: [:]
             )
-            sections.append(index == 0 ? "## Highlights\n\n" + section : section)
         }
+        if !sections.isEmpty { sections[0] = "## Highlights\n\n" + sections[0] }
         let story = tellsStory ? timeline(of: session, highlights: pins) : nil
         return ([header, story].compactMap(\.self) + sections).joined(separator: "\n\n---\n\n") + "\n"
     }
@@ -54,8 +47,18 @@ public enum MarkdownExporter {
         sessionDirectory: URL,
         assetURLOverrides: [String: String] = [:]
     ) -> String {
+        renderPin(pin, trails: nil, sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides)
+    }
+
+    /// - Parameter trails: Nil shows the pin's full repro trail.
+    static func renderPin(
+        _ pin: PinItem,
+        trails: [Trail]?,
+        sessionDirectory: URL,
+        assetURLOverrides: [String: String]
+    ) -> String {
         renderPin(
-            pin, heading: "##", offset: pin.sessionOffsetSeconds, trails: [fullTrail(of: pin)],
+            pin, heading: "##", offset: pin.sessionOffsetSeconds, trails: trails ?? [fullTrail(of: pin)],
             sessionDirectory: sessionDirectory, assetURLOverrides: assetURLOverrides
         )
     }
@@ -84,12 +87,22 @@ public enum MarkdownExporter {
 
     // MARK: Highlights
 
-    private struct Trail {
+    struct Trail {
         let label: String
         let steps: [ActionEvent]
     }
 
-    private static func fullTrail(of pin: PinItem) -> Trail { Trail(label: "Repro Trail", steps: pin.reproSteps) }
+    static func fullTrail(of pin: PinItem) -> Trail { Trail(label: "Repro Trail", steps: pin.reproSteps) }
+
+    /// The trails of pins shown together. Each pin stores its own full trail, so after the first only the steps not yet
+    /// shown are worth repeating.
+    static func deltaTrails(of pins: [PinItem]) -> [[Trail]] {
+        var shown: Set<ActionEvent.ID> = []
+        return pins.enumerated().map { index, pin in
+            defer { shown.formUnion(pin.reproSteps.map(\.id)) }
+            return index == 0 ? [fullTrail(of: pin)] : newTrails(of: pin, since: pins[index - 1], shown: shown)
+        }
+    }
 
     /// The steps no earlier pin showed. One that happened before `previous` but was recorded too late for it is listed
     /// apart, so "since" is always true.

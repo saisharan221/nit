@@ -109,6 +109,41 @@ func withController(
     }
 }
 
+@MainActor
+@Suite struct CopyIssueLinksTests {
+    @Test func listsOneIssuePerLine() throws {
+        let first = (identifier: "VID-3950", url: try #require(URL(string: "https://linear.app/x/issue/VID-3950")))
+        let second = (identifier: "VID-3951", url: try #require(URL(string: "https://linear.app/x/issue/VID-3951")))
+        #expect(SessionReviewModel.linkText(for: [first]) == "VID-3950 https://linear.app/x/issue/VID-3950")
+        #expect(SessionReviewModel.linkText(for: [first, second]) == """
+            VID-3950 https://linear.app/x/issue/VID-3950
+            VID-3951 https://linear.app/x/issue/VID-3951
+            """)
+    }
+
+    @Test func aSlowBulkCopyNeverReplacesCopiedLinks() async throws {
+        let gate = RenderGate()
+        let environment = SessionEnvironment(renderBrief: { _, _ in
+            await gate.pass()
+            return "bulk"
+        })
+        try await withController(environment) { controller, store, pasteboard in
+            let id = try await store.createSession().id
+            try await store.addPin(PinItem(title: "First", appName: "Chrome"), annotatedPNG: nil, croppedPNG: nil, sessionID: id)
+            let model = SessionReviewModel(
+                session: try await store.loadSession(id: id), directory: store.directory(for: id),
+                totalBytes: 0, groupIssues: false, actions: controller.reviewActions(for: id)
+            )
+            let bulk = Task { await model.copyBrief() }
+            await gate.waitUntilStarted()
+            #expect(model.copyText("VID-1 https://linear.app/x/issue/VID-1"))
+            await gate.open()
+            #expect(await bulk.value == false)
+            #expect(pasteboard.string(forType: .string) == "VID-1 https://linear.app/x/issue/VID-1")
+        }
+    }
+}
+
 // MARK: - Quick Pin
 
 /// One at a time: live sessions claim the same global shortcuts.

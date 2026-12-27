@@ -912,7 +912,7 @@ private struct LinearSettings: View {
     @Binding var keyStatus: LinearKeyStatus?
     let actions: SettingsActions
 
-    private enum Field { case key, team }
+    private enum Field { case key, team, state, label }
 
     @State private var key = ""
     @State private var teamKey = ""
@@ -954,6 +954,12 @@ private struct LinearSettings: View {
                         .help("The letters before an issue number. Leave empty if your workspace has one team.")
                 }
                 RowDivider()
+                nameRow("Default status", prompt: "Team default (e.g. Triage)", text: $settings.linearDefaultStateName, field: .state)
+                    .help("The status new issues start in. Ignored if your team has no status with this name.")
+                RowDivider()
+                nameRow("Default label", prompt: "Optional (e.g. pinpoint)", text: $settings.linearDefaultLabelName, field: .label)
+                    .help("Added to every new issue. Ignored if Linear has no label with this name.")
+                RowDivider()
                 SettingsRow(title: "Group highlights into one issue") {
                     Toggle("Group highlights into one issue", isOn: $settings.groupLinearIssues)
                         .toggleStyle(.switch)
@@ -967,6 +973,17 @@ private struct LinearSettings: View {
         // Saved while typing, so closing the window right after loses nothing.
         .onChange(of: teamKey) { _, key in settings.linearTeamKey = Self.cleaned(key) }
         .onChange(of: focus) { old, _ in if old == .team { teamKey = Self.cleaned(teamKey) } }
+    }
+
+    private func nameRow(_ title: String, prompt: String, text: Binding<String>, field: Field) -> some View {
+        SettingsRow(title: title) {
+            TextField(title, text: text, prompt: Text(prompt))
+                .labelsHidden()
+                .font(.system(size: 12))
+                .focused($focus, equals: field)
+                .modifier(FieldChrome(isFocused: focus == field))
+                .frame(width: 208)
+        }
     }
 
     private var deniedMessage: String? {
