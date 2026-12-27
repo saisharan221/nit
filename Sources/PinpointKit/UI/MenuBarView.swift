@@ -28,6 +28,7 @@ public struct MenuBarView: View {
     private let onCopyBrief: (String) async -> Bool
     private let onDeleteSession: (String) -> Void
     private let onOpenSettings: () -> Void
+    private let onOpenWelcomeGuide: () -> Void
     private let onQuit: () -> Void
 
     /// - Parameters:
@@ -49,6 +50,7 @@ public struct MenuBarView: View {
         onCopyBrief: @escaping (String) async -> Bool,
         onDeleteSession: @escaping (String) -> Void,
         onOpenSettings: @escaping () -> Void,
+        onOpenWelcomeGuide: @escaping () -> Void,
         onQuit: @escaping () -> Void
     ) {
         self.permissions = permissions
@@ -63,6 +65,7 @@ public struct MenuBarView: View {
         self.onCopyBrief = onCopyBrief
         self.onDeleteSession = onDeleteSession
         self.onOpenSettings = onOpenSettings
+        self.onOpenWelcomeGuide = onOpenWelcomeGuide
         self.onQuit = onQuit
     }
 
@@ -170,8 +173,9 @@ public struct MenuBarView: View {
     }
 
     private var footer: some View {
-        HStack {
+        HStack(spacing: 0) {
             Button("Settings…", action: onOpenSettings).keyboardShortcut(",")
+            Button("Welcome Guide…", action: onOpenWelcomeGuide)
             Spacer()
             Button("Quit", action: onQuit).keyboardShortcut("q")
         }

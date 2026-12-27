@@ -586,6 +586,8 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
     /// Listen on this Mac only, and only during a session, for errors sent by `web/pinpoint-bridge.js`.
     public var webBridgeEnabled = true
     public var webBridgePort: UInt16 = 47892
+    /// The user finished the welcome guide.
+    public var hasCompletedOnboarding = false
 
     public init() {}
 
@@ -612,6 +614,8 @@ public struct PinpointSettings: Codable, Equatable, Sendable {
         hotKeys = try values.decodeIfPresent(HotKeyBindings.self, forKey: .hotKeys) ?? defaults.hotKeys
         webBridgeEnabled = try values.decodeIfPresent(Bool.self, forKey: .webBridgeEnabled) ?? defaults.webBridgeEnabled
         webBridgePort = try values.decodeIfPresent(UInt16.self, forKey: .webBridgePort) ?? defaults.webBridgePort
+        hasCompletedOnboarding = try values.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)
+            ?? defaults.hasCompletedOnboarding
     }
 }
 

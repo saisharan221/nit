@@ -289,12 +289,7 @@ private struct SettingsGroup<Accessory: View, Rows: View>: View {
                 accessory
             }
             .frame(height: 28)
-            VStack(spacing: 0) { rows }
-                .background(PinpointTheme.card, in: .rect(cornerRadius: PinpointTheme.cardRadius, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: PinpointTheme.cardRadius, style: .continuous)
-                        .strokeBorder(PinpointTheme.divider, lineWidth: 1)
-                }
+            VStack(spacing: 0) { rows }.modifier(CardChrome())
         }
     }
 }
@@ -302,6 +297,17 @@ private struct SettingsGroup<Accessory: View, Rows: View>: View {
 private extension SettingsGroup where Accessory == EmptyView {
     init(title: String, @ViewBuilder rows: () -> Rows) {
         self.init(title: title, accessory: { EmptyView() }, rows: rows)
+    }
+}
+
+struct CardChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(PinpointTheme.card, in: .rect(cornerRadius: PinpointTheme.cardRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: PinpointTheme.cardRadius, style: .continuous)
+                    .strokeBorder(PinpointTheme.divider, lineWidth: 1)
+            }
     }
 }
 
@@ -321,7 +327,7 @@ private struct SettingsRow<Control: View>: View {
     }
 }
 
-private struct SettingsButton: View {
+struct SettingsButton: View {
     let title: String
     let prominence: TactileButtonStyle.Prominence
     let action: () -> Void
@@ -341,7 +347,7 @@ private struct SettingsButton: View {
     }
 }
 
-private struct Note: View {
+struct Note: View {
     let text: String
 
     init(_ text: String) { self.text = text }
@@ -441,7 +447,11 @@ private struct AIAppsSettings: View {
         VStack(alignment: .leading, spacing: 12) {
             SettingsGroup(title: "Let your AI read your sessions") {
                 ForEach(connections.visibleApps) { app in
-                    row(app)
+                    AgentAppRow(app: app, connections: connections) {
+                        Note("Connected")
+                        SettingsButton("Disconnect", .ghost) { connections.disconnect(app) }
+                            .accessibilityLabel("Disconnect \(app.name)")
+                    }
                     RowDivider()
                 }
                 HStack(spacing: 12) {
@@ -466,10 +476,41 @@ private struct AIAppsSettings: View {
         }
     }
 
-    private func row(_ app: AgentApp) -> some View {
+    private func copyConfig() {
+        let server = MCPServerConfig(command: connections.connector.executablePath, args: AgentConnector.arguments)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let json = try? encoder.encode(["mcpServers": [AgentConnector.serverName: server]]) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(String(decoding: json, as: UTF8.self), forType: .string)
+        didCopy = true
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            didCopy = false
+        }
+    }
+
+    private struct MCPServerConfig: Encodable {
+        let command: String
+        let args: [String]
+    }
+}
+
+/// An AI app and whether it can read sessions, with a button to connect it.
+struct AgentAppRow<Connected: View>: View {
+    let app: AgentApp
+    @ObservedObject var connections: AgentConnections
+    /// Shown while the app is waiting to be connected.
+    var badge: String?
+    var height: CGFloat = 52
+    /// Shown once the app is connected.
+    @ViewBuilder let connected: Connected
+
+    var body: some View {
         HStack(spacing: 12) {
             AppIcon(app: app, bundleURL: connections.connector.bundleURL(for: app))
             Text(app.name).fontWeight(.medium)
+            if let badge, connections.statuses[app] == .available { QuietBadge(badge) }
             Spacer(minLength: 0)
             switch connections.statuses[app] {
             case nil:
@@ -488,33 +529,12 @@ private struct AIAppsSettings: View {
                     .help("Connected to another copy of Pinpoint")
                     .accessibilityLabel("Update \(app.name)")
             case .connected:
-                Note("Connected")
-                SettingsButton("Disconnect", .ghost) { connections.disconnect(app) }
-                    .accessibilityLabel("Disconnect \(app.name)")
+                connected
             }
         }
         .disabled(connections.isBusy)
         .padding(.horizontal, 12)
-        .frame(height: 52)
-    }
-
-    private func copyConfig() {
-        let server = MCPServerConfig(command: connections.connector.executablePath, args: AgentConnector.arguments)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let json = try? encoder.encode(["mcpServers": [AgentConnector.serverName: server]]) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(String(decoding: json, as: UTF8.self), forType: .string)
-        didCopy = true
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            didCopy = false
-        }
-    }
-
-    private struct MCPServerConfig: Encodable {
-        let command: String
-        let args: [String]
+        .frame(height: height)
     }
 }
 

@@ -154,6 +154,23 @@ struct KeycapPill: View {
     }
 }
 
+/// A word next to a name, such as "Recommended".
+struct QuietBadge: View {
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(PinpointTheme.inkSecondary)
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(PinpointTheme.selection, in: .rect(cornerRadius: 5, style: .continuous))
+            .fixedSize()
+    }
+}
+
 struct ElapsedTime: View {
     let startedAt: Date
 
@@ -633,10 +650,15 @@ extension NSWindow {
 
 final class EditableWindow: NSWindow {
     /// A window whose canvas runs up behind the traffic lights.
-    static func onCanvas(title: String, size: NSSize, minSize: NSSize, styleMask: NSWindow.StyleMask = []) -> EditableWindow {
+    static func onCanvas(
+        title: String,
+        size: NSSize,
+        minSize: NSSize,
+        styleMask: NSWindow.StyleMask = [.resizable]
+    ) -> EditableWindow {
         let window = EditableWindow(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: styleMask.union([.titled, .closable, .resizable, .fullSizeContentView]),
+            styleMask: styleMask.union([.titled, .closable, .fullSizeContentView]),
             backing: .buffered,
             defer: false
         )

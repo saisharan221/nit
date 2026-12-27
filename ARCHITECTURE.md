@@ -65,6 +65,7 @@ Sources/Pinpoint/
     SessionReviewView.swift     # End-session review window (walkthrough and highlights, annotated/crop viewer, export bar)
     WalkthroughView.swift       # Recording + editable timestamped transcript
     SettingsView.swift          # AI Apps, Shortcuts, Voice & Capture, Linear
+    OnboardingView.swift        # Welcome guide: how it works, permissions, AI apps. Opens itself only on a first launch
   Export/                       # Wave 2C (Agent Export, MCP, Linear & Packaging)
     MarkdownExporter.swift      # Clean Agent-Ready Markdown bundle (repro steps, URLs, absolute image paths)
     WalkthroughTimeline.swift   # Speech, navigation and highlights in order, for exports and Review

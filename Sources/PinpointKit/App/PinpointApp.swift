@@ -70,6 +70,7 @@ private struct MenuBarContent: View {
             onCopyBrief: controller.copyBrief,
             onDeleteSession: controller.deleteSession,
             onOpenSettings: closing(controller.openSettings),
+            onOpenWelcomeGuide: closing { controller.openOnboarding() },
             onQuit: { NSApp.terminate(nil) }
         )
     }

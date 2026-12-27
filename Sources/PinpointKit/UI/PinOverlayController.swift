@@ -364,7 +364,7 @@ private struct AnnotationDock<Voice: VoiceTranscribing>: View {
             ForEach(AnnotationTool.allCases, id: \.self, content: toolButton)
             divider
             Button(action: canvas.undo) {
-                item("Undo", symbol: "arrow.uturn.backward", keys: "⌘Z")
+                DockItem(label: "Undo", symbol: "arrow.uturn.backward", keys: "⌘Z")
             }
             .buttonStyle(TactileButtonStyle(.ghost, cornerRadius: 14, fontSize: 12, onDarkSurface: true))
             .disabled(canvas.marks.isEmpty)
@@ -372,33 +372,19 @@ private struct AnnotationDock<Voice: VoiceTranscribing>: View {
             divider
             microphone
             Button(action: onDone) {
-                HStack(spacing: 6) {
-                    Text("Done")
-                    ShortcutBadge("↵", fontSize: 11, opacity: 0.6)
-                }
-                .padding(.horizontal, 13)
-                .frame(height: 28)
+                DockDoneLabel()
             }
             .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 14, fontSize: 12, onDarkSurface: true))
             .help("Save and go back (Return or Space)")
         }
-        .padding(4)
-        .background {
-            Capsule().fill(PinpointTheme.obsidian.opacity(0.90))
-            Capsule().fill(PinpointTheme.darkSheen)
-        }
-        .overlay {
-            Capsule(style: .circular).strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
-        }
-        .shadow(color: PinpointTheme.darkShadow, radius: 14, y: 5)
-        .fixedSize()
+        .modifier(DockChrome())
     }
 
     private func toolButton(_ tool: AnnotationTool) -> some View {
         HoverReader { isHovered in
             let isSelected = canvas.tool == tool
             Button { canvas.tool = tool } label: {
-                item(tool.label, symbol: tool.symbol, keys: tool.keys[0])
+                DockItem(label: tool.label, symbol: tool.symbol, keys: tool.keys[0])
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white.opacity(isSelected ? 0.96 : isHovered ? 0.84 : 0.60))
                     .background(.white.opacity(isSelected ? 0.14 : isHovered ? 0.06 : 0), in: .capsule)
@@ -408,16 +394,6 @@ private struct AnnotationDock<Voice: VoiceTranscribing>: View {
             .help("\(tool.label) (\(tool.keys.map { $0.uppercased() }.joined(separator: " or ")))")
             .accessibilityAddTraits(isSelected ? .isSelected : [])
         }
-    }
-
-    private func item(_ label: String, symbol: String, keys: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: symbol).font(.system(size: 11, weight: .medium))
-            Text(label)
-            ShortcutBadge(keys, fontSize: 10, opacity: 0.5)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 28)
     }
 
     /// Bars that follow the voice show it is still listening; clicking mutes or listens again.
@@ -443,6 +419,50 @@ private struct AnnotationDock<Voice: VoiceTranscribing>: View {
 
     private var divider: some View {
         Rectangle().fill(PinpointTheme.darkDivider).frame(width: 1, height: 14).padding(.horizontal, 3)
+    }
+}
+
+struct DockItem: View {
+    let label: String
+    let symbol: String
+    let keys: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 11, weight: .medium))
+            Text(label)
+            ShortcutBadge(keys, fontSize: 10, opacity: 0.5)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+    }
+}
+
+struct DockDoneLabel: View {
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("Done")
+            ShortcutBadge("↵", fontSize: 11, opacity: 0.6)
+        }
+        .padding(.horizontal, 13)
+        .frame(height: 28)
+    }
+}
+
+/// The capsule of dark glass the drawing tools sit on.
+struct DockChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(4)
+            .background {
+                Capsule().fill(PinpointTheme.obsidian.opacity(0.90))
+                Capsule().fill(PinpointTheme.darkSheen)
+            }
+            .overlay {
+                Capsule(style: .circular).strokeBorder(PinpointTheme.darkHairline, lineWidth: 1)
+            }
+            .shadow(color: PinpointTheme.darkShadow, radius: 14, y: 5)
+            .fixedSize()
     }
 }
 

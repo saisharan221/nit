@@ -163,7 +163,7 @@ public final class VoiceTranscriber: VoiceTranscribing {
     // MARK: Permissions
 
     /// Whisper needs only the microphone; Apple's recognizer also needs Speech Recognition.
-    private nonisolated static func requestPermissions(speech: Bool) async throws {
+    nonisolated static func requestPermissions(speech: Bool) async throws {
         if speech {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 try requireUsageDescription("NSSpeechRecognitionUsageDescription")

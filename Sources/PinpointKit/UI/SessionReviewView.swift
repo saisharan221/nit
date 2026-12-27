@@ -442,7 +442,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
             title: "Pinpoint Review",
             size: NSSize(width: 1000, height: 700),
             minSize: NSSize(width: 820, height: 540),
-            styleMask: .miniaturizable
+            styleMask: [.resizable, .miniaturizable]
         )
         window.delegate = self
         window.center()

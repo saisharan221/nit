@@ -34,8 +34,8 @@ public enum PermissionStatus: Sendable {
     case notDetermined
 }
 
-/// Reads permission state without ever prompting. Only `requestScreenRecording()` and
-/// `openAccessibilitySettings()` can show system UI, so call them from explicit user actions.
+/// Reads permission state without ever prompting. Only the `request…` and `open…` methods can show system UI, so call
+/// them from explicit user actions.
 @MainActor
 public final class PermissionsManager: ObservableObject {
     @Published public private(set) var screenRecording = PermissionStatus.denied
@@ -47,7 +47,13 @@ public final class PermissionsManager: ObservableObject {
         refresh()
     }
 
-    /// Call when the menubar popover opens or the app becomes active. Don't poll.
+    /// Everything dictation can need, as one answer.
+    public var voice: PermissionStatus {
+        let both = [microphone, speechRecognition]
+        return both.contains(.denied) ? .denied : both.contains(.notDetermined) ? .notDetermined : .granted
+    }
+
+    /// Call when the menubar popover opens or the app becomes active. Poll only while the user is granting permissions.
     public func refresh() {
         screenRecording = CGPreflightScreenCaptureAccess() ? .granted : .denied
         accessibility = AXIsProcessTrusted() ? .granted : .denied
@@ -73,6 +79,18 @@ public final class PermissionsManager: ObservableObject {
                 openSettings(for: .screenRecording)
             }
         }
+        refresh()
+    }
+
+    /// macOS asks for each only once. After a refusal, only System Settings can change it.
+    public func requestVoice() async {
+        refresh()
+        if microphone == .denied { return openSettings(for: .microphone) }
+        if speechRecognition == .denied { return openSettings(for: .speechRecognition) }
+        NSApp.activate(ignoringOtherApps: true)
+        // One at a time, and refusing the first doesn't skip the second. The outcome is read below.
+        try? await VoiceTranscriber.requestPermissions(speech: false)
+        try? await VoiceTranscriber.requestPermissions(speech: true)
         refresh()
     }
 

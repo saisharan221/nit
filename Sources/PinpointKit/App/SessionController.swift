@@ -53,6 +53,7 @@ public final class SessionController: ObservableObject {
     private let overlay: PinOverlayController<VoiceTranscriber>
     let review = SessionReviewWindowController()
     private let settingsWindow = SettingsWindowController()
+    private let onboardingWindow = OnboardingWindowController()
     private lazy var hud = FloatingHUDController(
         onPinIssue: { [weak self] in self?.pinIssue(fromHUD: true) },
         onEndSession: { [weak self] in self?.endSession() },
@@ -122,7 +123,7 @@ public final class SessionController: ObservableObject {
 
     // MARK: App lifecycle
 
-    /// Call once the app has launched. Shows no windows.
+    /// Call once the app has launched. Shows no windows, except the welcome guide the first time.
     public func activate() {
         hotKeys.onAction = { [weak self] action in
             switch action {
@@ -164,6 +165,12 @@ public final class SessionController: ObservableObject {
             await store.setMaxUnpinnedKeyframes(keyframeLimit)
             await recoverInterruptedSessions()
             await refreshRecentSessions()
+            guard liveSession == nil, !isQuitting, Self.shouldShowOnboardingOnLaunch(
+                settings: settingsStore.load(),
+                hasExistingSessions: !recentSessions.isEmpty
+            ) else { return }
+            // Granting Screen Recording makes macOS reopen the app in the middle of the guide.
+            openOnboarding(at: permissions.screenRecording == .granted ? .permissions : .howItWorks)
         }
     }
 
@@ -825,6 +832,31 @@ public final class SessionController: ObservableObject {
         return try await store.finalizeSession(id: id, markdown: Self.markdown)
     }
 
+    // MARK: Welcome guide
+
+    /// Only for people new to Pinpoint: whoever has recorded before the guide existed knows their way around.
+    nonisolated static func shouldShowOnboardingOnLaunch(settings: PinpointSettings, hasExistingSessions: Bool) -> Bool {
+        !settings.hasCompletedOnboarding && !hasExistingSessions
+    }
+
+    public func openOnboarding() { openOnboarding(at: .howItWorks) }
+
+    private func openOnboarding(at step: OnboardingStep) {
+        onboardingWindow.show(
+            step: step,
+            shortcuts: shortcuts,
+            permissions: permissions,
+            onFinish: { [weak self] in self?.completeOnboarding() }
+        )
+    }
+
+    func completeOnboarding() {
+        var settings = settingsStore.load()
+        settings.hasCompletedOnboarding = true
+        do { try settingsStore.save(settings) } catch { report(error) }
+        onboardingWindow.close()
+    }
+
     // MARK: Settings
 
     public func openSettings() {
@@ -870,6 +902,8 @@ public final class SessionController: ObservableObject {
         if !refused.isEmpty { settings.hotKeys = shortcuts }
         // Changed by the model's own Download and Remove, which the window's copy doesn't see.
         settings.whisperModelRemoved = whisperModel.isRemovedByUser
+        // The guide can be finished while Settings is open, too.
+        settings.hasCompletedOnboarding = settings.hasCompletedOnboarding || settingsStore.load().hasCompletedOnboarding
         try settingsStore.save(settings)
         whisperModel.select(settings.whisperModel)
         Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
