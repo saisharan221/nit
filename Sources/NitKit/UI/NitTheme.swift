@@ -621,8 +621,13 @@ struct GlassBackground: NSViewRepresentable {
 @MainActor
 enum EditingShortcuts {
     static func perform(_ event: NSEvent, in window: NSWindow) -> Bool {
+        guard let action = action(for: event, in: window) else { return false }
+        return NSApp.sendAction(action, to: nil, from: window)
+    }
+
+    static func action(for event: NSEvent, in window: NSWindow) -> Selector? {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        let action: Selector? = switch (flags, event.charactersIgnoringModifiers?.lowercased()) {
+        return switch (flags, event.charactersIgnoringModifiers?.lowercased()) {
         case (.command, "x"): #selector(NSText.cut(_:))
         case (.command, "c"): #selector(NSText.copy(_:))
         case (.command, "v"): #selector(NSText.paste(_:))
@@ -632,8 +637,6 @@ enum EditingShortcuts {
         case (.command, "w"): window.styleMask.contains(.closable) ? #selector(NSWindow.performClose(_:)) : nil
         default: nil
         }
-        guard let action else { return false }
-        return NSApp.sendAction(action, to: nil, from: window)
     }
 }
 

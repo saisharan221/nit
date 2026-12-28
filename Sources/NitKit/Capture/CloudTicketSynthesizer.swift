@@ -78,7 +78,9 @@ struct WholeSessionSynthesisInput: Equatable, Sendable {
         let highlights = session.pins.map { pin in
             // Taken from the redacted transcript, where a secret is hidden even if its label was said a line earlier.
             let quoted = segments.filter { pin.sourceSegmentIDs.contains($0.id) }.map(\.text).joined(separator: " ")
-            let own = pin.rawVoiceTranscript.map { quoted.isEmpty ? Self.line($0) : quoted } ?? (pin.id == pinID ? Self.line(pin.inOwnText().note) : "")
+            let spoken = pin.rawVoiceTranscript.map { quoted.isEmpty ? Self.line($0) : quoted }
+            let typed = pin.id == pinID && pin.spokenText == nil ? Self.line(pin.inOwnText().note) : nil
+            let own = [typed, spoken].compactMap(\.self).joined(separator: " ")
             said.append(own)
             func field(_ label: String, _ text: String?, limit: Int) -> String? {
                 let text = Self.line(text ?? "")

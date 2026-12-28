@@ -76,7 +76,7 @@ Sources/Nit/
     MenuBarPanel.swift          # Menubar item and its panel, always sized to MenuBarView
     MenuBarView.swift           # Menubar popover (Start/End, Pin, Permissions badges, Recent sessions)
     FloatingHUDController.swift # Non-activating floating pill (LIVE dot, timer, pin count, Pin/End)
-    PinOverlayController.swift  # Fullscreen freeze-frame overlay + dock (Sketch, Box, Arrow, Undo, mic, Done)
+    PinOverlayController.swift  # Fullscreen freeze-frame overlay + dock (Box, Sketch, Arrow, Note, Undo, mic, Done) and the typed note
     AnnotationCanvas.swift      # What has been drawn on one frozen screen
     SessionReviewView.swift     # End-session review window (walkthrough and highlights, annotated/crop viewer, export bar)
     WalkthroughView.swift       # Recording + editable timestamped transcript
@@ -119,7 +119,7 @@ scripts/
 - **Pins stay linked to what they quote** (`PinItem.sourceSegmentIDs`). Correcting or deleting a line of the transcript rewrites or clears the text generated from it (`QASession.setTranscript`). A note the user edits is theirs: it loses the link and is never rewritten.
 - **Video shares one clock with the transcript.** The first frame is timed at the session's start, so second 18 of `recording.mp4` is `[00:18]` in the timeline. `SCStream` never touches audio; the microphone belongs to dictation. At most four frames wait to be checked for Secure Input or for the encoder; beyond that the oldest is dropped. Stopping takes 3 s at most, and any failure leaves a session with screenshots only.
 - **`recording.mp4` always plays.** It is written as `recording.mp4.tmp` and renamed only once it is finished and has a picture. Every failure deletes it. After a crash, `SessionStore.recoverVideo` keeps whichever file plays and deletes the rest.
-- **Sketch, box, arrow:** `selectionRects`, `sketchStrokes` and `arrows` are stored in normalized top-left coordinates and drawn from the same paths on the live overlay and in the PNG. Boxes keep their numbered `#1`, `#2` badges; the pen is `#FF5A47` with a dark halo. The crop covers every mark. The frozen `CGImage` is dropped on Done or Esc.
+- **Box, sketch, arrow, note:** `selectionRects`, `sketchStrokes` and `arrows` are stored in normalized top-left coordinates and drawn from the same paths on the live overlay and in the PNG. Boxes keep their numbered `#1`, `#2` badges; the pen is `#FF5A47` with a dark halo. A typed note goes to `note`, never onto the image; `noteAnchor` draws its dot, numbered after the last box, and `hasTypedNote` keeps speech from replacing it. The crop covers every mark. The frozen `CGImage` is dropped on Done or Esc.
 - **Exports are the whole story or only the chosen highlights.** With every highlight checked, or without any, a brief has the timeline and the video. With some unchecked it has neither, since they would give away the moment that was left out (`QASession.exportsWalkthrough`). With all of them unchecked there is nothing to copy or ship.
 - **Review never drops an edit silently.** Closing the window, opening another session and quitting all wait for `finishEditing()`. If saving fails, the window stays open with the edits, and only the user can discard them.
 - **Instant Local Transcript Structuring (Zero Extra API Keys):** `VoiceFeedbackStructurer` cleans filler words (`um`, `uh`, `like`) and derives a clean `title`, skipping openers such as "All right.".

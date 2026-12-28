@@ -247,7 +247,8 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
     @Test func leavesTypedPinsAlone() {
         let pin = makePin(from: PinDraft(note: "um, it should work"))
         #expect(pin.note == "um, it should work")
-        #expect(pin.expectedBehavior.isEmpty && pin.title.isEmpty && pin.rawVoiceTranscript == nil)
+        #expect(pin.title == "It should work" && pin.hasTypedNote)
+        #expect(pin.expectedBehavior.isEmpty && pin.rawVoiceTranscript == nil)
     }
 
     @Test func readsPinsSavedWithASingleBox() throws {

@@ -3,7 +3,7 @@ import AVFoundation
 import Carbon.HIToolbox
 import SwiftUI
 
-/// The frozen-screen overlay: draw on what you see, keep talking, and press Return. No form, no window to come back
+/// The frozen-screen overlay: draw on what you see, keep talking or type a note, and press Return. No form, no window to come back
 /// from; the app under test never loses focus.
 ///
 /// Holds the only UI reference to the freeze-frame and drops it on every dismissal. If you need the image to render
@@ -11,16 +11,16 @@ import SwiftUI
 @MainActor
 public final class PinOverlayController<Voice: VoiceRecording> {
     private let voice: Voice
-    private var panel: OverlayPanel?
+    private(set) var panel: OverlayPanel?
     private var frame: FrozenFrame?
-    private var canvas: AnnotationCanvas?
+    private(set) var canvas: AnnotationCanvas?
     private var onSubmit: ((PinDraft) -> Void)?
     private var onCancel: (() -> Void)?
     /// The dictation this overlay started. Only that one is stopped on dismissal, never live narration or a newer
     /// recording.
     private var listening: OverlayVoiceSession<Voice>?
-    /// The next overlay starts with the tool last used here. An arrow is a one-off, so it isn't remembered.
-    private var lastTool = AnnotationTool.sketch
+    /// The next overlay starts with the tool last used here: at first a box, the easiest on a trackpad. An arrow is a one-off, so it isn't remembered.
+    private var lastTool = AnnotationTool.box
 
     public init(voice: Voice) {
         self.voice = voice
@@ -34,7 +34,7 @@ public final class PinOverlayController<Voice: VoiceRecording> {
     ///   - listensImmediately: Starts dictation now, unless something is recording or the microphone was refused.
     ///   - resumesNarration: Turning the microphone on here starts narration, which carries on after this overlay.
     ///   - onMute: The user turned the microphone off (true) or on here.
-    ///   - onSubmit: Receives what was drawn, without a note; the host knows what was said.
+    ///   - onSubmit: Receives what was drawn and typed; the host knows what was said.
     public func present(
         image: CGImage,
         on screen: NSScreen,
@@ -44,6 +44,24 @@ public final class PinOverlayController<Voice: VoiceRecording> {
         onSubmit: @escaping (PinDraft) -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
+        let panel = prepare(
+            image: image, on: screen, resumesNarration: resumesNarration,
+            onMute: onMute, onSubmit: onSubmit, onCancel: onCancel
+        )
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        if listensImmediately { listening?.listenNow() }
+    }
+
+    /// Everything but showing it.
+    func prepare(
+        image: CGImage,
+        on screen: NSScreen,
+        resumesNarration: Bool = false,
+        onMute: @escaping (Bool) -> Void = { _ in },
+        onSubmit: @escaping (PinDraft) -> Void,
+        onCancel: @escaping () -> Void = {}
+    ) -> OverlayPanel {
         cancel()
         self.onSubmit = onSubmit
         self.onCancel = onCancel
@@ -54,6 +72,10 @@ public final class PinOverlayController<Voice: VoiceRecording> {
         let listening = OverlayVoiceSession(voice: voice)
         listening.resumesNarration = resumesNarration
         listening.onMute = onMute
+        let noteView = NoteTextView(canvas: canvas)
+        noteView.onKey = { [weak self] in self?.handle($0) }
+        panel.noteView = noteView
+        panel.isTyping = { [weak canvas] in canvas?.isEditingNote == true }
         panel.onKey = { [weak self] in self?.handle($0) }
         // The first dictation shows macOS permission prompts, which open below this panel's normal level and would be
         // invisible behind the frozen screen.
@@ -66,6 +88,7 @@ public final class PinOverlayController<Voice: VoiceRecording> {
         let host = FirstMouseHostingView(rootView: PinOverlayView(
             frame: frame,
             canvas: canvas,
+            noteView: noteView,
             voice: voice,
             listening: listening,
             onDone: { [weak self] in self?.submit() }
@@ -80,9 +103,7 @@ public final class PinOverlayController<Voice: VoiceRecording> {
         self.panel = panel
         self.listening = listening
         panel.setFrame(screen.frame, display: true)
-        panel.makeKeyAndOrderFront(nil)
-        panel.orderFrontRegardless()
-        if listensImmediately { listening.listenNow() }
+        return panel
     }
 
     /// Same as pressing Return: hands over what was drawn. No-op when nothing is presented.
@@ -108,6 +129,7 @@ public final class PinOverlayController<Voice: VoiceRecording> {
         case .done: submit()
         case .undo: canvas?.undo()
         case .tool(let tool): canvas?.tool = tool
+        case .note: canvas?.editNote()
         }
     }
 
@@ -211,10 +233,14 @@ enum MicrophoneAccess {
 
 // MARK: - Panel
 
-private final class OverlayPanel: NSPanel {
+final class OverlayPanel: NSPanel {
     static let coveringLevel = NSWindow.Level.screenSaver
 
     var onKey: ((OverlayKey) -> Void)?
+    var isTyping: () -> Bool = { false }
+    weak var noteView: NoteTextView?
+    /// The key that ran the last command. Until it is pressed again, it only repeats: holding N types no "nnn".
+    private var heldKey: UInt16?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -242,17 +268,45 @@ private final class OverlayPanel: NSPanel {
     /// The default pushes windows below the menu bar.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
-    /// There is nothing to type into, so every key is either a command or ignored without a beep.
+    /// Every key goes to the note while it is being typed. Otherwise it is a command, or ignored without a beep.
     override func sendEvent(_ event: NSEvent) {
         guard event.type == .keyDown else { return super.sendEvent(event) }
-        guard !event.isARepeat, let key = OverlayKey(event) else { return }
-        onKey?(key)
+        if event.isARepeat, event.keyCode == heldKey { return }
+        heldKey = nil
+        if isTyping() {
+            focusNote()
+            if !performKeyEquivalent(with: event) { super.sendEvent(event) }
+        } else if !event.isARepeat, let key = OverlayKey(event) {
+            heldKey = event.keyCode
+            onKey?(key)
+        }
+    }
+
+    /// Before the main menu, whose Undo would take back typing instead of a mark once the note is closed.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard isTyping() else {
+            guard OverlayKey(event) == .undo else { return super.performKeyEquivalent(with: event) }
+            if !event.isARepeat { onKey?(.undo) }
+            return true
+        }
+        focusNote()
+        guard let noteView, let action = EditingShortcuts.action(for: event, in: self) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        return noteView.tryToPerform(action, with: nil)
+    }
+
+    /// The next key can come before SwiftUI has put the note on screen, and belongs in it all the same.
+    private func focusNote() {
+        guard let noteView, firstResponder !== noteView else { return }
+        if noteView.window == nil { contentView?.layoutSubtreeIfNeeded() }
+        makeFirstResponder(noteView)
     }
 }
 
 /// What the keyboard does while the screen is frozen.
 enum OverlayKey: Equatable {
-    case cancel, done, undo
+    case cancel, done, undo, note
     case tool(AnnotationTool)
 
     init?(_ event: NSEvent) {
@@ -271,6 +325,8 @@ enum OverlayKey: Equatable {
         default:
             if modifiers == .command, characters == "z" {
                 self = .undo
+            } else if modifiers.isEmpty, characters == "n" || Int(keyCode) == kVK_Tab {
+                self = .note
             } else if modifiers.isEmpty, let tool = AnnotationTool.allCases.first(where: { $0.keys.contains(characters) }) {
                 self = .tool(tool)
             } else {
@@ -302,6 +358,7 @@ private final class FrozenFrame: ObservableObject {
 private struct PinOverlayView<Voice: VoiceRecording>: View {
     let frame: FrozenFrame
     @ObservedObject var canvas: AnnotationCanvas
+    let noteView: NoteTextView
     let voice: Voice
     let listening: OverlayVoiceSession<Voice>
     let onDone: () -> Void
@@ -311,18 +368,21 @@ private struct PinOverlayView<Voice: VoiceRecording>: View {
     var body: some View {
         let marks = canvas.visibleMarks
         let boxes = canvas.visibleBoxes
+        let marker = canvas.visibleNoteAnchor.map { AnnotationPath.noteMarker(at: $0, lineWidth: AnnotationCanvas.lineWidth) }
+        let noteFrame = canvas.noteCardFrame
         ZStack(alignment: .topLeading) {
             FrozenImage(frame: frame)
             Scrim(holes: boxes, bounds: canvas.bounds)
-            DrawingSurface(canvas: canvas, dockFrame: dockFrame)
+            DrawingSurface(canvas: canvas, controlFrames: [dockFrame, noteFrame].compactMap(\.self))
             Group {
                 ForEach(boxes.indices, id: \.self) { Highlight(rect: boxes[$0]) }
                 ForEach(marks.indices, id: \.self) { PenMark(mark: marks[$0]) }
-                Callouts(boxes: boxes, bounds: canvas.bounds)
+                if let marker { NoteMarker(ring: marker.ring, dot: marker.dot) }
+                Callouts(boxes: boxes + [marker?.ring].compactMap(\.self), bounds: canvas.bounds)
             }
             .allowsHitTesting(false)
             VStack(spacing: 10) {
-                if marks.isEmpty { hint }
+                if marks.isEmpty, noteFrame == nil { hint }
                 AnnotationDock(canvas: canvas, voice: voice, listening: listening, onDone: onDone)
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { dockFrame = $0 }
             }
@@ -331,6 +391,13 @@ private struct PinOverlayView<Voice: VoiceRecording>: View {
             .animation(.easeOut(duration: 0.12), value: canvas.draft == nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .padding(.bottom, 40)
+            if let noteFrame {
+                NoteCard(canvas: canvas, textView: noteView)
+                    .frame(width: noteFrame.width, height: noteFrame.height)
+                    .opacity(canvas.draft == nil ? 1 : 0.35)
+                    .allowsHitTesting(canvas.draft == nil)
+                    .offset(x: noteFrame.minX, y: noteFrame.minY)
+            }
         }
         .frame(width: canvas.bounds.width, height: canvas.bounds.height, alignment: .topLeading)
         .ignoresSafeArea()
@@ -338,7 +405,7 @@ private struct PinOverlayView<Voice: VoiceRecording>: View {
     }
 
     private var hint: some View {
-        Text("Draw on what you see and keep talking. Esc cancels.")
+        Text("Draw on what you see and keep talking, or press N to type. Esc cancels.")
             .font(.system(size: 11.5, weight: .medium))
             .foregroundStyle(.white.opacity(0.86))
             .padding(.horizontal, 12)
@@ -379,7 +446,11 @@ private struct AnnotationDock<Voice: VoiceRecording>: View {
     private func toolButton(_ tool: AnnotationTool) -> some View {
         HoverReader { isHovered in
             let isSelected = canvas.tool == tool
-            Button { canvas.tool = tool } label: {
+            Button {
+                canvas.tool = tool
+                // After drawing, the note is about that. Otherwise the next click says where it belongs.
+                if tool == .note, !canvas.marks.isEmpty { canvas.editNote() }
+            } label: {
                 DockItem(label: tool.label, symbol: tool.symbol, keys: tool.keys[0])
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white.opacity(isSelected ? 0.96 : isHovered ? 0.84 : 0.60))
@@ -387,7 +458,9 @@ private struct AnnotationDock<Voice: VoiceRecording>: View {
                     .contentShape(.capsule)
             }
             .buttonStyle(.plain)
-            .help("\(tool.label) (\(tool.keys.map { $0.uppercased() }.joined(separator: " or ")))")
+            .help(tool == .note
+                ? "Click where a note belongs (4), or press N to type one now"
+                : "\(tool.label) (\(tool.keys.map { $0.uppercased() }.joined(separator: " or ")))")
             .accessibilityAddTraits(isSelected ? .isSelected : [])
         }
     }
@@ -465,14 +538,14 @@ struct DockChrome: ViewModifier {
 /// A freehand stroke or an arrow, in the exported PNG's geometry. The halo is a few wider lines rather than a blur,
 /// which would be re-rasterized across the whole screen on every mouse move.
 private struct PenMark: View {
-    private static let lineWidth: CGFloat = 3
+    private static let lineWidth = AnnotationCanvas.lineWidth
     private static let halo: [CGFloat] = [6, 4, 2]
 
     let mark: AnnotationCanvas.Mark
 
     var body: some View {
         switch mark {
-        case .box: EmptyView()
+        case .box, .note: EmptyView()
         case .sketch(let points): line(AnnotationPath.sketch(through: points))
         case .arrow(let start, let end):
             let (shaft, head) = AnnotationPath.arrow(from: start, to: end, lineWidth: Self.lineWidth)
@@ -582,7 +655,150 @@ private struct Callouts: View {
             }
             .shadow(color: NitTheme.darkShadow, radius: 5, y: 2)
             .offset(x: frames[index].minX, y: frames[index].minY)
-            .accessibilityLabel("Box \(index + 1)")
+            .accessibilityLabel("Mark \(index + 1)")
+        }
+    }
+}
+
+private struct NoteMarker: View {
+    let ring: CGRect
+    let dot: CGRect
+
+    var body: some View {
+        ZStack {
+            Circle().fill(.white).shadow(color: .black.opacity(0.4), radius: 4, y: 1)
+            Circle().fill(NitTheme.pen).frame(width: dot.width, height: dot.height)
+        }
+        .frame(width: ring.width, height: ring.height)
+        .offset(x: ring.minX, y: ring.minY)
+    }
+}
+
+/// The note, typed on the same dark glass as the dock. Closed, it still shows what will be saved.
+private struct NoteCard: View {
+    private static let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+    @ObservedObject var canvas: AnnotationCanvas
+    let textView: NoteTextView
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            NoteField(textView: textView, isEditing: canvas.isEditingNote)
+                .frame(height: NoteCardLayout.textHeight(canvas.note))
+                .overlay(alignment: .topLeading) {
+                    if canvas.note.isEmpty {
+                        Text("What should change here?")
+                            .font(.system(size: NoteCardLayout.font.pointSize))
+                            .foregroundStyle(.white.opacity(0.42))
+                            .allowsHitTesting(false)
+                    }
+                }
+            Text(canvas.isEditingNote ? "↵ Done   ⇧↵ New line" : "N to edit")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.5))
+                .frame(height: NoteCardLayout.footerHeight)
+                .allowsHitTesting(false)
+        }
+        .padding([.horizontal, .top], NoteCardLayout.padding)
+        .background {
+            // Denser than the dock: it often covers text, which would show between the lines.
+            Self.shape.fill(NitTheme.obsidian.opacity(0.97))
+            Self.shape.fill(NitTheme.darkSheen)
+        }
+        .overlay {
+            Self.shape.strokeBorder(canvas.isEditingNote ? NitTheme.darkHairlineFocused : NitTheme.darkHairline, lineWidth: 1)
+        }
+        .shadow(color: NitTheme.darkShadow, radius: 14, y: 5)
+    }
+}
+
+private struct NoteField: NSViewRepresentable {
+    let textView: NoteTextView
+    let isEditing: Bool
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.verticalScrollElasticity = .none
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let window = textView.window, (window.firstResponder === textView) != isEditing else { return }
+        window.makeFirstResponder(isEditing ? textView : nil)
+    }
+}
+
+/// Plain text. Return is Done, Shift-Return a new line, and Esc or Tab gives the keyboard back to the tools.
+final class NoteTextView: NSTextView {
+    private let canvas: AnnotationCanvas
+    var onKey: ((OverlayKey) -> Void)?
+
+    init(canvas: AnnotationCanvas) {
+        self.canvas = canvas
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        let width = NoteCardLayout.width - NoteCardLayout.padding * 2
+        super.init(frame: CGRect(x: 0, y: 0, width: width, height: 0), textContainer: container)
+        // A text view doesn't keep its storage alive.
+        ownedStorage = storage
+        autoresizingMask = .width
+        isVerticallyResizable = true
+        maxSize = CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+        textContainerInset = .zero
+        drawsBackground = false
+        font = NoteCardLayout.font
+        textColor = .white.withAlphaComponent(0.95)
+        insertionPointColor = NitTheme.hex(0xFF5A47)
+        isRichText = false
+        importsGraphics = false
+        allowsUndo = true
+        // The note says exactly what was typed.
+        isAutomaticQuoteSubstitutionEnabled = false
+        isAutomaticDashSubstitutionEnabled = false
+        isAutomaticTextReplacementEnabled = false
+        isAutomaticSpellingCorrectionEnabled = false
+        setAccessibilityLabel("Note")
+    }
+
+    private var ownedStorage: NSTextStorage?
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        canvas.editNote()
+        return true
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        canvas.note = string
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Return, Esc and Tab belong to the input method while it is composing.
+        guard !hasMarkedText() else { return super.keyDown(with: event) }
+        switch Int(event.keyCode) {
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            if event.modifierFlags.contains(.shift) {
+                insertText("\n", replacementRange: selectedRange())
+            } else if !event.isARepeat {
+                onKey?(.done)
+            }
+        case kVK_Escape:
+            if canvas.hasNote { canvas.finishEditingNote() } else { onKey?(.cancel) }
+        case kVK_Tab: canvas.finishEditingNote()
+        default: super.keyDown(with: event)
         }
     }
 }
@@ -609,20 +825,20 @@ private struct Highlight: View {
 /// AppKit mouse tracking: no gesture-recognition delay, and cursor rects that work while another app is active.
 private struct DrawingSurface: NSViewRepresentable {
     let canvas: AnnotationCanvas
-    /// Keeps the crosshair off the dock; cursor rects ignore views in front.
-    let dockFrame: CGRect?
+    /// Keeps the crosshair off the dock and the note; cursor rects ignore views in front.
+    let controlFrames: [CGRect]
 
     func makeNSView(context: Context) -> SurfaceView { SurfaceView(canvas: canvas) }
 
     func updateNSView(_ view: SurfaceView, context: Context) {
-        guard view.dockFrame != dockFrame else { return }
-        view.dockFrame = dockFrame
+        guard view.controlFrames != controlFrames else { return }
+        view.controlFrames = controlFrames
         view.window?.invalidateCursorRects(for: view)
     }
 
     final class SurfaceView: NSView {
         private let canvas: AnnotationCanvas
-        var dockFrame: CGRect?
+        var controlFrames: [CGRect] = []
 
         init(canvas: AnnotationCanvas) {
             self.canvas = canvas
@@ -636,10 +852,10 @@ private struct DrawingSurface: NSViewRepresentable {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func resetCursorRects() {
-            for tile in ScreenRegion.tiles(around: [dockFrame].compactMap(\.self), in: bounds.size) {
+            for tile in ScreenRegion.tiles(around: controlFrames, in: bounds.size) {
                 addCursorRect(tile, cursor: .crosshair)
             }
-            if let dockFrame { addCursorRect(dockFrame, cursor: .arrow) }
+            for frame in controlFrames { addCursorRect(frame, cursor: .arrow) }
         }
 
         override func mouseDown(with event: NSEvent) { canvas.began(at: location(of: event)) }

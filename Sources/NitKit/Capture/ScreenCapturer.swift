@@ -140,7 +140,8 @@ public struct ScreenCapturer: ScreenCapturing {
         from image: CGImage,
         selectionRects: [NormalizedRect],
         sketchStrokes: [SketchStroke],
-        arrows: [ArrowAnnotation]
+        arrows: [ArrowAnnotation],
+        noteAnchor: NormalizedPoint?
     ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
         let size = CGSize(width: image.width, height: image.height)
         let usable = selectionRects.filter { Self.pixelRect(for: $0, in: size) != nil }
@@ -148,12 +149,16 @@ public struct ScreenCapturer: ScreenCapturing {
         // Each bitmap is encoded and released before the next is made.
         let annotated = try autoreleasepool {
             try Self.encode(
-                Self.annotatedImage(from: image, selectionRects: usable, sketchStrokes: strokes, arrows: arrows),
+                Self.annotatedImage(
+                    from: image, selectionRects: usable, sketchStrokes: strokes, arrows: arrows, noteAnchor: noteAnchor
+                ),
                 as: .png
             )
         }
         let cropped = try autoreleasepool {
-            try Self.cropSelection(for: usable + Self.drawnAreas(strokes: strokes, arrows: arrows, in: size))
+            let drawn = Self.drawnAreas(strokes: strokes, arrows: arrows, in: size)
+                + [noteAnchor.flatMap { Self.area(around: $0, in: size) }].compactMap(\.self)
+            return try Self.cropSelection(for: usable + drawn)
                 .flatMap { Self.croppedImage(from: image, selectionRect: $0) }
                 .map { try Self.encode($0, as: .png) }
         }
@@ -170,7 +175,8 @@ public struct ScreenCapturer: ScreenCapturing {
         from image: CGImage,
         selectionRects: [NormalizedRect],
         sketchStrokes: [SketchStroke] = [],
-        arrows: [ArrowAnnotation] = []
+        arrows: [ArrowAnnotation] = [],
+        noteAnchor: NormalizedPoint? = nil
     ) throws -> CGImage {
         let size = CGSize(width: image.width, height: image.height)
         let bounds = CGRect(origin: .zero, size: size)
@@ -182,7 +188,7 @@ public struct ScreenCapturer: ScreenCapturing {
         let borders = selectionRects.compactMap { pixelRect(for: $0, in: size) }.map {
             $0.insetBy(dx: -lineWidth / 2, dy: -lineWidth / 2).intersection(bounds.insetBy(dx: inset, dy: inset))
         }.filter { !$0.isEmpty }
-        guard !borders.isEmpty || !sketchStrokes.isEmpty || !arrows.isEmpty else { return image }
+        guard !borders.isEmpty || !sketchStrokes.isEmpty || !arrows.isEmpty || noteAnchor != nil else { return image }
         guard let context = CGContext(
             data: nil,
             width: image.width,
@@ -194,8 +200,15 @@ public struct ScreenCapturer: ScreenCapturing {
         ) else { throw NitError.captureFailed("Not enough memory to annotate the screenshot.") }
         context.draw(image, in: bounds)
         if !borders.isEmpty { drawBoxes(borders, lineWidth: lineWidth, in: context, bounds: bounds) }
-        draw(sketchStrokes, arrows, lineWidth: penWidth(forImageWidth: image.width), in: context, size: size)
-        drawCallouts(for: borders.map { $0.insetBy(dx: -lineWidth / 2, dy: -lineWidth / 2) }, in: context, size: size)
+        let pen = penWidth(forImageWidth: image.width)
+        draw(sketchStrokes, arrows, lineWidth: pen, in: context, size: size)
+        var numbered = borders.map { $0.insetBy(dx: -lineWidth / 2, dy: -lineWidth / 2) }
+        if let noteAnchor {
+            let marker = AnnotationPath.noteMarker(at: noteAnchor.point(in: size), lineWidth: pen)
+            draw(marker, in: context, size: size)
+            numbered.append(marker.ring.insetBy(dx: -lineWidth, dy: -lineWidth))
+        }
+        drawCallouts(for: numbered, in: context, size: size)
 
         guard let result = context.makeImage() else {
             throw NitError.captureFailed("Couldn't render the annotated screenshot.")
@@ -272,6 +285,19 @@ public struct ScreenCapturer: ScreenCapturing {
         }
     }
 
+    /// An ember dot in a white ring.
+    private static func draw(_ marker: (ring: CGRect, dot: CGRect), in context: CGContext, size: CGSize) {
+        context.saveGState()
+        context.setShadow(
+            offset: .zero, blur: marker.ring.width / 3, color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.5)
+        )
+        context.setFillColor(white)
+        context.fillEllipse(in: flipped(marker.ring, imageHeight: size.height))
+        context.restoreGState()
+        context.setFillColor(ember)
+        context.fillEllipse(in: flipped(marker.dot, imageHeight: size.height))
+    }
+
     /// `#1`, `#2`, … Sized to stay legible after agents get the image downscaled to 1280px.
     private static func drawCallouts(for boxes: [CGRect], in context: CGContext, size: CGSize) {
         let height = max(20, (size.width / 78).rounded())
@@ -320,6 +346,18 @@ public struct ScreenCapturer: ScreenCapturing {
                 .union(AnnotationPath.bounds(of: [end]).insetBy(dx: -target, dy: -target))
         }
         return (sketched + pointed).compactMap { NormalizedRect($0, in: size) }
+    }
+
+    /// Enough of the screen around a note to recognize the place, whole even next to an edge.
+    private static func area(around anchor: NormalizedPoint, in size: CGSize) -> NormalizedRect? {
+        let point = anchor.point(in: size)
+        let (width, height) = (size.width * 0.24, min(size.width * 0.16, size.height))
+        return NormalizedRect(CGRect(
+            x: max(0, min(point.x - width / 2, size.width - width)),
+            y: max(0, min(point.y - height / 2, size.height - height)),
+            width: width,
+            height: height
+        ), in: size)
     }
 
     /// What to crop to: the area around every annotation, or the first one when they are spread over most of the screen.
@@ -435,6 +473,13 @@ enum AnnotationPath {
         head.addLine(to: CGPoint(x: base.x + uy * halfWidth, y: base.y - ux * halfWidth))
         head.closeSubpath()
         return (shaft, head)
+    }
+
+    /// The dot that marks where a note belongs, and the ring around it.
+    static func noteMarker(at point: CGPoint, lineWidth: CGFloat) -> (ring: CGRect, dot: CGRect) {
+        let center = CGRect(origin: point, size: .zero)
+        let (ring, dot) = (lineWidth * 2.5, lineWidth * 1.75)
+        return (center.insetBy(dx: -ring, dy: -ring), center.insetBy(dx: -dot, dy: -dot))
     }
 
     static func bounds(of points: [CGPoint]) -> CGRect {

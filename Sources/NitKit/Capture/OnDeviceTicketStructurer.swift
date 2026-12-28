@@ -37,7 +37,7 @@ public struct TicketInput: Equatable, Sendable {
     /// Prefers the raw transcript, so polishing again starts from what was said rather than from an earlier polish.
     init(_ pin: PinItem) {
         self.init(
-            note: pin.rawVoiceTranscript ?? pin.inOwnText().note,
+            note: pin.spokenText ?? pin.inOwnText().note,
             windowTitle: pin.windowTitle,
             url: pin.url,
             componentHint: pin.componentHint,

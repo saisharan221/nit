@@ -653,7 +653,7 @@ extension LiveSessionTests {
 
 @MainActor
 @Suite struct AnnotationCanvasTests {
-    private let canvas = AnnotationCanvas(bounds: CGSize(width: 1000, height: 500))
+    private let canvas = AnnotationCanvas(bounds: CGSize(width: 1000, height: 500), tool: .sketch)
 
     private func drag(_ points: CGPoint...) {
         canvas.began(at: points[0])
@@ -662,7 +662,6 @@ extension LiveSessionTests {
     }
 
     @Test func drawsWithEachTool() {
-        #expect(canvas.tool == .sketch)
         drag(CGPoint(x: 100, y: 100), CGPoint(x: 150, y: 120), CGPoint(x: 200, y: 100))
         canvas.tool = .box
         drag(CGPoint(x: 300, y: 200), CGPoint(x: 250, y: 100))
@@ -712,9 +711,10 @@ extension LiveSessionTests {
 
     @Test(arguments: [
         (kVK_Escape, "\u{1B}", OverlayKey.cancel), (kVK_Return, "\r", .done), (kVK_Space, " ", .done),
-        (kVK_ANSI_KeypadEnter, "\u{3}", .done), (kVK_ANSI_1, "1", .tool(.sketch)), (kVK_ANSI_P, "P", .tool(.sketch)),
-        (kVK_ANSI_2, "2", .tool(.box)), (kVK_ANSI_B, "b", .tool(.box)), (kVK_ANSI_3, "3", .tool(.arrow)),
+        (kVK_ANSI_KeypadEnter, "\u{3}", .done), (kVK_ANSI_1, "1", .tool(.box)), (kVK_ANSI_P, "P", .tool(.sketch)),
+        (kVK_ANSI_2, "2", .tool(.sketch)), (kVK_ANSI_B, "b", .tool(.box)), (kVK_ANSI_3, "3", .tool(.arrow)),
         (kVK_ANSI_A, "a", .tool(.arrow)), (kVK_ANSI_Z, "z", nil),
+        (kVK_ANSI_4, "4", .tool(.note)), (kVK_ANSI_N, "n", .note), (kVK_Tab, "\t", .note),
     ])
     func keysMatchTheDock(code: Int, characters: String, key: OverlayKey?) {
         #expect(OverlayKey(keyCode: UInt16(code), characters: characters, modifiers: []) == key)

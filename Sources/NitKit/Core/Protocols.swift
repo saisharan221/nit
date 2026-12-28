@@ -23,16 +23,29 @@ public protocol ScreenCapturing: Sendable {
     func captureFreezeFrame() async throws -> CGImage
     /// Downscaled JPEG, encoded off the main thread.
     func captureKeyframeData(maxWidth: Int, quality: Double) async throws -> Data
-    /// CPU-bound; call off the main actor. Boxes are numbered in order. `croppedPNG` is nil when nothing was drawn.
+    /// CPU-bound; call off the main actor. Boxes are numbered in order, then the note's marker. `croppedPNG` is nil when
+    /// nothing was drawn.
     func renderPinAssets(
         from image: CGImage,
         selectionRects: [NormalizedRect],
         sketchStrokes: [SketchStroke],
-        arrows: [ArrowAnnotation]
+        arrows: [ArrowAnnotation],
+        noteAnchor: NormalizedPoint?
     ) throws -> (annotatedPNG: Data, croppedPNG: Data?)
 }
 
 extension ScreenCapturing {
+    public func renderPinAssets(
+        from image: CGImage,
+        selectionRects: [NormalizedRect],
+        sketchStrokes: [SketchStroke],
+        arrows: [ArrowAnnotation]
+    ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
+        try renderPinAssets(
+            from: image, selectionRects: selectionRects, sketchStrokes: sketchStrokes, arrows: arrows, noteAnchor: nil
+        )
+    }
+
     public func renderPinAssets(
         from image: CGImage,
         selectionRects: [NormalizedRect]

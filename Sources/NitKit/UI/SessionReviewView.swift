@@ -510,7 +510,7 @@ public final class SessionReviewModel: ObservableObject {
     /// Rewrites everything that was dictated, because the user asked. Highlights they have written in stay theirs.
     func rewriteAll() {
         guard canRewriteAll, !isRewriting else { return }
-        rewrite(session.pins.filter { $0.rawVoiceTranscript?.isEmpty == false }, with: writer, isManual: true)
+        rewrite(session.pins.filter { $0.spokenText?.isEmpty == false }, with: writer, isManual: true)
     }
 
     private func rewrite(_ pins: [PinItem], with writer: CloudTicketSynthesizer?, isManual: Bool) {
@@ -1504,7 +1504,7 @@ private struct PinHeader: View {
             title: pin.placeTitle,
             help: pin.createdAt.formatted(date: .abbreviated, time: .standard)
         ) {
-            if model.canPolish, !(pin.rawVoiceTranscript ?? pin.note).isEmpty { polishButton }
+            if model.canPolish, !(pin.spokenText ?? pin.note).isEmpty { polishButton }
             Button(action: copy) {
                 // Both labels take up the space, so the button keeps its width.
                 ZStack {

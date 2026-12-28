@@ -81,13 +81,13 @@ public enum VoiceFeedbackStructurer {
 
     // MARK: Title
 
-    /// The first sentence that says something, without its lead-in, cut at a word if it's long. Redacted first, so the
+    /// The first sentence or line that says something, without its lead-in, cut at a word if it's long. Redacted first, so the
     /// cut can't leave part of a secret behind where the redactor no longer recognizes it.
     static func title(from text: String) -> String {
         let redacted = SecretRedactor.redact(text)
         let point = replacing(leadIn, in: redacted, with: "")
         let text = point.isEmpty ? redacted : point
-        let end = text.range(of: #"[.!?](?=\s|$)"#, options: .regularExpression)?.lowerBound ?? text.endIndex
+        let end = text.range(of: #"[.!?](?=\s|$)|\n"#, options: .regularExpression)?.lowerBound ?? text.endIndex
         let title = sentence(replacing(
             #"(?i)^(?:(?:i think|i noticed|i see|it looks like|it seems like|it seems)(?: that)?\s+)+"#,
             in: String(text[..<end]),

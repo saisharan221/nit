@@ -403,6 +403,54 @@ extension LiveSessionTests {
         }
     }
 
+    @Test(arguments: ["This spacing looks off.", ""])
+    func aTypedNoteSurvivesWhatWasSaid(speech: String) async throws {
+        let whisper = FakeWhisper([.success(speech.isEmpty ? [] : [TimedSpeech(start: 0, end: 2, text: speech)])])
+        var environment = environment(whisper)
+        environment.annotate = { _ in PinDraft(note: "Header is cramped", noteAnchor: NormalizedPoint(x: 0.5, y: 0.5)) }
+        try await withSession(environment) { controller, store, _ in
+            try await begin(controller)
+            controller.voice.beginClip(continuous: true)
+            try controller.voice.append(sound(2, amplitude: speech.isEmpty ? 0 : 0.2), endingAt: Date())
+            await pin(controller)
+            controller.voice.stop()
+            await end(controller)
+            await whisper.gate.open()
+            await waitUntil { controller.transcribingSessionIDs.isEmpty }
+            let session = try await onlySession(store)
+            #expect(session.pins[0].note == "Header is cramped" && session.pins[0].title == "Header is cramped")
+            #expect(session.pins[0].rawVoiceTranscript == (speech.isEmpty ? nil : speech))
+            #expect(session.transcriptSegments.map(\.text) == (speech.isEmpty ? [] : [speech]))
+        }
+    }
+
+    @Test func aSilentQuickPinNeedsNoMicrophone() async throws {
+        var starts = 0
+        var environment = environment(FakeWhisper())
+        environment.startNarration = { starts += 1 }
+        environment.annotate = { _ in
+            PinDraft(note: "Key lin_api_AbC123dEf456 shows", noteAnchor: NormalizedPoint(x: 0.5, y: 0.5))
+        }
+        try await withSession(environment, configure: { $0.autoListenOnPin = false }) { controller, store, _ in
+            await pin(controller)
+            #expect(controller.liveSession?.pinCount == 1 && !controller.listensWhilePinning && !controller.voice.isRecording)
+            await end(controller)
+            let session = try await onlySession(store)
+            let saved = try #require(session.pins.first)
+            #expect(starts == 0 && session.transcriptionStatus == .none && controller.transcribingSessionIDs.isEmpty)
+            #expect(saved.note == "Key [REDACTED] shows" && saved.isSelectedForExport && session.hasExportableContent)
+            #expect(saved.annotatedImagePath != nil && saved.croppedImagePath != nil)
+
+            let directory = store.directory(for: session.id)
+            // What agents get over MCP, and what Linear and GitHub issues are written from.
+            for text in [
+                try String(contentsOf: directory.appending(path: "bundle.md"), encoding: .utf8),
+                MarkdownExporter.renderPin(saved, sessionDirectory: directory),
+            ] { #expect(text.contains("Key [REDACTED] shows") && !text.contains("lin_api_")) }
+            #expect(LinearClient.unshipped(session, pinIDs: [saved.id]).pins.count == 1)
+        }
+    }
+
     @Test func whatTheUserWritesMeanwhileStays() async throws {
         // A word every few milliseconds, so there are some for every highlight.
         let words = Array(repeating: "word", count: 1000).joined(separator: " ")
