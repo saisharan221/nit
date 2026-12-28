@@ -357,7 +357,7 @@ private final class FrozenFrame: ObservableObject {
 
 private struct PinOverlayView<Voice: VoiceRecording>: View {
     let frame: FrozenFrame
-    @ObservedObject var canvas: AnnotationCanvas
+    let canvas: AnnotationCanvas
     let noteView: NoteTextView
     let voice: Voice
     let listening: OverlayVoiceSession<Voice>
@@ -366,52 +366,98 @@ private struct PinOverlayView<Voice: VoiceRecording>: View {
     @State private var dockFrame: CGRect?
 
     var body: some View {
-        let marks = canvas.visibleMarks
-        let boxes = canvas.visibleBoxes
-        let marker = canvas.visibleNoteAnchor.map { AnnotationPath.noteMarker(at: $0, lineWidth: AnnotationCanvas.lineWidth) }
-        let noteFrame = canvas.noteCardFrame
         ZStack(alignment: .topLeading) {
             FrozenImage(frame: frame)
-            Scrim(holes: boxes, bounds: canvas.bounds)
-            DrawingSurface(canvas: canvas, controlFrames: [dockFrame, noteFrame].compactMap(\.self))
-            Group {
-                ForEach(boxes.indices, id: \.self) { Highlight(rect: boxes[$0]) }
-                ForEach(marks.indices, id: \.self) { PenMark(mark: marks[$0]) }
-                if let marker { NoteMarker(ring: marker.ring, dot: marker.dot) }
-                Callouts(boxes: boxes + [marker?.ring].compactMap(\.self), bounds: canvas.bounds)
-            }
-            .allowsHitTesting(false)
-            VStack(spacing: 10) {
-                if marks.isEmpty, noteFrame == nil { hint }
-                AnnotationDock(canvas: canvas, voice: voice, listening: listening, onDone: onDone)
-                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { dockFrame = $0 }
-            }
-            // Out of the way while the pen passes under it.
-            .opacity(canvas.draft == nil ? 1 : 0.35)
-            .animation(.easeOut(duration: 0.12), value: canvas.draft == nil)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .padding(.bottom, 40)
-            if let noteFrame {
-                NoteCard(canvas: canvas, textView: noteView)
-                    .frame(width: noteFrame.width, height: noteFrame.height)
-                    .opacity(canvas.draft == nil ? 1 : 0.35)
-                    .allowsHitTesting(canvas.draft == nil)
-                    .offset(x: noteFrame.minX, y: noteFrame.minY)
-            }
+            DrawingLayer(canvas: canvas, note: canvas.noteState, dockFrame: dockFrame)
+            MarksLayer(canvas: canvas)
+            DockLayer(canvas: canvas, voice: voice, listening: listening, onDone: onDone, dockFrame: $dockFrame)
+            NoteCardLayer(canvas: canvas, note: canvas.noteState, textView: noteView)
         }
         .frame(width: canvas.bounds.width, height: canvas.bounds.height, alignment: .topLeading)
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
     }
+}
 
-    private var hint: some View {
-        Text("Draw on what you see and keep talking, or press N to type. Esc cancels.")
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(.white.opacity(0.86))
-            .padding(.horizontal, 12)
-            .frame(height: 26)
-            .background(NitTheme.obsidian.opacity(0.72), in: .capsule)
-            .allowsHitTesting(false)
+/// The scrim and everything drawn. Observes no typing, which would redraw all of it on every key.
+private struct MarksLayer: View {
+    @ObservedObject var canvas: AnnotationCanvas
+
+    var body: some View {
+        let marks = canvas.visibleMarks
+        let boxes = canvas.visibleBoxes
+        let marker = canvas.visibleNoteAnchor.map { AnnotationPath.noteMarker(at: $0, lineWidth: AnnotationCanvas.lineWidth) }
+        ZStack(alignment: .topLeading) {
+            Scrim(holes: boxes, bounds: canvas.bounds)
+            ForEach(boxes.indices, id: \.self) { Highlight(rect: boxes[$0]) }
+            ForEach(marks.indices, id: \.self) { PenMark(mark: marks[$0]) }
+            if let marker { NoteMarker(ring: marker.ring, dot: marker.dot) }
+            Callouts(boxes: boxes + [marker?.ring].compactMap(\.self), bounds: canvas.bounds)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct DrawingLayer: View {
+    @ObservedObject var canvas: AnnotationCanvas
+    @ObservedObject var note: NoteCardState
+    let dockFrame: CGRect?
+
+    var body: some View {
+        DrawingSurface(canvas: canvas, controlFrames: [dockFrame, canvas.noteCardFrame].compactMap(\.self))
+    }
+}
+
+private struct DockLayer<Voice: VoiceRecording>: View {
+    @ObservedObject var canvas: AnnotationCanvas
+    let voice: Voice
+    let listening: OverlayVoiceSession<Voice>
+    let onDone: () -> Void
+    @Binding var dockFrame: CGRect?
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if canvas.visibleMarks.isEmpty { DrawingHint(note: canvas.noteState) }
+            AnnotationDock(canvas: canvas, voice: voice, listening: listening, onDone: onDone)
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { dockFrame = $0 }
+        }
+        // Out of the way while the pen passes under it.
+        .opacity(canvas.draft == nil ? 1 : 0.35)
+        .animation(.easeOut(duration: 0.12), value: canvas.draft == nil)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .padding(.bottom, 40)
+    }
+}
+
+private struct DrawingHint: View {
+    @ObservedObject var note: NoteCardState
+
+    var body: some View {
+        if !note.isVisible {
+            Text("Draw on what you see and keep talking, or press N to type. Esc cancels.")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.86))
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(NitTheme.obsidian.opacity(0.72), in: .capsule)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct NoteCardLayer: View {
+    @ObservedObject var canvas: AnnotationCanvas
+    @ObservedObject var note: NoteCardState
+    let textView: NoteTextView
+
+    var body: some View {
+        if let frame = canvas.noteCardFrame {
+            NoteCard(note: note, textView: textView)
+                .frame(width: frame.width, height: frame.height)
+                .opacity(canvas.draft == nil ? 1 : 0.35)
+                .allowsHitTesting(canvas.draft == nil)
+                .offset(x: frame.minX, y: frame.minY)
+        }
     }
 }
 
@@ -539,7 +585,7 @@ struct DockChrome: ViewModifier {
 /// which would be re-rasterized across the whole screen on every mouse move.
 private struct PenMark: View {
     private static let lineWidth = AnnotationCanvas.lineWidth
-    private static let halo: [CGFloat] = [6, 4, 2]
+    static let halo: [CGFloat] = [6, 4, 2]
 
     let mark: AnnotationCanvas.Mark
 
@@ -678,22 +724,22 @@ private struct NoteMarker: View {
 private struct NoteCard: View {
     private static let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
-    @ObservedObject var canvas: AnnotationCanvas
+    @ObservedObject var note: NoteCardState
     let textView: NoteTextView
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            NoteField(textView: textView, isEditing: canvas.isEditingNote)
-                .frame(height: NoteCardLayout.textHeight(canvas.note))
+            NoteField(textView: textView, isEditing: note.isEditing)
+                .frame(height: note.textHeight)
                 .overlay(alignment: .topLeading) {
-                    if canvas.note.isEmpty {
+                    if note.isEmpty {
                         Text("What should change here?")
                             .font(.system(size: NoteCardLayout.font.pointSize))
                             .foregroundStyle(.white.opacity(0.42))
                             .allowsHitTesting(false)
                     }
                 }
-            Text(canvas.isEditingNote ? "↵ Done   ⇧↵ New line" : "N to edit")
+            Text(note.isEditing ? "↵ Done   ⇧↵ New line" : "N to edit")
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.5))
                 .frame(height: NoteCardLayout.footerHeight)
@@ -702,13 +748,14 @@ private struct NoteCard: View {
         .padding([.horizontal, .top], NoteCardLayout.padding)
         .background {
             // Denser than the dock: it often covers text, which would show between the lines.
+            // The shadow is the shape's alone: around the text view, it would be blurred again on every caret blink.
             Self.shape.fill(NitTheme.obsidian.opacity(0.97))
+                .shadow(color: NitTheme.darkShadow, radius: 14, y: 5)
             Self.shape.fill(NitTheme.darkSheen)
         }
         .overlay {
-            Self.shape.strokeBorder(canvas.isEditingNote ? NitTheme.darkHairlineFocused : NitTheme.darkHairline, lineWidth: 1)
+            Self.shape.strokeBorder(note.isEditing ? NitTheme.darkHairlineFocused : NitTheme.darkHairline, lineWidth: 1)
         }
-        .shadow(color: NitTheme.darkShadow, radius: 14, y: 5)
     }
 }
 
@@ -782,7 +829,8 @@ final class NoteTextView: NSTextView {
 
     override func didChangeText() {
         super.didChangeText()
-        canvas.note = string
+        guard let layoutManager, let textContainer else { return }
+        canvas.noteState.setText(string, height: NoteCardLayout.textHeight(of: layoutManager, in: textContainer))
     }
 
     override func keyDown(with event: NSEvent) {
@@ -804,15 +852,20 @@ final class NoteTextView: NSTextView {
 }
 
 /// Whisper-thin 1.5pt warm-ember highlight frame with a subtle white inner hairline for contrast on any background.
+/// Its halo is wider lines, as on `PenMark`: a blur would cover the whole box, which can be the whole screen.
 private struct Highlight: View {
     let rect: CGRect
 
     var body: some View {
         let outer = rect.insetBy(dx: -2, dy: -2)
         ZStack {
+            ForEach(PenMark.halo, id: \.self) { width in
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .inset(by: 0.75)
+                    .stroke(.black.opacity(0.09), lineWidth: 1.5 + width)
+            }
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .strokeBorder(NitTheme.ember, lineWidth: 1.5)
-                .shadow(color: .black.opacity(0.30), radius: 4, y: 1)
             RoundedRectangle(cornerRadius: 3, style: .continuous)
                 .inset(by: 1.5)
                 .strokeBorder(.white.opacity(0.58), lineWidth: 0.75)

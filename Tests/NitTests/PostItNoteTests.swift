@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import Combine
 import Testing
 @testable import NitKit
 
@@ -208,6 +209,37 @@ private func makeNoteImage(width: Int, height: Int) -> CGImage {
         #expect(harness.canvas.marks.count == 1 && harness.canvas.noteCardFrame == nil)
         try harness.press(kVK_Space, " ")
         #expect(harness.submitted.first?.note == "" && harness.submitted.first?.sketchStrokes.count == 1)
+    }
+}
+
+@MainActor
+@Suite(.serialized) struct PostItRedrawTests {
+    /// Everything on the frozen screen but the note's own card redraws when the canvas publishes.
+    @Test func typingBesideABoxNeverRedrawsTheScreen() throws {
+        let harness = try OverlayHarness()
+        harness.canvas.tool = .box
+        harness.drag(CGPoint(x: 100, y: 100), CGPoint(x: 300, y: 200), CGPoint(x: 500, y: 300))
+        var redraws = 0
+        let canvasChanges = harness.canvas.objectWillChange.sink { redraws += 1 }
+        try harness.press(kVK_ANSI_N, "n")
+        var cardRedraws = 0
+        let cardChanges = harness.canvas.noteState.objectWillChange.sink { cardRedraws += 1 }
+        defer { [canvasChanges, cardChanges].forEach { $0.cancel() } }
+        let oneLine = try #require(harness.canvas.noteCardFrame)
+
+        // macOS sets up text input on the first key, once.
+        try harness.type("i")
+        let elapsed = try ContinuousClock().measure { try harness.type(String(repeating: "i", count: 50)) }
+        #expect(redraws == 0 && elapsed < .milliseconds(50))
+        // The placeholder went away.
+        #expect(cardRedraws == 1)
+        #expect(harness.canvas.note.count == 51 && harness.canvas.noteCardFrame == oneLine)
+
+        try harness.type(String(repeating: "i", count: 50))
+        let twoLines = try #require(harness.canvas.noteCardFrame)
+        #expect(redraws == 0 && cardRedraws == 2 && twoLines.height > oneLine.height)
+        #expect(twoLines.size == NoteCardLayout.size(for: harness.canvas.note))
+        harness.overlay.cancel()
     }
 }
 

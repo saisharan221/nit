@@ -34,6 +34,31 @@ public enum AnnotationTool: CaseIterable, Sendable {
     }
 }
 
+/// The typed note. Apart from `AnnotationCanvas`, and silent about the text itself, so that typing redraws the card
+/// only when its look changes and never the rest of the screen.
+@MainActor
+final class NoteCardState: ObservableObject {
+    /// What the user typed. Kept while the note is closed, and even if its marker is undone.
+    private(set) var text = ""
+    @Published private(set) var isEmpty = true
+    @Published private(set) var textHeight = NoteCardLayout.textHeight("")
+    /// Whether the keyboard writes the note instead of choosing tools.
+    @Published private(set) var isEditing = false
+
+    var hasText: Bool { text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil }
+    var isVisible: Bool { isEditing || hasText }
+
+    func setText(_ text: String, height: CGFloat) {
+        self.text = text
+        if isEmpty != text.isEmpty { isEmpty = text.isEmpty }
+        if textHeight != height { textHeight = height }
+    }
+
+    func setEditing(_ isEditing: Bool) {
+        if self.isEditing != isEditing { self.isEditing = isEditing }
+    }
+}
+
 /// Everything drawn on one frozen screen. Top-left origin, in points.
 @MainActor
 final class AnnotationCanvas: ObservableObject {
@@ -68,10 +93,8 @@ final class AnnotationCanvas: ObservableObject {
     @Published private(set) var marks: [Mark] = []
     /// The mark being drawn.
     @Published private(set) var draft: Mark?
-    /// What the user typed. Kept while the note is closed, and even if its marker is undone.
-    @Published var note = ""
-    /// Whether the keyboard writes the note instead of choosing tools.
-    @Published private(set) var isEditingNote = false
+    /// Views that show the note observe this themselves; its changes aren't the canvas's.
+    let noteState = NoteCardState()
     private var dragStart: CGPoint?
 
     init(bounds: CGSize, tool: AnnotationTool) {
@@ -88,24 +111,28 @@ final class AnnotationCanvas: ObservableObject {
         visibleMarks.lazy.compactMap { if case .note(let point) = $0 { point } else { nil } }.first
     }
 
-    var hasNote: Bool { !trimmedNote.isEmpty }
-    private var trimmedNote: String { note.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var note: String {
+        get { noteState.text }
+        set { noteState.setText(newValue, height: NoteCardLayout.textHeight(newValue)) }
+    }
+    var isEditingNote: Bool { noteState.isEditing }
+    var hasNote: Bool { noteState.hasText }
 
     /// Beside its marker, or else whatever was drawn last. Nil while there is no note.
     var noteCardFrame: CGRect? {
-        guard isEditingNote || hasNote else { return nil }
+        guard noteState.isVisible else { return nil }
         let marks = visibleMarks
         let anchor = (marks.first(where: \.isNote) ?? marks.last)?.bounds
-        return NoteCardLayout.frame(beside: anchor, size: NoteCardLayout.size(for: note), in: bounds)
+        return NoteCardLayout.frame(beside: anchor, size: NoteCardLayout.size(textHeight: noteState.textHeight), in: bounds)
     }
 
     func editNote() {
-        if !isEditingNote { isEditingNote = true }
+        noteState.setEditing(true)
     }
 
     /// The keyboard goes back to the tools. What was typed stays.
     func finishEditingNote() {
-        if isEditingNote { isEditingNote = false }
+        noteState.setEditing(false)
     }
 
     /// In `#1`, `#2`, … order.
@@ -116,7 +143,7 @@ final class AnnotationCanvas: ObservableObject {
     /// Everything drawn, including a mark still under the pointer, ready to save.
     func finishedDraft() -> PinDraft {
         if dragStart != nil { finishMark() }
-        var pin = PinDraft(note: trimmedNote)
+        var pin = PinDraft(note: note.trimmingCharacters(in: .whitespacesAndNewlines))
         for mark in marks {
             switch mark {
             case .box(let rect):
@@ -204,7 +231,11 @@ enum NoteCardLayout {
     private static let (margin, top, bottom): (CGFloat, CGFloat, CGFloat) = (12, 40, 88)
 
     static func size(for note: String) -> CGSize {
-        CGSize(width: width, height: padding + textHeight(note) + footerHeight)
+        size(textHeight: textHeight(note))
+    }
+
+    static func size(textHeight: CGFloat) -> CGSize {
+        CGSize(width: width, height: padding + textHeight + footerHeight)
     }
 
     static func textHeight(_ note: String) -> CGFloat {
@@ -214,6 +245,11 @@ enum NoteCardLayout {
         let layout = NSLayoutManager()
         layout.addTextContainer(container)
         storage.addLayoutManager(layout)
+        return textHeight(of: layout, in: container)
+    }
+
+    /// Reuses the text view's own layout, which only redoes what was edited.
+    static func textHeight(of layout: NSLayoutManager, in container: NSTextContainer) -> CGFloat {
         layout.ensureLayout(for: container)
         let line = layout.defaultLineHeight(for: font)
         let used = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
