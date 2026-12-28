@@ -51,7 +51,7 @@ private struct Menu: View {
 
     /// Measured apart from the panel, in a window like it: text heights depend on the pixels of the screen.
     private func contentHeight(_ state: MenuState) -> CGFloat {
-        let window = NSWindow(contentRect: NSRect(x: -30000, y: -21000, width: 320, height: 100), styleMask: .borderless, backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -21000, width: MenuBarView.width, height: 100), styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: state.view)
         window.contentView = host
@@ -64,7 +64,7 @@ private struct Menu: View {
         for _ in 0..<200 where controller.panel?.frame.height != height { try await Task.sleep(for: .milliseconds(5)) }
         let panel = try #require(controller.panel, step)
         #expect(panel.frame.height == height, step)
-        #expect(panel.frame.width == 320, step)
+        #expect(panel.frame.width == MenuBarView.width, step)
         #expect(panel.frame.maxY == Self.anchor.minY - 4, step)
         let host = try #require(panel.contentView, step)
         host.layoutSubtreeIfNeeded()
@@ -225,5 +225,73 @@ private struct Menu: View {
         mouse.clicks = 6
         click()
         #expect(controller.panel != nil)
+    }
+}
+
+// MARK: - App shell
+
+/// In the same serialized suite, because a window that takes the focus closes the panel. Everything on screen here is
+/// closed again before the run loop could draw it.
+extension MenuBarPanelTests {
+    private func settingsWindows() -> [NSWindow] { NSApplication.shared.windows.filter { $0.title.contains("Settings") && $0.isVisible } }
+
+    private func key(_ characters: String, _ modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
+            characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 0
+        ))
+    }
+
+    /// The bug: launching Nit while it ran opened an empty window called "Nit Settings".
+    @Test func launchingAndReopeningNeverOpenABlankSettingsWindow() async throws {
+        try await withController(SessionEnvironment(), configure: { $0.hasCompletedOnboarding = true }) { controller, _, _ in
+            let app = NSApplication.shared
+            let delegate = AppDelegate(controller: controller)
+            let before = Set(app.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+            delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+            #expect(settingsWindows().isEmpty)
+
+            for hasVisibleWindows in [false, true] {
+                // `true` would let AppKit open a window of its own.
+                #expect(!delegate.applicationShouldHandleReopen(app, hasVisibleWindows: hasVisibleWindows))
+                let panel = try #require(delegate.menuBar.panel)
+                #expect(panel.isVisible && panel.title == "Nit")
+                #expect(settingsWindows().isEmpty)
+                let opened = app.windows.filter { $0.isVisible && $0.styleMask.contains(.titled) && !before.contains(ObjectIdentifier($0)) }
+                #expect(opened.isEmpty)
+                // A second launch leaves the open panel alone.
+                _ = delegate.applicationShouldHandleReopen(app, hasVisibleWindows: true)
+                #expect(delegate.menuBar.panel === panel)
+                delegate.menuBar.close()
+            }
+        }
+    }
+
+    @Test func commandCommaOpensTheRealSettingsWindow() async throws {
+        try await withController(SessionEnvironment()) { controller, _, _ in
+            let delegate = AppDelegate(controller: controller)
+            let menu = delegate.makeMainMenu()
+            #expect(settingsWindows().isEmpty)
+            for _ in 0..<2 { #expect(menu.performKeyEquivalent(with: try key(","))) }
+            let windows = settingsWindows()
+            defer { windows.forEach { $0.close() } }
+            #expect(windows.count == 1)
+            let window = try #require(windows.first)
+            #expect(window is EditableWindow)
+            #expect(window.contentView is NSHostingView<SettingsView>)
+        }
+    }
+
+    @Test func theMainMenuHasEveryStandardShortcut() async throws {
+        try await withController(SessionEnvironment()) { controller, _, _ in
+            let menu = AppDelegate(controller: controller).makeMainMenu()
+            #expect(menu.items.map(\.title) == ["Nit", "Edit", "Window"])
+            let shortcuts = menu.items.flatMap { $0.submenu?.items ?? [] }.filter { !$0.isSeparatorItem }.map {
+                "\($0.title) \($0.keyEquivalentModifierMask.contains(.shift) ? "⇧" : "")⌘\($0.keyEquivalent.uppercased())"
+            }
+            #expect(shortcuts == [
+                "Settings… ⌘,", "Quit Nit ⌘Q", "Undo ⌘Z", "Redo ⇧⌘Z", "Cut ⌘X", "Copy ⌘C", "Paste ⌘V", "Select All ⌘A", "Close ⌘W",
+            ])
+        }
     }
 }

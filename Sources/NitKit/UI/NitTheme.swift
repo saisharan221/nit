@@ -34,6 +34,20 @@ enum NitTheme {
 
     static let canvas = adaptive(light: hex(0xFAFAFA), dark: hex(0x161618))
     static let card = adaptive(light: hex(0xFFFFFF), dark: hex(0x1F1F23))
+    /// Buttons that sit on the canvas, a step above a card.
+    static let raised = adaptive(light: hex(0xFFFFFF), dark: hex(0x27272B))
+    static let raisedHover = adaptive(light: hex(0xF4F4F5), dark: hex(0x2F2F34))
+    /// The edge of a raised surface, lit from above in the dark.
+    static let raisedEdge = LinearGradient(
+        colors: [
+            adaptive(light: hex(0xE4E4E7), dark: .white.withAlphaComponent(0.17)),
+            adaptive(light: hex(0xD4D4D8), dark: .white.withAlphaComponent(0.05)),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+    )
+    static let markTop = adaptive(light: hex(0x48484D), dark: hex(0xFFFFFF))
+    static let markFoot = adaptive(light: hex(0x1D1D1F), dark: hex(0xB4B4BC))
     static let ink = adaptive(light: hex(0x171717), dark: hex(0xF4F4F5))
     static let inkSecondary = adaptive(light: hex(0x71717A), dark: hex(0xA1A1AA))
     static let divider = adaptive(light: hex(0xE4E4E7), dark: .white.withAlphaComponent(0.08))
@@ -85,6 +99,27 @@ enum NitTheme {
 
     @MainActor
     static func relativeDate(_ date: Date) -> String { relativeFormatter.string(from: date) }
+
+    /// "Today, 12:48" or "Dec 24, 22:20", for narrow rows.
+    @MainActor
+    static func compactDate(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let day = calendar.isDateInToday(date) || calendar.isDateInYesterday(date)
+            ? relativeDayFormatter.string(from: date)
+            : date.formatted(.dateTime.month(.abbreviated).day())
+        return "\(day), \(date.formatted(date: .omitted, time: .shortened))"
+    }
+
+    @MainActor
+    private static let relativeDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .none
+        formatter.doesRelativeDateFormatting = true
+        return formatter
+    }()
+
+    static func pinCount(_ count: Int) -> String { count == 1 ? "1 pin" : "\(count) pins" }
 
     static func highlightCount(_ count: Int) -> String { count == 1 ? "1 highlight" : "\(count) highlights" }
 

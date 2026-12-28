@@ -80,3 +80,47 @@ private extension AgentApp {
         }
     }
 }
+
+/// Nit's own mark: four silver voice bars and a coral one inside a hand-drawn loop. Same geometry as trynit.app's.
+struct NitMark: View {
+    var height: CGFloat = 18
+
+    private static let viewBox = CGSize(width: 36, height: 32)
+    private static let bars = [
+        CGRect(x: 2.5, y: 12.5, width: 3, height: 7),
+        CGRect(x: 8.5, y: 9.5, width: 3, height: 13),
+        CGRect(x: 14.5, y: 7, width: 3, height: 18),
+        CGRect(x: 30.5, y: 12, width: 3, height: 8),
+    ]
+    private static let coralBar = CGRect(x: 22, y: 5, width: 3.5, height: 22)
+    private static let coral = [Color(nsColor: NitTheme.hex(0xF0523A)), Color(nsColor: NitTheme.hex(0xE0442B))]
+    private static let loop = Path { path in
+        path.move(to: CGPoint(x: 23.5, y: 1.8))
+        path.addCurve(to: CGPoint(x: 18.8, y: 16), control1: CGPoint(x: 20.2, y: 1.8), control2: CGPoint(x: 18.8, y: 7.5))
+        path.addCurve(to: CGPoint(x: 23.8, y: 30.2), control1: CGPoint(x: 18.8, y: 24.5), control2: CGPoint(x: 20.4, y: 30.2))
+        path.addCurve(to: CGPoint(x: 28.8, y: 15.8), control1: CGPoint(x: 27.2, y: 30.2), control2: CGPoint(x: 28.8, y: 24.2))
+        path.addCurve(to: CGPoint(x: 24.2, y: 1.9), control1: CGPoint(x: 28.8, y: 8.2), control2: CGPoint(x: 27.1, y: 2.4))
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            context.scaleBy(x: size.width / Self.viewBox.width, y: size.height / Self.viewBox.height)
+            for bar in Self.bars { fill(bar, with: [NitTheme.markTop, NitTheme.markFoot], in: context) }
+            context.stroke(Self.loop, with: .color(Self.coral[0].opacity(0.9)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+            fill(Self.coralBar, with: Self.coral, in: context)
+        }
+        .frame(width: height * Self.viewBox.width / Self.viewBox.height, height: height)
+        .accessibilityHidden(true)
+    }
+
+    private func fill(_ bar: CGRect, with colors: [Color], in context: GraphicsContext) {
+        context.fill(
+            Path(roundedRect: bar, cornerRadius: bar.width / 2),
+            with: .linearGradient(
+                Gradient(colors: colors),
+                startPoint: CGPoint(x: bar.midX, y: bar.minY),
+                endPoint: CGPoint(x: bar.midX, y: bar.maxY)
+            )
+        )
+    }
+}

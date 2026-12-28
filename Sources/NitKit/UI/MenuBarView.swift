@@ -12,8 +12,9 @@ public struct LiveSessionStatus: Equatable, Sendable {
     }
 }
 
-/// The 320pt menubar popover, as tall as what it shows. `MenuBarPanelController` hosts it.
+/// The menubar popover, as tall as what it shows. `MenuBarPanelController` hosts it.
 public struct MenuBarView: View {
+    static let width: CGFloat = 312
     private static let recentLimit = 5
 
     @Environment(\.menuBarMaxHeight) private var maxHeight
@@ -88,7 +89,7 @@ public struct MenuBarView: View {
                 }
             }
         }
-        .frame(width: 320)
+        .frame(width: Self.width)
         .fixedSize(horizontal: false, vertical: true)
         .foregroundStyle(NitTheme.ink)
         .background(NitTheme.canvas)
@@ -124,42 +125,46 @@ public struct MenuBarView: View {
 
     private var header: some View {
         HStack(spacing: 7) {
-            Image(systemName: "dot.viewfinder")
-                .font(.system(size: 14, weight: .medium))
-                .accessibilityHidden(true)
+            NitMark(height: 18)
             Text("Nit")
                 .font(.system(size: 13, weight: .semibold))
             Spacer()
             if let liveSession {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     RecordingIndicator(diameter: 6)
                     ElapsedTime(since: liveSession.startedAt)
-                    Text(NitTheme.highlightCount(liveSession.pinCount))
+                    Text(NitTheme.pinCount(liveSession.pinCount))
                         .foregroundStyle(NitTheme.inkSecondary)
                         .monospacedDigit()
                 }
                 .font(.system(size: 12, weight: .medium))
                 .accessibilityElement(children: .combine)
+            } else {
+                Button("Welcome Guide…", systemImage: "questionmark.circle", action: onOpenWelcomeGuide)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(IconButtonStyle())
+                    .help("Welcome Guide")
             }
         }
-        .padding(.horizontal, 4)
+        .padding(.leading, 4)
+        .padding(.trailing, liveSession == nil ? 0 : 4)
         .frame(height: 24)
     }
 
     @ViewBuilder
     private var primaryActions: some View {
-        VStack(spacing: 8) {
-            if liveSession == nil {
-                ActionButton("Start Session", symbol: "record.circle", shortcut: shortcuts.toggleSession.displayString, action: onStartSession)
-                    .buttonStyle(TactileButtonStyle(.strong, fontSize: 13))
+        if liveSession == nil {
+            ActionPair {
+                ActionButton("Start Session", icon: .record, shortcut: shortcuts.toggleSession.displayString, isPrimary: true, action: onStartSession)
+            } secondary: {
                 // No shortcut shown: it belongs to other apps until a session is live.
-                ActionButton("Quick Pin", symbol: "viewfinder", action: onPinIssue)
-                    .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
-            } else {
-                ActionButton("Pin Issue", symbol: "viewfinder", shortcut: shortcuts.pinIssue.displayString, action: onPinIssue)
-                    .buttonStyle(TactileButtonStyle(.strong, fontSize: 13))
-                ActionButton("End & Review", symbol: "stop.fill", shortcut: shortcuts.endSession.displayString, action: onEndSession)
-                    .buttonStyle(TactileButtonStyle(.quiet, fontSize: 13))
+                ActionButton("Quick Pin", icon: .symbol("viewfinder"), action: onPinIssue)
+            }
+        } else {
+            ActionPair {
+                ActionButton("Pin Issue", icon: .symbol("viewfinder"), shortcut: shortcuts.pinIssue.displayString, isPrimary: true, action: onPinIssue)
+            } secondary: {
+                ActionButton("End & Review", shortcut: shortcuts.endSession.displayString, action: onEndSession)
             }
         }
     }
@@ -181,7 +186,7 @@ public struct MenuBarView: View {
                 }
             } else {
                 Text("Recent sessions")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(NitTheme.inkSecondary)
                     .padding(.horizontal, 10)
                     .padding(.bottom, 4)
@@ -197,18 +202,18 @@ public struct MenuBarView: View {
             }
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
     }
 
     private var footer: some View {
         HStack(spacing: 0) {
             Button("Settings…", action: onOpenSettings).keyboardShortcut(",")
-            Button("Welcome Guide…", action: onOpenWelcomeGuide)
             Spacer()
             Button("Quit", action: onQuit).keyboardShortcut("q")
         }
         .buttonStyle(FooterButtonStyle())
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 8)
         .padding(.vertical, 6)
     }
 }
@@ -321,29 +326,30 @@ private struct RecentSessionRow: View {
     @State private var isConfirmingDelete = false
     @State private var didCopy = false
 
+    /// Room for either the count or the buttons, so the title never moves on hover.
+    private static let trailingWidth: CGFloat = 54
+
     var body: some View {
-        HStack(spacing: 8) {
-            Button(action: onReview) {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(session.displayTitle)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(session.title == nil && session.pinTitles.isEmpty ? NitTheme.inkSecondary : NitTheme.ink)
-                            .lineLimit(1)
-                        Text(isTranscribing ? "Transcribing…" : NitTheme.relativeDate(session.startedAt))
-                            .font(.system(size: 11))
-                            .foregroundStyle(NitTheme.inkSecondary)
-                    }
-                    Spacer(minLength: 4)
-                }
-                .contentShape(.rect)
+        Button(action: onReview) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(session.displayTitle)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(session.title == nil && session.pinTitles.isEmpty ? NitTheme.inkSecondary : NitTheme.ink)
+                    .lineLimit(1)
+                Text(isTranscribing ? "Transcribing…" : NitTheme.compactDate(session.startedAt))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(NitTheme.inkSecondary)
             }
-            .buttonStyle(.plain)
-            .help("Review this session")
-            trailing
+            .padding(.leading, 10)
+            .padding(.trailing, Self.trailingWidth + 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 40)
+            .contentShape(.rect)
         }
-        .padding(.horizontal, 10)
-        .frame(height: 44)
+        .buttonStyle(.plain)
+        .overlay(alignment: .trailing) {
+            trailing.frame(width: Self.trailingWidth, alignment: .trailing).padding(.trailing, 8)
+        }
         .background(isHovered ? NitTheme.hover : .clear, in: .rect(cornerRadius: 8, style: .continuous))
         .onHover { hovering in
             isHovered = hovering
@@ -360,30 +366,34 @@ private struct RecentSessionRow: View {
         .accessibilityAction(named: "Delete", onDelete)
     }
 
+    /// No tooltips here: they would cover the row below.
     @ViewBuilder
     private var trailing: some View {
         if isConfirmingDelete {
             Button("Delete", role: .destructive, action: onDelete)
-                .controlSize(.small)
-                .tint(NitTheme.danger)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ConfirmDeleteButtonStyle())
         } else if isHovered || didCopy {
             HStack(spacing: 2) {
-                Button("Review", systemImage: "arrow.up.right.square", action: onReview).help("Review")
-                Button("Copy Brief", systemImage: didCopy ? "checkmark" : "doc.on.doc", action: copy)
-                    .foregroundStyle(didCopy ? NitTheme.success : NitTheme.ink)
-                    .help("Copy Brief")
-                    .disabled(isTranscribing)
-                Button("Delete", systemImage: "trash") { isConfirmingDelete = true }.help("Delete")
+                Button(action: copy) {
+                    if didCopy {
+                        Label("Copied", systemImage: "checkmark").foregroundStyle(NitTheme.success)
+                    } else {
+                        Label("Copy Brief", systemImage: "doc.on.doc")
+                    }
+                }
+                .disabled(isTranscribing)
+                .opacity(isTranscribing ? 0.4 : 1)
+                Button("Delete", systemImage: "trash") { isConfirmingDelete = true }
             }
             .labelStyle(.iconOnly)
             .buttonStyle(IconButtonStyle())
         } else {
-            Text(NitTheme.highlightCount(session.pinCount))
-                .font(.system(size: 12).monospacedDigit())
+            Text(NitTheme.pinCount(session.pinCount))
+                .font(.system(size: 11.5).monospacedDigit())
                 .foregroundStyle(NitTheme.inkSecondary)
                 .fixedSize()
-                .help(NitTheme.byteCount(session.totalBytes))
+                .padding(.trailing, 2)
+                .allowsHitTesting(false)
         }
     }
 
@@ -400,31 +410,110 @@ private struct RecentSessionRow: View {
 
 // MARK: - Local Button Chrome
 
+/// Both actions on one row, the first as wide as it can be. Stacked when longer shortcuts don't leave the room.
+private struct ActionPair<Primary: View, Secondary: View>: View {
+    @ViewBuilder let primary: Primary
+    @ViewBuilder let secondary: Secondary
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                primary
+                secondary.fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(spacing: 6) {
+                primary
+                secondary
+            }
+        }
+    }
+}
+
 private struct ActionButton: View {
+    enum Icon {
+        case record
+        case symbol(String)
+    }
+
     let title: String
-    let symbol: String
+    let icon: Icon?
     let shortcut: String?
+    let isPrimary: Bool
     let action: () -> Void
 
-    init(_ title: String, symbol: String, shortcut: String? = nil, action: @escaping () -> Void) {
+    init(_ title: String, icon: Icon? = nil, shortcut: String? = nil, isPrimary: Bool = false, action: @escaping () -> Void) {
         self.title = title
-        self.symbol = symbol
+        self.icon = icon
         self.shortcut = shortcut
+        self.isPrimary = isPrimary
         self.action = action
     }
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: 12, weight: .medium))
-                    .frame(width: 16)
-                Text(title)
-                Spacer()
-                if let shortcut { ShortcutBadge(shortcut, fontSize: 10.5, opacity: 0.65) }
+            HStack(spacing: 0) {
+                switch icon {
+                case .record:
+                    Circle().fill(NitTheme.ember).frame(width: 8, height: 8).padding(.trailing, 8)
+                case .symbol(let name):
+                    Image(systemName: name)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isPrimary ? NitTheme.ember : NitTheme.inkSecondary)
+                        .padding(.trailing, 7)
+                case nil:
+                    EmptyView()
+                }
+                Text(title).fixedSize()
+                Spacer(minLength: shortcut == nil ? 0 : 8)
+                if let shortcut {
+                    ShortcutBadge(shortcut, fontSize: 10, opacity: 0.9).fixedSize().foregroundStyle(NitTheme.inkSecondary)
+                }
             }
             .padding(.horizontal, 11)
+            .frame(maxWidth: .infinity)
             .frame(height: 34)
+        }
+        .buttonStyle(RaisedButtonStyle(isPrimary: isPrimary))
+    }
+}
+
+/// A surface lit along its top edge. The primary one warms up under the pointer.
+private struct RaisedButtonStyle: ButtonStyle {
+    private static let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+    let isPrimary: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        HoverReader { isHovered in
+            let isActive = isHovered || configuration.isPressed
+            configuration.label
+                .font(.system(size: 12.5, weight: isPrimary ? .semibold : .medium))
+                .foregroundStyle(NitTheme.ink)
+                .background {
+                    Self.shape.fill(isActive ? NitTheme.raisedHover : NitTheme.raised)
+                    if isPrimary && isActive { Self.shape.fill(NitTheme.ember.opacity(0.06)) }
+                }
+                .overlay { Self.shape.strokeBorder(NitTheme.raisedEdge, lineWidth: 1) }
+                .contentShape(Self.shape)
+                .scaleEffect(configuration.isPressed ? 0.98 : 1)
+                .animation(.easeOut(duration: 0.09), value: configuration.isPressed)
+        }
+    }
+}
+
+private struct ConfirmDeleteButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HoverReader { isHovered in
+            configuration.label
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(NitTheme.danger)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(
+                    NitTheme.danger.opacity(configuration.isPressed ? 0.26 : isHovered ? 0.20 : 0.13),
+                    in: .rect(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(.rect)
+                .fixedSize()
         }
     }
 }

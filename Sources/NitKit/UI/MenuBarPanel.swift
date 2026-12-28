@@ -54,11 +54,26 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func toggle() {
-        guard let button = statusItem?.button, let window = button.window, let screen = window.screen ?? NSScreen.main
-        else { return close() }
-        itemClicked(at: window.frame, in: screen.visibleFrame)
-        // The button drops its highlight once the click that opened the panel is over.
-        Task { if panel != nil { button.highlight(true) } }
+        guard let place = itemPlacement() else { return close() }
+        itemClicked(at: place.anchor, in: place.visible)
+        highlightItem()
+    }
+
+    /// Opens the panel without a click on the item. Leaves an open one alone.
+    func openFromItem() {
+        guard panel == nil, let place = itemPlacement() else { return }
+        open(below: place.anchor, in: place.visible)
+        highlightItem()
+    }
+
+    private func itemPlacement() -> (anchor: NSRect, visible: NSRect)? {
+        guard let window = statusItem?.button?.window, let screen = window.screen ?? NSScreen.main else { return nil }
+        return (window.frame, screen.visibleFrame)
+    }
+
+    /// Once the click that opened the panel is over, because the button drops its highlight then.
+    private func highlightItem() {
+        Task { if panel != nil { statusItem?.button?.highlight(true) } }
     }
 
     func itemClicked(at item: NSRect, in visible: NSRect) {

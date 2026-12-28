@@ -4,38 +4,77 @@ import SwiftUI
 
 public enum NitAppEntry {
     /// Runs the menubar app and never returns. Handle command-line flags before calling it.
+    ///
+    /// Plain AppKit on purpose. A SwiftUI `App` needs a scene, and macOS opens that scene as a blank window whenever Nit
+    /// is launched again.
     @MainActor public static func run() {
+        // Before the delegate, whose controller reads the settings this brings over.
         PinpointMigration.run()
-        NitApp.main()
-    }
-}
-
-struct NitApp: App {
-    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
-
-    /// `MenuBarPanelController` shows the menubar item. This scene is only here for the standard menus, whose Settings
-    /// item opens Nit's own window.
-    var body: some Scene {
-        Settings { EmptyView() }
-            .commands {
-                CommandGroup(replacing: .appSettings) {
-                    Button("Settings…") { delegate.controller.openSettings() }.keyboardShortcut(",")
-                }
-            }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.setActivationPolicy(.accessory)
+        app.delegate = delegate
+        app.mainMenu = delegate.makeMainMenu()
+        // `NSApplication` doesn't retain its delegate.
+        withExtendedLifetime(delegate) { app.run() }
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let controller = SessionController()
-    private lazy var menuBar = MenuBarPanelController(
+    let controller: SessionController
+    private(set) lazy var menuBar = MenuBarPanelController(
         onOpen: { [controller] in controller.permissions.refresh() },
         content: { [controller] in AnyView(MenuBarContent(controller: controller, dismiss: $0)) }
     )
     private var iconUpdates: AnyCancellable?
 
+    init(controller: SessionController = SessionController()) {
+        self.controller = controller
+    }
+
+    /// Never on screen, as Nit has no menu bar of its own, but its shortcuts work in every Nit window.
+    func makeMainMenu() -> NSMenu {
+        func item(_ title: String, _ action: Selector, _ key: String, shift: Bool = false, target: AnyObject? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = shift ? [.command, .shift] : .command
+            item.target = target
+            return item
+        }
+        let menus: [(title: String, items: [NSMenuItem])] = [
+            ("Nit", [
+                item("Settings…", #selector(openSettings), ",", target: self),
+                .separator(),
+                item("Quit Nit", #selector(NSApplication.terminate(_:)), "q"),
+            ]),
+            ("Edit", [
+                item("Undo", Selector(("undo:")), "z"),
+                item("Redo", Selector(("redo:")), "z", shift: true),
+                .separator(),
+                item("Cut", #selector(NSText.cut(_:)), "x"),
+                item("Copy", #selector(NSText.copy(_:)), "c"),
+                item("Paste", #selector(NSText.paste(_:)), "v"),
+                item("Select All", #selector(NSText.selectAll(_:)), "a"),
+            ]),
+            ("Window", [item("Close", #selector(NSWindow.performClose(_:)), "w")]),
+        ]
+        let main = NSMenu()
+        for (title, items) in menus {
+            let submenu = NSMenu(title: title)
+            submenu.items = items
+            let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            holder.submenu = submenu
+            main.addItem(holder)
+        }
+        return main
+    }
+
+    @objc private func openSettings() {
+        menuBar.close()
+        controller.openSettings()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
         iconUpdates = controller.$liveSession.map { $0 != nil }.removeDuplicates().sink { [menuBar] isLive in
             menuBar.setIcon(symbol: isLive ? "record.circle.fill" : "dot.viewfinder", label: isLive ? "Nit, recording" : "Nit")
         }
@@ -43,6 +82,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Opening Nit from Finder or Spotlight while it runs shows the menubar panel.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        menuBar.openFromItem()
+        return false
+    }
 
     /// Saves the live session and pending review edits before quitting. Stays open if the user wants to keep edits that
     /// couldn't be saved.
