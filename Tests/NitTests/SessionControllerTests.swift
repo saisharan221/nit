@@ -32,11 +32,12 @@ actor RenderGate {
     }
 }
 
-/// A controller on a temporary folder, its own settings and its own clipboard.
+/// A controller on a temporary folder, its own settings, its own clipboard and, unless given others, its own shortcuts.
 @MainActor
 func withController(
     _ environment: SessionEnvironment,
     recordsVideo: Bool = false,
+    claimHotKey: @escaping HotKeyManager.Claim = { _, _ in MainActorCleanup {} },
     configure: (inout NitSettings) -> Void = { _ in },
     _ body: @MainActor (SessionController, SessionStore, NSPasteboard) async throws -> Void
 ) async throws {
@@ -68,6 +69,7 @@ func withController(
     let store = SessionStore(baseURL: base)
     var environment = environment
     environment.pasteboard = pasteboard
+    environment.claimHotKey = claimHotKey
     // Never this Mac's Keychain.
     environment.legacyKeychain = FakeKeychain().legacy
     // Never this Mac's AI apps.
@@ -171,7 +173,7 @@ func withController(
 
 // MARK: - Quick Pin
 
-/// One at a time: live sessions claim the same global shortcuts.
+/// One at a time: each live session shows its pill and watches this Mac's events.
 @Suite(.serialized) enum LiveSessionTests {}
 
 extension LiveSessionTests {
@@ -191,8 +193,8 @@ extension LiveSessionTests {
         }
     }
 
-    /// The start shortcut is still held elsewhere, as by the controller of an earlier test that isn't gone yet. That was
-    /// reported when the session started, and mustn't take the place of what went wrong since.
+    /// The start shortcut is still held elsewhere, as by another app. That was reported when the session
+    /// started, and mustn't take the place of what went wrong since.
     @Test func aRefusedShortcutNeverHidesAFailedCapture() async throws {
         let environment = SessionEnvironment(
             hasScreenRecording: true,
@@ -201,7 +203,7 @@ extension LiveSessionTests {
         // No other test uses it, so only `other` can hold it.
         let modifiers = UInt32(controlKey | optionKey | shiftKey | cmdKey)
         let taken = HotKeyBinding(keyCode: UInt32(kVK_F11), modifiers: modifiers, key: "F11")
-        try await withController(environment, configure: { $0.hotKeys.toggleSession = taken }) { controller, _, _ in
+        try await withController(environment, claimHotKey: HotKeyManager.claimFromMacOS, configure: { $0.hotKeys.toggleSession = taken }) { controller, _, _ in
             let other = HotKeyManager()
             defer { other.unregisterAll() }
             try #require(other.register([.toggleSession: taken]).isEmpty)
@@ -209,6 +211,21 @@ extension LiveSessionTests {
             await controller.captureTask?.value
             #expect(controller.liveSession == nil && controller.activeHotKeys == [.toggleSession])
             #expect(controller.errorMessage?.contains("No display is available.") == true)
+        }
+    }
+
+    /// Suites run side by side, so one test's shortcuts must never be another app's to the next.
+    @Test func controllersInTestsNeverCompeteForShortcuts() async throws {
+        let environment = SessionEnvironment(hasScreenRecording: true)
+        try await withController(environment) { first, _, _ in
+            try await withController(environment) { second, _, _ in
+                for controller in [first, second] {
+                    controller.startSession()
+                    while controller.liveSession == nil { await Task.yield() }
+                    #expect(controller.activeHotKeys.count == 4 && controller.errorMessage == nil)
+                }
+                for controller in [first, second] { await controller.prepareToQuit() }
+            }
         }
     }
 

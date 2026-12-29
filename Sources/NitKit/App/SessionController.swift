@@ -5,6 +5,7 @@ import Combine
 /// What the controller needs from the Mac itself, so tests can run it without permissions or the user's clipboard.
 struct SessionEnvironment {
     var pasteboard = NSPasteboard.general
+    var claimHotKey = HotKeyManager.claimFromMacOS
     /// Nil asks macOS, prompting if needed.
     var hasScreenRecording: Bool?
     var captureDisplay: @Sendable (CGDirectDisplayID?) async throws -> FreezeFrame = {
@@ -63,7 +64,7 @@ public final class SessionController: ObservableObject {
     private let capturer = ScreenCapturer()
     private let tracker = EventTracker()
     private let webBridge = TelemetryBridge()
-    private let hotKeys = HotKeyManager()
+    private let hotKeys: HotKeyManager
     let whisperModel: WhisperModelManager
     let voice = SessionAudioRecorder()
     private let overlay: PinOverlayController<SessionAudioRecorder>
@@ -148,6 +149,7 @@ public final class SessionController: ObservableObject {
         self.environment = environment
         self.store = store
         self.settingsStore = settingsStore
+        hotKeys = HotKeyManager(claim: environment.claimHotKey)
         keys = KeychainHelper(credentials: CredentialsStore(baseURL: store.baseURL), legacy: environment.legacyKeychain)
         agents = AgentConnections(connector: environment.agentConnector, settingsStore: settingsStore)
         let settings = settingsStore.load()

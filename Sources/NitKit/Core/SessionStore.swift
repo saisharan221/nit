@@ -334,10 +334,7 @@ public actor SessionStore {
 
     /// Newest first, including a live session (`endedAt == nil`). Unreadable sessions are skipped.
     public func listSessions(limit: Int = 10) -> [SessionSummary] {
-        sessionIDs().lazy
-            .compactMap { try? self.loadSession(id: $0) }
-            .prefix(max(0, limit))
-            .map(summary)
+        newestSessions(limit) { _ in true }.map(summary)
     }
 
     public func totalDiskUsage() -> Int {
@@ -460,9 +457,16 @@ public actor SessionStore {
     }
 
     private func newestFinalizedSession() -> QASession? {
-        sessionIDs().lazy
-            .compactMap { try? self.loadSession(id: $0) }
-            .first { $0.bundleMarkdownPath != nil }
+        newestSessions(1) { $0.bundleMarkdownPath != nil }.first
+    }
+
+    /// Reads each session once. A lazy `compactMap` reads it twice, and crashes if it was deleted in between.
+    private func newestSessions(_ limit: Int, where isIncluded: (QASession) -> Bool) -> [QASession] {
+        var sessions: [QASession] = []
+        for id in sessionIDs() where sessions.count < limit {
+            if let session = try? loadSession(id: id), isIncluded(session) { sessions.append(session) }
+        }
+        return sessions
     }
 
     /// Newest first; IDs start with a sortable timestamp.

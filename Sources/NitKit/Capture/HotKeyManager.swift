@@ -63,13 +63,34 @@ enum HotKeyCapture: Equatable {
 /// system-wide, so register the pin, end and voice shortcuts only while a session is live.
 @MainActor
 public final class HotKeyManager {
+    /// Takes a shortcut system-wide until the result is released. Nil if it is refused.
+    typealias Claim = @MainActor @Sendable (HotKeyAction, HotKeyBinding) -> MainActorCleanup?
+
     public var onAction: ((HotKeyAction) -> Void)?
+    private let claim: Claim
     private var registrations: [HotKeyAction: (binding: HotKeyBinding, cleanup: MainActorCleanup)] = [:]
     private var handler: MainActorCleanup?
 
     nonisolated private static let signature: OSType = 0x504E_5054 // "PNPT"
 
-    public init() {}
+    public convenience init() { self.init(claim: Self.claimFromMacOS) }
+
+    init(claim: @escaping Claim) { self.claim = claim }
+
+    nonisolated static let claimFromMacOS: Claim = { action, binding in
+        var reference: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            binding.keyCode,
+            binding.modifiers,
+            EventHotKeyID(signature: signature, id: action.id),
+            GetApplicationEventTarget(),
+            0,
+            &reference
+        )
+        guard status == noErr, let reference else { return nil }
+        nonisolated(unsafe) let hotKey = reference
+        return MainActorCleanup { UnregisterEventHotKey(hotKey) }
+    }
 
     /// The shortcuts currently registered with macOS.
     var active: [HotKeyAction: HotKeyBinding] { registrations.mapValues(\.binding) }
@@ -84,18 +105,7 @@ public final class HotKeyManager {
         guard installHandler() else { return Set(shortcuts.keys) }
 
         for (action, binding) in shortcuts where registrations[action] == nil && binding.isValid {
-            var reference: EventHotKeyRef?
-            let status = RegisterEventHotKey(
-                binding.keyCode,
-                binding.modifiers,
-                EventHotKeyID(signature: Self.signature, id: action.id),
-                GetApplicationEventTarget(),
-                0,
-                &reference
-            )
-            guard status == noErr, let reference else { continue }
-            nonisolated(unsafe) let hotKey = reference
-            registrations[action] = (binding, MainActorCleanup { UnregisterEventHotKey(hotKey) })
+            registrations[action] = claim(action, binding).map { (binding, $0) }
         }
         return Set(shortcuts.keys).subtracting(registrations.keys)
     }

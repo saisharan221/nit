@@ -351,6 +351,23 @@ import Testing
         await #expect(throws: NitError.sessionNotFound(ids[0])) { try await store.deleteSession(id: ids[0]) }
     }
 
+    /// As when another Renn deletes them. The bug: each was read twice, and gone by the second time was a crash.
+    @Test func listingSurvivesSessionsDisappearing() async throws {
+        let store = store()
+        for round in 0..<5 {
+            var folders: [URL] = []
+            for i in 0..<100 {
+                let session = try await store.createSession(startedAt: start.addingTimeInterval(Double(round * 100 + i)))
+                folders.append(store.directory(for: session.id))
+            }
+            let deletion = Task.detached { [folders] in
+                for folder in folders.reversed() { try FileManager.default.removeItem(at: folder) }
+            }
+            while await !store.listSessions(limit: 100).isEmpty {}
+            try await deletion.value
+        }
+    }
+
     @Test func prunesOldSessionsExceptActive() async throws {
         let store = store()
         let active = try await store.createSession(startedAt: start)
