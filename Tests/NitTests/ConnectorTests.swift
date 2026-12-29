@@ -571,6 +571,108 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     }
 }
 
+/// The command Claude Code runs at the start of every session.
+@Suite struct ClaudeCodeHookTests {
+    private static let path = ".claude/settings.json"
+    private static let command = "\"\(Home.executable)\" --hook session-start"
+    private static let ours = #"{"type": "command", "command": "\"/Applications/Renn.app/Contents/MacOS/Renn\" --hook session-start", "timeout": 5}"#
+    private static let existing = """
+        {
+          // keep me
+          "model": "opus",
+          "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "check.sh"}]}],
+            "SessionStart": [
+              { "matcher": "startup", "hooks": [{ "type": "command", "command": "mine.sh --hook session-start", "timeout": 1.50 }] }
+            ]
+          },
+          "big": 12345678901234567890,
+        }
+
+        """
+
+    private func save(_ text: String, in home: Home) throws {
+        try home.makeFolder(".claude")
+        try Data(text.utf8).write(to: home.url.appending(path: Self.path))
+    }
+
+    private func commands(_ home: Home) throws -> [String] {
+        let root = try JSONSerialization.jsonObject(with: Data(home.text(Self.path).utf8), options: .json5Allowed) as? [String: Any]
+        let groups = (root?["hooks"] as? [String: Any])?["SessionStart"] as? [[String: Any]] ?? []
+        return groups.flatMap { $0["hooks"] as? [[String: Any]] ?? [] }.compactMap { $0["command"] as? String }
+    }
+
+    @Test(arguments: [existing, "{\n  \"model\": \"opus\"\n}\n", "{\"a\":1}", "{\"hooks\":{\"Stop\":[]}}"])
+    func comesOnceAndGoesWithoutATrace(_ before: String) throws {
+        try withHome { home in
+            try save(before, in: home)
+            let others = try commands(home)
+            try home.connector().connect(.claudeCode)
+            #expect(try commands(home) == others + [Self.command])
+            let connected = try home.text(Self.path)
+            try home.connector().connect(.claudeCode)
+            #expect(home.connector().connectAllDetected().skillError == nil)
+            #expect(try home.text(Self.path) == connected)
+            try home.connector().disconnect(.claudeCode)
+            #expect(try home.text(Self.path) == before)
+        }
+    }
+
+    /// Someone may have put it next to a hook of theirs, more than once, or have another copy of Renn there.
+    @Test func leavesExactlyOneAndRemovesOnlyItsOwn() throws {
+        try withHome { home in
+            let other = Self.ours.replacing("/Applications", with: home.url.path + "/Applications")
+            let theirs = #"{"type": "command", "command": "mine.sh"}"#
+            func settings(_ groups: String...) -> String { "{\"hooks\": {\"SessionStart\": [\(groups.joined(separator: ", "))]}}" }
+            try save(settings("{\"hooks\": [\(other), \(theirs), \(Self.ours)]}", "{\"hooks\": [\(Self.ours)]}"), in: home)
+            try home.connector().connect(.claudeCode)
+            #expect(try commands(home) == ["mine.sh", Self.command])
+            try home.connector().disconnect(.claudeCode)
+            #expect(try home.text(Self.path).replacing(" ", with: "") == settings("{\"hooks\": [\(theirs)]}").replacing(" ", with: ""))
+
+            let custom = settings("{\"matcher\": \"startup\", \"hooks\": [\(Self.ours.replacing("5}", with: "9}"))]}")
+            try save(custom, in: home)
+            try home.connector().connect(.claudeCode)
+            #expect(try home.text(Self.path) == custom)
+        }
+    }
+
+    @Test(arguments: ["{\"hooks\": ", "{\"hooks\": []}", "{\"hooks\": {\"SessionStart\": {}}}", "{\"hooks\": {\"SessionStart\": [1]}}"])
+    func leavesSettingsItCannotReadAlone(_ text: String) throws {
+        try withHome { home in
+            try save(text, in: home)
+            #expect(connectError(home, .claudeCode) == .unreadableConfig(app: "Claude Code", path: "~/.claude/settings.json"))
+            #expect(home.connector().status(of: .claudeCode) == .connected)
+            #expect(home.connector().connectAllDetected().skillError != nil)
+            #expect(try home.text(Self.path) == text)
+            try home.connector().disconnect(.claudeCode)
+            #expect(home.connector().status(of: .claudeCode) == .available)
+        }
+    }
+
+    /// Those who connected before the hook existed get it at launch, and a removal that failed is made up for.
+    @Test func launchBringsTheHookInLine() throws {
+        try withHome { home in
+            try home.connector().connect(.claudeCode)
+            #expect(!home.exists(".claude"))
+            try home.makeFolder(".claude")
+            try home.connector().connect(.cursor)
+            #expect(!home.exists(Self.path))
+            _ = home.connector().connectAtLaunch(disconnected: [])
+            #expect(try commands(home) == [Self.command])
+            let connected = try home.text(Self.path)
+            try home.connector().disconnect(.claudeCode)
+            try save(connected, in: home)
+            _ = home.connector().connectAtLaunch(disconnected: [.claudeCode])
+            #expect(try commands(home) == [])
+        }
+    }
+
+    @Test func aShellRunsUnusualPathsAsTheyAre() {
+        #expect(AgentConnector.hookCommand("/A \"b\" $c `d`\\/Renn") == #""/A \"b\" \$c \`d\`\\/Renn" --hook session-start"#)
+    }
+}
+
 /// Renn was called Nit, whose server and skill it replaces.
 @Suite struct FormerServerTests {
     private static let nit = "/Applications/Nit.app/Contents/MacOS/Nit"

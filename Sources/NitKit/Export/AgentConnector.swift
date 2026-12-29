@@ -97,7 +97,7 @@ public struct AgentConnectionResult: Equatable, Sendable {
     public var skippedConflict: [AgentApp] = []
     /// Left alone because their settings couldn't be read or saved.
     public var failed: [AgentApp: AgentConnectorError] = [:]
-    /// The apps are connected, but agents weren't taught when to use Renn.
+    /// The apps are connected, but agents weren't taught when to use Renn, or Claude Code doesn't load rules by itself.
     public var skillError: AgentConnectorError?
 }
 
@@ -181,17 +181,19 @@ public struct AgentConnector: Sendable {
         return formerEntry(of: app, in: text) != nil
     }
 
-    /// Also teaches agents when to use Renn, through a small skill.
+    /// Also teaches agents when to use Renn, through a small skill, and has Claude Code load the saved rules by itself.
     public func connect(_ app: AgentApp) throws {
         try update(app, .connect(server))
+        let hook = Result { if app == .claudeCode { try updateHook(isConnected: true) } }
         try installSkill()
+        try hook.get()
     }
 
     /// What happens at launch, without being asked. Also finishes a Disconnect that was cut short, or that Nit never heard of.
     func connectAtLaunch(disconnected: Set<AgentApp>) -> AgentConnectionResult {
         var failed: [AgentApp: AgentConnectorError] = [:]
         for app in AgentApp.allCases where disconnected.contains(app)
-            && ([.connected, .needsUpdate].contains(status(of: app)) || hasFormerEntry(app)) {
+            && ([.connected, .needsUpdate].contains(status(of: app)) || hasFormerEntry(app) || app == .claudeCode && hasHook) {
             do { try disconnect(app) } catch { failed[app] = error as? AgentConnectorError ?? unreadable(app) }
         }
         var result = connectAllDetected(excluding: disconnected)
@@ -220,10 +222,15 @@ public struct AgentConnector: Sendable {
                 }
             }
         }
-        // Also for apps connected before, in case the skill couldn't be saved then.
+        // Also for apps connected before, in case the skill or the hook couldn't be saved then.
         if isUsed || !result.connected.isEmpty {
             do { try installSkill() } catch {
                 result.skillError = error as? AgentConnectorError ?? .writeFailed(path: "~/.agents/skills")
+            }
+        }
+        if !excluding.contains(.claudeCode), status(of: .claudeCode) == .connected {
+            do { try updateHook(isConnected: true) } catch {
+                result.skillError = error as? AgentConnectorError ?? .writeFailed(path: "~/" + Self.hookPath)
             }
         }
         return result
@@ -238,11 +245,14 @@ public struct AgentConnector: Sendable {
     }
 
     public func disconnect(_ app: AgentApp) throws {
+        let hook = Result { if app == .claudeCode { try updateHook(isConnected: false) } }
         try update(app, .disconnect)
         let isStillUsed = AgentApp.allCases.contains { [.connected, .needsUpdate].contains(status(of: $0)) }
-        guard !isStillUsed else { return }
-        try removeSkill()
-        if !AgentApp.allCases.contains(where: hasFormerEntry) { try removeSkill(Self.formerServerName, marker: Self.formerSkillMarker) }
+        if !isStillUsed {
+            try removeSkill()
+            if !AgentApp.allCases.contains(where: hasFormerEntry) { try removeSkill(Self.formerServerName, marker: Self.formerSkillMarker) }
+        }
+        try hook.get()
     }
 
     private var server: ServerEntry { ServerEntry(command: executablePath, arguments: Self.arguments) }
@@ -251,24 +261,56 @@ public struct AgentConnector: Sendable {
     /// included, if the file changed underneath it.
     private func update(_ app: AgentApp, _ change: ConfigChange) throws {
         guard let url = safeURL(configURL(for: app)) else { throw unreadable(app) }
+        try rewrite(url, of: app, path: app.configPath, creates: change != .disconnect) { text in
+            let hasFormer = formerEntry(of: app, in: text) != nil
+            let foreign = try app.entry(in: text).flatMap { isOwn($0) ? nil : $0 }
+            // What Nit left can go even if someone else's server is called Renn, which stays.
+            if foreign != nil, change != .disconnect || !hasFormer { throw AgentConnectorError.conflict(app: app.name) }
+            let base = hasFormer ? try app.edit(text, .disconnect, name: Self.formerServerName) : text
+            let edited = foreign == nil ? try app.edit(base, change) : base
+            guard try app.entry(in: edited) == (change == .disconnect ? foreign : server),
+                  try !hasFormer || app.entry(in: edited, name: Self.formerServerName) == nil
+            else { throw ConfigSyntaxError() }
+            return edited
+        }
+    }
+
+    private static let hookPath = ".claude/settings.json"
+
+    /// Has Claude Code run `SessionStartHook`, or not any more. Like the skill, only where its folder is and the file is
+    /// Renn's to edit.
+    private func updateHook(isConnected: Bool) throws {
+        guard Self.exists(homeURL.appending(path: ".claude")), let url = safeURL(homeURL.appending(path: Self.hookPath)) else { return }
+        let paths = [executablePath] + [URL(filePath: "/Applications"), homeURL.appending(path: "Applications")].map {
+            $0.appending(path: "Renn.app/Contents/MacOS/Renn").path(percentEncoded: false)
+        }
+        let commands = paths.map(Self.hookCommand)
+        try rewrite(url, of: .claudeCode, path: Self.hookPath, creates: isConnected) {
+            try JSONHookEditor.apply(isConnected ? commands[0] : nil, to: $0, event: "SessionStart", own: Set(commands))
+        }
+    }
+
+    private var hasHook: Bool {
+        safeURL(homeURL.appending(path: Self.hookPath)).flatMap { try? Self.read($0) }.map(JSONHookEditor.mentionsHook) ?? false
+    }
+
+    /// Run by a shell.
+    static func hookCommand(_ path: String) -> String {
+        "\"" + path.replacing(/[\\"$`]/) { "\\" + $0.output } + "\" " + SessionStartHook.arguments.joined(separator: " ")
+    }
+
+    /// Starts over if the file changes underneath the edit.
+    private func rewrite(_ url: URL, of app: AgentApp, path: String, creates: Bool, _ edit: (String) throws -> String) throws {
         for _ in 0..<3 {
             let original = try? Data(contentsOf: url)
-            if original == nil, Self.exists(url) { throw unreadable(app) }
-            if original == nil, change == .disconnect { return }
+            if original == nil, Self.exists(url) { throw unreadable(app, path) }
+            if original == nil, !creates { return }
             let edited: String
             do {
                 guard let text = String(data: original ?? Data(), encoding: .utf8) else { throw ConfigSyntaxError() }
-                let hasFormer = formerEntry(of: app, in: text) != nil
-                let foreign = try app.entry(in: text).flatMap { isOwn($0) ? nil : $0 }
-                // What Nit left can go even if someone else's server is called Renn, which stays.
-                if foreign != nil, change != .disconnect || !hasFormer { throw AgentConnectorError.conflict(app: app.name) }
-                let base = hasFormer ? try app.edit(text, .disconnect, name: Self.formerServerName) : text
-                edited = foreign == nil ? try app.edit(base, change) : base
-                guard try app.entry(in: edited) == (change == .disconnect ? foreign : server),
-                      try !hasFormer || app.entry(in: edited, name: Self.formerServerName) == nil
-                else { throw ConfigSyntaxError() }
+                edited = try edit(text)
             } catch is ConfigSyntaxError {
-                throw unreadable(app)
+                throw unreadable(app, path)
             }
             let data = Data(edited.utf8)
             if data == original { return }
@@ -278,8 +320,8 @@ public struct AgentConnector: Sendable {
         throw AgentConnectorError.busyConfig(app: app.name)
     }
 
-    private func unreadable(_ app: AgentApp) -> AgentConnectorError {
-        .unreadableConfig(app: app.name, path: "~/" + app.configPath)
+    private func unreadable(_ app: AgentApp, _ path: String? = nil) -> AgentConnectorError {
+        .unreadableConfig(app: app.name, path: "~/" + (path ?? app.configPath))
     }
 
     // MARK: Skill
@@ -437,7 +479,7 @@ struct ConfigSyntaxError: Error {}
 /// Edits one server in a JSON settings file as text. Accepts the comments and trailing commas some of these apps allow.
 enum JSONServerEditor {
     static func entry(in text: String, container: String, name: String) throws -> ServerEntry? {
-        guard let root = try parse(text),
+        guard let root = try JSONText.parse(text),
               let server = (root[container] as? [String: Any])?[name] else { return nil }
         let values = server as? [String: Any]
         return ServerEntry(
@@ -449,7 +491,7 @@ enum JSONServerEditor {
     }
 
     static func apply(_ change: ConfigChange, to text: String, container: String, name: String) throws -> String {
-        let before = try parse(text)
+        let before = try JSONText.parse(text)
         var document = JSONText(before == nil ? "{\n}\n" : text)
         let root = try document.object(at: document.start())
 
@@ -481,18 +523,10 @@ enum JSONServerEditor {
         }
 
         let result = document.text
-        guard try others(parse(result), container, name) == others(before, container, name) else {
+        guard try others(JSONText.parse(result), container, name) == others(before, container, name) else {
             throw ConfigSyntaxError()
         }
         return result
-    }
-
-    /// Nil when there is nothing in the file.
-    private static func parse(_ text: String) throws -> [String: Any]? {
-        guard text.contains(where: { !$0.isWhitespace }) else { return nil }
-        guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .json5Allowed) as? [String: Any]
-        else { throw ConfigSyntaxError() }
-        return root
     }
 
     /// Everything but the entry being edited, to prove the rest was left alone.
@@ -505,8 +539,100 @@ enum JSONServerEditor {
     }
 }
 
-/// JSON text whose object members can be added, replaced and removed in place.
+/// Edits one command in the `hooks` of Claude Code's settings as text, where each event has a list of
+/// `{"matcher": …, "hooks": [{"type": "command", "command": …}]}`.
+enum JSONHookEditor {
+    /// - Parameters:
+    ///   - command: What should run. Nil means nothing of Renn's.
+    ///   - own: Every command that counts as Renn's. All others stay exactly as they are.
+    static func apply(_ command: String?, to text: String, event: String, own: Set<String>) throws -> String {
+        // Nothing to remove, even from a file that can't be read.
+        if command == nil, !mentionsHook(text) { return text }
+        let before = try JSONText.parse(text)
+        let existing = try commands(in: before, event).filter(own.contains)
+        // Also keeps a matcher or timeout the user gave it.
+        if existing == [command].compactMap(\.self) { return text }
+        var document = JSONText(before == nil ? "{\n}\n" : text)
+        for _ in existing { try remove(own, event, from: &document) }
+        if let command { try add(command, event, to: &document) }
+
+        let result = document.text, after = try JSONText.parse(result)
+        guard try commands(in: after, event).filter(own.contains) == [command].compactMap(\.self),
+              others(after, event, own) == others(before, event, own)
+        else { throw ConfigSyntaxError() }
+        return result
+    }
+
+    static func mentionsHook(_ text: String) -> Bool { text.contains(SessionStartHook.arguments.joined(separator: " ")) }
+
+    private static func add(_ command: String, _ event: String, to document: inout JSONText) throws {
+        // Seconds. The default is ten minutes, and Claude Code waits for it.
+        let hook = JSONText.Value.object([("type", .string("command")), ("command", .string(command)), ("timeout", .number(5))])
+        let group = JSONText.Value.object([("hooks", .array([hook]))])
+        let root = try document.object(at: document.start())
+        guard let hooks = root["hooks"] else { return document.insert("hooks", .object([(event, .array([group]))]), into: root) }
+        let events = try document.object(at: hooks.value.lowerBound)
+        guard let groups = events[event] else { return document.insert(event, .array([group]), into: events) }
+        document.insert("", group, into: try document.array(at: groups.value.lowerBound))
+    }
+
+    /// The first one found, and whatever only existed for it.
+    private static func remove(_ own: Set<String>, _ event: String, from document: inout JSONText) throws {
+        let root = try document.object(at: document.start())
+        guard let hooks = root["hooks"] else { return }
+        let events = try document.object(at: hooks.value.lowerBound)
+        guard let list = events[event] else { return }
+        let groups = try document.array(at: list.value.lowerBound)
+        for group in groups.members {
+            guard let entries = try document.object(at: group.value.lowerBound)["hooks"] else { continue }
+            let commands = try document.array(at: entries.value.lowerBound)
+            guard let entry = try commands.members.first(where: {
+                try document.object(at: $0.value.lowerBound)["command"].flatMap { document.string($0.value) }.map(own.contains) ?? false
+            }) else { continue }
+            if commands.members.count > 1 { return try document.remove(entry.key, from: commands) }
+            if groups.members.count > 1 { return try document.remove(group.key, from: groups) }
+            if events.members.count > 1 { return try document.remove(event, from: events) }
+            return try document.remove("hooks", from: root)
+        }
+    }
+
+    private static func commands(in root: [String: Any]?, _ event: String) throws -> [String] {
+        guard let hooks = root?["hooks"] else { return [] }
+        guard let events = hooks as? [String: Any] else { throw ConfigSyntaxError() }
+        guard let list = events[event] else { return [] }
+        guard let groups = list as? [[String: Any]] else { throw ConfigSyntaxError() }
+        return try groups.flatMap { group in
+            guard let hooks = group["hooks"] else { return [String]() }
+            guard let hooks = hooks as? [[String: Any]] else { throw ConfigSyntaxError() }
+            return hooks.compactMap { $0["command"] as? String }
+        }
+    }
+
+    /// Everything but Renn's command and what only existed for it, to prove the rest was left alone.
+    private static func others(_ root: [String: Any]?, _ event: String, _ own: Set<String>) -> NSDictionary {
+        var root = root ?? [:]
+        guard var events = root["hooks"] as? [String: Any] else { return root as NSDictionary }
+        let groups = (events[event] as? [[String: Any]] ?? []).compactMap { group -> [String: Any]? in
+            let hooks = group["hooks"] as? [[String: Any]] ?? []
+            let rest = hooks.filter { !own.contains($0["command"] as? String ?? "") }
+            return rest.count == hooks.count ? group : rest.isEmpty ? nil : group.merging(["hooks": rest]) { $1 }
+        }
+        events[event] = groups.isEmpty ? nil : groups
+        root["hooks"] = events.isEmpty ? nil : events
+        return root as NSDictionary
+    }
+}
+
+/// JSON text whose object members and array elements can be added, replaced and removed in place.
 private struct JSONText {
+    /// Nil when there is nothing in the text.
+    static func parse(_ text: String) throws -> [String: Any]? {
+        guard text.contains(where: { !$0.isWhitespace }) else { return nil }
+        guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .json5Allowed) as? [String: Any]
+        else { throw ConfigSyntaxError() }
+        return root
+    }
+
     struct Member {
         let key: String
         let start: Int
@@ -526,6 +652,8 @@ private struct JSONText {
     indirect enum Value {
         case string(String)
         case strings([String])
+        case number(Int)
+        case array([Value])
         case object([(String, Value)])
 
         static func server(_ entry: ServerEntry) -> Value {
@@ -550,24 +678,39 @@ private struct JSONText {
 
     // MARK: Reading
 
+    /// Its elements, under their positions as keys.
+    func array(at open: Int) throws -> Object {
+        guard try byte(open) == UInt8(ascii: "[") else { throw ConfigSyntaxError() }
+        var members: [Member] = []
+        var index = try skipSpace(from: open + 1)
+        while try byte(index) != UInt8(ascii: "]") {
+            members.append(try member(String(members.count), start: index, valueStart: index, end: "]", next: &index))
+        }
+        return Object(open: open, close: index, members: members)
+    }
+
+    func string(_ range: Range<Int>) -> String? { try? JSONDecoder().decode(String.self, from: Data(bytes[range])) }
+
+    /// Moves on to the next one, or to the end.
+    private func member(_ key: String, start: Int, valueStart: Int, end: Unicode.Scalar, next index: inout Int) throws -> Member {
+        let valueEnd = try skipValue(from: valueStart)
+        let next = try skipSpace(from: valueEnd)
+        let hasComma = try byte(next) == UInt8(ascii: ",")
+        index = hasComma ? try skipSpace(from: next + 1) : next
+        guard try hasComma || byte(index) == UInt8(ascii: end) else { throw ConfigSyntaxError() }
+        return Member(key: key, start: start, value: valueStart..<valueEnd, comma: hasComma ? next : nil)
+    }
+
     func object(at open: Int) throws -> Object {
         guard try byte(open) == UInt8(ascii: "{") else { throw ConfigSyntaxError() }
         var members: [Member] = []
         var index = try skipSpace(from: open + 1)
         while try byte(index) != UInt8(ascii: "}") {
             let keyEnd = try skipString(from: index)
-            guard let key = try? JSONDecoder().decode(String.self, from: Data(bytes[index..<keyEnd])) else {
-                throw ConfigSyntaxError()
-            }
+            guard let key = string(index..<keyEnd) else { throw ConfigSyntaxError() }
             let colon = try skipSpace(from: keyEnd)
             guard try byte(colon) == UInt8(ascii: ":") else { throw ConfigSyntaxError() }
-            let valueStart = try skipSpace(from: colon + 1)
-            let valueEnd = try skipValue(from: valueStart)
-            let next = try skipSpace(from: valueEnd)
-            let hasComma = try byte(next) == UInt8(ascii: ",")
-            members.append(Member(key: key, start: index, value: valueStart..<valueEnd, comma: hasComma ? next : nil))
-            index = hasComma ? try skipSpace(from: next + 1) : next
-            guard try hasComma || byte(index) == UInt8(ascii: "}") else { throw ConfigSyntaxError() }
+            members.append(try member(key, start: index, valueStart: skipSpace(from: colon + 1), end: "}", next: &index))
         }
         return Object(open: open, close: index, members: members)
     }
@@ -635,7 +778,9 @@ private struct JSONText {
 
     // MARK: Writing
 
+    /// Without the key if `object` is an array.
     mutating func insert(_ key: String, _ value: Value, into object: Object) {
+        let key = bytes[object.open] == UInt8(ascii: "[") ? nil : key
         let base = indent(ofLineAt: object.open)
         if let last = object.members.last {
             let own = isOnOwnLine(last.start) ? indent(ofLineAt: last.start) : nil
@@ -697,20 +842,25 @@ private struct JSONText {
         return String(decoding: bytes[lineStart..<index].prefix { $0 == 0x20 || $0 == 0x09 }, as: UTF8.self)
     }
 
-    private func render(_ key: String, _ value: Value, indent: String, compact: Bool) -> String {
-        Self.quoted(key) + ": " + render(value, indent: indent, compact: compact)
+    private func render(_ key: String?, _ value: Value, indent: String, compact: Bool) -> String {
+        (key.map { Self.quoted($0) + ": " } ?? "") + render(value, indent: indent, compact: compact)
     }
 
     private func render(_ value: Value, indent: String, compact: Bool) -> String {
         switch value {
         case .string(let string): return Self.quoted(string)
         case .strings(let strings): return "[" + strings.map(Self.quoted).joined(separator: ", ") + "]"
-        case .object(let members):
-            let inner = indent + unit
-            let lines = members.map { render($0.0, $0.1, indent: inner, compact: compact) }
-            if compact { return "{" + lines.joined(separator: ", ") + "}" }
-            return "{\n" + lines.map { inner + $0 }.joined(separator: ",\n") + "\n" + indent + "}"
+        case .number(let number): return String(number)
+        case .array(let values): return render(values.map { (nil, $0) }, "[", "]", indent: indent, compact: compact)
+        case .object(let members): return render(members.map { ($0.0, $0.1) }, "{", "}", indent: indent, compact: compact)
         }
+    }
+
+    private func render(_ members: [(String?, Value)], _ open: String, _ close: String, indent: String, compact: Bool) -> String {
+        let inner = indent + unit
+        let lines = members.map { render($0.0, $0.1, indent: inner, compact: compact) }
+        if compact { return open + lines.joined(separator: ", ") + close }
+        return open + "\n" + lines.map { inner + $0 }.joined(separator: ",\n") + "\n" + indent + close
     }
 
     private static func quoted(_ string: String) -> String {

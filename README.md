@@ -127,6 +127,8 @@ Renn listens strictly on `127.0.0.1:47892` and only while a session is active. T
 
 Reads sessions with `renn_get_latest_session`, `renn_get_session` and `renn_list_sessions`, and memory with `renn_recall` and `renn_get_project_context`. `renn_save_note` saves a rule for a project and `renn_delete_note` removes it. Renn doesn't even need to be running.
 
+**Claude Code** also gets a project's saved rules by itself at the start of every session, through a `SessionStart` hook that connecting adds to `~/.claude/settings.json` and disconnecting removes. It goes by the names of the folder and its git remote, or the site in `package.json`'s `homepage`, so save a rule under one of those. Rules saved for `localhost` could belong to any project and are only found by asking. Other apps ask Renn when they need to.
+
 ```sh
 alias renn=/Applications/Renn.app/Contents/MacOS/Renn
 

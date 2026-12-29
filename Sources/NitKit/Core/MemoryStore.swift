@@ -168,6 +168,19 @@ final class MemoryStore: @unchecked Sendable {
         }
     }
 
+    /// The notes saved under any of these names, newest first. Takes up to three.
+    func rules(for projectKeys: [String]) throws -> [ProjectNote] {
+        try access { database in
+            try database.rows(
+                """
+                SELECT id, project_key, app_name, url, note, updated_at FROM project_notes
+                WHERE project_key IN (?1, ?2, ?3) ORDER BY updated_at DESC, row DESC
+                """,
+                (0..<3).map { .text($0 < projectKeys.count ? projectKeys[$0] : nil) }, Self.note
+            )
+        }
+    }
+
     /// The ID of this very note, if it is saved.
     func noteID(_ note: String, project: String) throws -> String? {
         try access { try Self.noteID(Self.cleaned(note), projectKey: MemoryPlace.projectKey(named: project), in: $0) }
