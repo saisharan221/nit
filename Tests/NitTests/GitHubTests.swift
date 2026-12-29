@@ -39,7 +39,7 @@ private final class FakeGitHub: @unchecked Sendable {
     ///   - head: The commit the branch for screenshots is at. Nil when there is no such branch.
     ///   - failing: How the calls start that always fail.
     ///   - conflicts: What moving the branch answers before it works.
-    init(_ issues: [Int: Issue] = [:], head: String? = nil, failing: String? = nil, conflicts: [Int] = [], branch: (String, [String]) = ("Nit: upload screenshots", ["nit"])) {
+    init(_ issues: [Int: Issue] = [:], head: String? = nil, failing: String? = nil, conflicts: [Int] = [], branch: (String, [String]) = ("Renn: upload screenshots", ["renn"])) {
         self.branch = branch
         (stored, self.head, self.failing, self.conflicts) = (issues, head, failing, conflicts)
         StubbedServer.answer(token) { request in
@@ -157,9 +157,9 @@ private final class Saved: @unchecked Sendable {
     @Sendable func record(_ event: LinearShipEvent) { lock.withLock { stored.record(event, in: .github) } }
 }
 
-private func tracked(_ key: String) -> String { "Old\n\n_Tracked by Nit · `\(key)`_" }
+private func tracked(_ key: String) -> String { "Old\n\n_Tracked by Renn · `\(key)`_" }
 private let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), jpeg = Data([0xFF, 0xD8, 0xFF])
-private func context(_ key: String) -> String { "Old context\n\n_Nit context · `\(key)`_" }
+private func context(_ key: String) -> String { "Old context\n\n_Renn context · `\(key)`_" }
 
 @Suite struct GitHubTests {
     private static let files = ["pins/1.png", "pins/1-crop.jpg", "pins/2.png", "pins/2-crop.jpg", "recording.mp4"]
@@ -181,7 +181,7 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         return session
     }
 
-    private func key(_ kind: String, _ pin: PinItem) -> String { "nit-\(kind)-s-\(pin.id.uuidString.lowercased())" }
+    private func key(_ kind: String, _ pin: PinItem) -> String { "renn-\(kind)-s-\(pin.id.uuidString.lowercased())" }
 
     /// As filed earlier, each highlight in the issue with this number.
     private func filed(_ numbers: [Int], grouped: Bool) -> QASession {
@@ -286,17 +286,17 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
                 "POST git/blobs", "POST git/blobs", "POST git/trees", "POST git/commits", "POST git/refs", "POST issues", "POST issues/1/comments",
             ])
             #expect(github.bodies(of: "POST git/commits")[0]["parents"] as? [String] == [])
-            #expect(github.bodies(of: "POST git/refs")[0]["ref"] as? String == "refs/heads/nit-assets")
+            #expect(github.bodies(of: "POST git/refs")[0]["ref"] as? String == "refs/heads/renn-assets")
             let tree = github.bodies(of: "POST git/trees")[0]
             #expect(tree["base_tree"] == nil)
-            #expect((tree["tree"] as? [[String: String]])?.map { $0["path"] } == ["nit/s/1.png", "nit/s/1-crop.jpg"])
+            #expect((tree["tree"] as? [[String: String]])?.map { $0["path"] } == ["renn/s/1.png", "renn/s/1-crop.jpg"])
             // Neither the recording nor what is unchecked.
             let blobs = github.bodies(of: "POST git/blobs").compactMap { Data(base64Encoded: $0["content"] as! String) }
             #expect(blobs == [png + Data("pins/1.png".utf8), jpeg + Data("pins/1-crop.jpg".utf8)])
             let commit = try #require(github.bodies(of: "POST git/refs")[0]["sha"] as? String)
-            let url = "https://github.com/acme/web/blob/\(commit)/nit/s/1.png?raw=true"
+            let url = "https://github.com/acme/web/blob/\(commit)/renn/s/1.png?raw=true"
             #expect(github[1].body.contains("![Annotated](\(url))"))
-            #expect(github[1].comments.values.joined().contains("blob/\(commit)/nit/s/1-crop.jpg?raw=true)"))
+            #expect(github[1].comments.values.joined().contains("blob/\(commit)/renn/s/1-crop.jpg?raw=true)"))
             #expect(saved.pins[0].githubAssetURLs?["pins/1.png"] == url && saved.pins[0].uploadedAssetURLs.isEmpty)
             #expect(!github.everything.contains("mp4") && !github.everything.contains("ecording"))
         }
@@ -311,9 +311,9 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
             #expect(github.bodies(of: "POST git/commits").count == conflicts.count + 1 && github.issueCount == 1)
             #expect(github.bodies(of: "POST git/commits").last?["parents"] as? [String] == [latest].compactMap(\.self))
             #expect(github.bodies(of: "POST git/trees").last?["base_tree"] as? String == latest.map { "tree-of-\($0)" })
-            if latest != nil { #expect(github.bodies(of: "PATCH git/refs/heads/nit-assets").last?["force"] as? Bool == false) }
+            if latest != nil { #expect(github.bodies(of: "PATCH git/refs/heads/renn-assets").last?["force"] as? Bool == false) }
             // Only ever that one branch, and the files themselves once.
-            #expect(github.calls.filter { $0.path.contains("ref") }.allSatisfy { $0.path.hasSuffix("/nit-assets") || $0.body["ref"] as? String == "refs/heads/nit-assets" })
+            #expect(github.calls.filter { $0.path.contains("ref") }.allSatisfy { $0.path.hasSuffix("/renn-assets") || $0.body["ref"] as? String == "refs/heads/renn-assets" })
             #expect(github.writes.count { $0 == "POST git/blobs" } == 4)
         }
     }
@@ -341,10 +341,10 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         let issue = github[1]
         #expect(issue.title == "Generated name" && github.bodies(of: "POST issues")[0]["labels"] as? [String] == ["bug"])
         #expect(issue.body.contains("The whole summary.") && issue.body.contains("Bravo is broken.") && !issue.body.contains("BravoError"))
-        #expect(issue.body.hasSuffix("\n\n_Tracked by Nit · `\(key("session", session.pins[0]))`_"))
+        #expect(issue.body.hasSuffix("\n\n_Tracked by Renn · `\(key("session", session.pins[0]))`_"))
         let comment = try #require(issue.comments.values.first)
         #expect(comment.hasPrefix("## Full Walkthrough & Technical Context") && comment.contains("Spoken story.") && comment.contains("BravoError"))
-        #expect(comment.hasSuffix("\n\n_Nit context · `\(key("session", session.pins[0]))`_"))
+        #expect(comment.hasSuffix("\n\n_Renn context · `\(key("session", session.pins[0]))`_"))
         #expect(!github.everything.contains(secret))
         #expect(saved.pins.allSatisfy { $0.githubIssueNumber == 1 && $0.githubIssueRepo == "acme/web" && $0.githubIncludesWalkthrough == true })
         #expect(saved.pins[0].githubIssueURL == "https://github.com/acme/web/issues/1")
@@ -373,7 +373,7 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         session.pins = []
         var saved = try await ship(session, to: github)
         #expect(saved.githubIssueNumber == 1 && saved.githubIncludesWalkthrough == true && saved.walkthroughIssueIdentifier == nil)
-        #expect(github[1].body.hasSuffix("`nit-walkthrough-s`_"))
+        #expect(github[1].body.hasSuffix("`renn-walkthrough-s`_"))
         saved.summary = "Newer summary."
         #expect(try await update(saved, in: github).map(\.identifier) == ["#1"] && github[1].body.contains("Newer summary."))
         session.transcriptSegments = []
@@ -423,6 +423,35 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         #expect(github.calls.isEmpty)
     }
 
+    /// Filed when Renn was called Nit: found by a retry, and updated in place with its key and its screenshots.
+    @Test func issuesFiledByNitStayOurs() async throws {
+        func former(_ text: String) -> String { text.replacing("Renn ", with: "Nit ") }
+        let sha = String(repeating: "a", count: 40), url = "https://github.com/acme/web/blob/\(sha)/nit/s/1.png?raw=true"
+        var session = filed([1], grouped: false)
+        let key = key("pin", session.pins[0]).replacing("renn-", with: "nit-")
+        session.pins[0].githubSubmissionKey = key
+        session.pins[0].githubAssetURLs = ["pins/1.png": url]
+        let github = FakeGitHub([1: .init(body: former(tracked(key)), comments: [9: former(context(key))])])
+        _ = try await update(session, in: github)
+        #expect(github.writes == ["PATCH issues/1", "PATCH issues/comments/9"])
+        #expect(github[1].body.contains(url) && github[1].body.hasSuffix("_Tracked by Renn · `\(key)`_"))
+        _ = try await update(session, in: github)
+        #expect(github.writes.count == 4)
+
+        var unsaved = self.session()
+        unsaved.pins.removeLast()
+        unsaved.pins[0].githubSubmissionKey = key
+        let retried = FakeGitHub([4: .init(body: former(tracked(key)), comments: [9: former(context(key))])])
+        #expect(try await ship(unsaved, to: retried).pins.map(\.githubIssueNumber) == [4] && retried.writes.isEmpty)
+
+        var walkthrough = self.session()
+        walkthrough.pins = []
+        (walkthrough.githubIssueNumber, walkthrough.githubIssueRepo) = (1, "acme/web")
+        let whole = FakeGitHub([1: .init(body: former(tracked("nit-walkthrough-s")))])
+        #expect(try await update(walkthrough, in: whole).map(\.identifier) == ["#1"])
+        #expect(whole[1].body.hasSuffix("_Tracked by Renn · `nit-walkthrough-s`_"))
+    }
+
     @Test func aLongTextIsCutButKeepsItsMarker() {
         let body = GitHubClient.body(String(repeating: "Line 🙂\n", count: 20_000), "_marker_")
         #expect(body.utf16.count < 65_536 && body.hasSuffix("Line 🙂\n\n_The rest was too long for GitHub._\n\n_marker_"))
@@ -434,7 +463,7 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         let session = filed([1, 2], grouped: false)
         let keys = session.pins.map { key("pin", $0) }
         let foreign = [
-            21: "Theirs", 22: context(keys[1]), 23: "> _Nit context · `\(keys[0])`_\n\nThanks!", 24: context(keys[0]) + "\n\nThanks!",
+            21: "Theirs", 22: context(keys[1]), 23: "> _Renn context · `\(keys[0])`_\n\nThanks!", 24: context(keys[0]) + "\n\nThanks!",
         ]
         let github = FakeGitHub([
             1: .init(body: tracked(keys[0]).replacing("\n", with: "\r\n"), comments: foreign.merging([20: context(keys[0])]) { $1 }),
@@ -444,7 +473,7 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         #expect(github.writes == ["PATCH issues/1", "PATCH issues/comments/20", "PATCH issues/2", "POST issues/2/comments"])
         #expect(github[1].title == "Alpha" && github[1].comments[20]?.contains("AlphaError") == true)
         for (id, body) in foreign { #expect(github[1].comments[id] == body) }
-        #expect(!github[1].body.contains("Bravo") && github[1].body.hasSuffix("_Tracked by Nit · `\(keys[0])`_"))
+        #expect(!github[1].body.contains("Bravo") && github[1].body.hasSuffix("_Tracked by Renn · `\(keys[0])`_"))
     }
 
     @Test(arguments: ["Theirs", "marker of another", "quoted", "another after it", "text after it"])
@@ -453,14 +482,14 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         let key = key("session", session.pins[0])
         let body = switch what {
         case "marker of another": tracked(key + "b")
-        case "quoted": "> _Tracked by Nit · `\(key)`_"
-        case "another after it": tracked(key) + "\n\n" + tracked("nit-session-other-a")
+        case "quoted": "> _Tracked by Renn · `\(key)`_"
+        case "another after it": tracked(key) + "\n\n" + tracked("renn-session-other-a")
         case "text after it": tracked(key) + "\n\nCopied from the other one."
         default: what
         }
         let github = FakeGitHub([1: .init(body: body)])
         let error = await #expect(throws: NitError.self) { _ = try await update(session, in: github) }
-        #expect(error?.errorDescription?.contains("#1 doesn’t end with this session’s Nit marker") == true)
+        #expect(error?.errorDescription?.contains("#1 doesn’t end with this session’s Renn marker") == true)
         #expect(github.writes.isEmpty)
     }
 
@@ -526,7 +555,7 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         }
         // Not known which one it is: a second one, or the only one is someone else's.
         for unclear in [github([5: context(key), 6: context(key)]), github([6: context(key)], strangers: [6])] {
-            await #expect(throws: NitError.linearCommentsOutdated(["#1"], updated: ["#1"], reason: "It isn’t clear which comment is Nit’s, so all were left unchanged.")) {
+            await #expect(throws: NitError.linearCommentsOutdated(["#1"], updated: ["#1"], reason: "It isn’t clear which comment is Renn’s, so all were left unchanged.")) {
                 _ = try await update(session, in: unclear)
             }
             #expect(unclear.writes == ["PATCH issues/1"])
@@ -556,7 +585,7 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
         session.pins[0].githubSubmissionKey = key
         let copies = FakeGitHub([4: .init(body: tracked(key)), 5: .init(body: tracked(key))])
         let error = await #expect(throws: NitError.self) { try await ship(session, to: copies) }
-        #expect(error?.errorDescription?.contains("#4, #5 end with the same Nit marker") == true && copies.writes.isEmpty)
+        #expect(error?.errorDescription?.contains("#4, #5 end with the same Renn marker") == true && copies.writes.isEmpty)
         let quoted = FakeGitHub([4: .init(body: tracked(key) + "\n\nMore of my own.")])
         #expect(try await ship(session, to: quoted).pins.map(\.githubIssueNumber) == [5, 6])
     }
@@ -579,22 +608,22 @@ private func context(_ key: String) -> String { "Old context\n\n_Nit context · 
     }
 
     /// M6
-    @Test(arguments: [("Release", ["nit"]), ("Nit: upload screenshots", ["nit", "src"]), ("Nit: upload screenshots", ["nit.txt"])])
+    @Test(arguments: [("Release", ["renn"]), ("Renn: upload screenshots", ["renn", "src"]), ("Renn: upload screenshots", ["renn.txt"])])
     func aBranchNitDidNotMakeIsLeftAlone(message: String, entries: [String]) async throws {
         try await withFiles { directory in
             let github = FakeGitHub(head: "abc", branch: (message, entries))
             let error = await #expect(throws: NitError.self) { try await ship(session(), to: github, in: directory) }
-            #expect(error?.errorDescription?.contains("nit-assets branch that Nit didn’t make") == true && github.writes.isEmpty)
+            #expect(error?.errorDescription?.contains("renn-assets branch that Renn didn’t make") == true && github.writes.isEmpty)
         }
     }
 
     /// M7
     @Test func onlyTheExactAddressOfAScreenshotIsReused() async throws {
         let sha = String(repeating: "a", count: 40), start = "https://github.com/acme/web/blob/"
-        let good = "\(start)\(sha)/nit/s/1.png?raw=true"
+        let good = "\(start)\(sha)/renn/s/1.png?raw=true"
         let bad = [
             good.replacing("/s/", with: "/other/"), good.replacing("1.png", with: "2.png"), good.replacing(sha, with: "main"), good + "&x",
-            good.replacing("acme/web", with: "acme/webs"), "\(start)\(sha)/x/nit/s/1.png?raw=true",
+            good.replacing("acme/web", with: "acme/webs"), "\(start)\(sha)/x/renn/s/1.png?raw=true",
         ]
         for url in [good] + bad {
             var session = filed([1], grouped: false)
@@ -820,7 +849,7 @@ private struct Rewriter: TicketPolishing {
         github.hold()
         let shipping = model.ship(to: .github)
         await waitUntil { !github.calls.isEmpty }
-        #expect(github.calls.map(\.name) == ["GET git/ref/heads/nit-assets"])
+        #expect(github.calls.map(\.name) == ["GET git/ref/heads/renn-assets"])
         #expect(await controller.review.finishEditing())
         controller.review.model = nil
         return shipping

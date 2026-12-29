@@ -280,7 +280,7 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
     public var githubIssueRepo: String?
     public var githubIncludesWalkthrough: Bool?
     var githubSubmissionKey: String?
-    /// The context comment Nit wrote, the only one an update may change.
+    /// The context comment Renn wrote, the only one an update may change.
     var githubCommentID: Int?
     var githubAssetURLs: [String: String]?
     public var isSelectedForExport: Bool
@@ -1052,12 +1052,12 @@ public struct NitSettings: Codable, Equatable, Sendable {
     /// The user removed the local model, so dictation must not download it again on its own.
     public var whisperModelRemoved = false
     public var hotKeys = HotKeyBindings()
-    /// Listen on this Mac only, and only during a session, for errors sent by `web/nit-bridge.js`.
+    /// Listen on this Mac only, and only during a session, for errors sent by `web/renn-bridge.js`.
     public var webBridgeEnabled = true
     public var webBridgePort: UInt16 = 47892
     /// The user finished the welcome guide.
     public var hasCompletedOnboarding = false
-    /// `AgentApp` raw values the user disconnected. Nit never connects these again on its own.
+    /// `AgentApp` raw values the user disconnected. Renn never connects these again on its own.
     public var disconnectedAgentApps: Set<String> = []
 
     public init() {}
@@ -1233,7 +1233,7 @@ public enum HotKeyAction: Sendable, CaseIterable {
     public var label: String {
         switch self {
         case .toggleSession: "Start or end session"
-        case .pinIssue: "Pin issue"
+        case .pinIssue: "Add pin"
         case .endSession: "End and review"
         case .toggleVoice: "Toggle voice"
         }
@@ -1266,7 +1266,7 @@ public enum WritingProvider: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Local Whisper models, run on the Neural Engine. Downloaded once into `~/.nit/models`.
+/// Local Whisper models, run on the Neural Engine. Downloaded once into `~/.renn/models`.
 public enum WhisperModelVariant: String, Codable, CaseIterable, Sendable {
     case accurate = "openai_whisper-small.en_217MB"
     case fast = "openai_whisper-base.en"

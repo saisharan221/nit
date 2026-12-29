@@ -230,7 +230,7 @@ struct CloudTicketSynthesizer: Sendable {
     private func key() throws -> String {
         switch readKey(api) {
         case .found(let key): return key
-        case .denied: throw NitError.writingFailed("Nit couldn’t read your saved \(api.name) API key. Save it again in Settings.")
+        case .denied: throw NitError.writingFailed("Renn couldn’t read your saved \(api.name) API key. Save it again in Settings.")
         case .missing: throw NitError.writingFailed("\(api.name) needs an API key. Add it in Settings.")
         }
     }

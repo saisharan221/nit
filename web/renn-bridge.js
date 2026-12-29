@@ -1,17 +1,17 @@
 /**
- * Nit Web Bridge: adds console errors, failed fetches and React component names to your Nit pins.
+ * Renn Web Bridge: adds console errors, failed fetches and React component names to your Renn pins.
  *
- * Load it before your app, as a <script> or with `import './nit-bridge.js'` from client code.
+ * Load it before your app, as a <script> or with `import './renn-bridge.js'` from client code.
  *   - On localhost it is always on.
- *   - Anywhere else it does nothing until you open the site once with ?nit=1 (?nit=0 turns it off), so your
+ *   - Anywhere else it does nothing until you open the site once with ?renn=1 (?renn=0 turns it off), so your
  *     visitors never see Chrome's permission prompt for reaching this device. Allow it when Chrome asks you.
  *
- * It sends only to the Nit app on this computer, which listens only during a session. It never reads request
+ * It sends only to the Renn app on this computer, which listens only during a session. It never reads request
  * headers, cookies, request or response bodies, or anything typed into a field.
  */
 (() => {
-  if (typeof window === 'undefined' || window.__nitBridge || !isEnabled()) return;
-  window.__nitBridge = true;
+  if (typeof window === 'undefined' || window.__rennBridge || !isEnabled()) return;
+  window.__rennBridge = true;
 
   const ENDPOINT = 'http://127.0.0.1:47892/event';
   const nativeFetch = window.fetch;
@@ -20,13 +20,13 @@
   function isEnabled() {
     if (/^(localhost|127\.0\.0\.1|\[::1\]|.+\.localhost)$/.test(location.hostname)) return true;
     try {
-      const choice = new URLSearchParams(location.search).get('nit');
-      if (choice) localStorage.setItem('nit', choice);
-      return localStorage.getItem('nit') === '1';
+      const choice = new URLSearchParams(location.search).get('renn');
+      if (choice) localStorage.setItem('renn', choice);
+      return localStorage.getItem('renn') === '1';
     } catch { return false; }
   }
 
-  // Browsers log every refused connection, so while Nit isn't recording this tries rarely instead of every time.
+  // Browsers log every refused connection, so while Renn isn't recording this tries rarely instead of every time.
   function send(event) {
     if (Date.now() < retryAt) return;
     queue = [...queue.slice(-19), { ...event, url: location.origin + location.pathname }];
@@ -53,7 +53,7 @@
     }
   }
 
-  // Cut between words, so half a secret never gets past Nit's redaction.
+  // Cut between words, so half a secret never gets past Renn's redaction.
   const clip = (text, max) => text.length > max ? text.slice(0, max).replace(/[^\s,;&]*$/, '') + '…' : text;
 
   // Objects are never serialized: that would run the page's own getters and toJSON.

@@ -995,7 +995,7 @@ extension LiveSessionTests {
         #expect(times == [0, 0.4, 2])
     }
 
-    /// C2: delivered before Nit could know that a password field had the keyboard.
+    /// C2: delivered before Renn could know that a password field had the keyboard.
     @Test func aFrameWaitsUntilSecureInputWouldHaveBeenNoticed() async throws {
         let times = try await framesWritten(
             secureInput: Burst(on: 1.01...1.4), [(0, 0.01), (0.5, 0.51), (1, 1.005), (2, 2.01)], finishedAt: 2.5

@@ -172,7 +172,7 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
     @Test func findsTheAppBehindNitAndSystemDialogs() {
         let own = ProcessInfo.processInfo.processIdentifier
         let bundleIDs: [pid_t: String] = [
-            own: "com.videntic.nit", -2: "com.apple.SecurityAgent", -3: "com.example.menubar",
+            own: "com.videntic.renn", -2: "com.apple.SecurityAgent", -3: "com.example.menubar",
             -4: "com.example.overlay", -5: "com.mirror-browser", -6: "com.apple.finder",
         ]
         func resolve(_ pid: pid_t) -> EventTracker.TrackedApp? {
@@ -187,7 +187,7 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         #expect(EventTracker.topVisibleApp(in: covering, resolve: resolve) == nil)
     }
 
-    /// The session was started from the menubar popover, so Nit is the active app.
+    /// The session was started from the menubar popover, so Renn is the active app.
     @Test func aPinRightAfterStartingFromTheMenubarKnowsItsApp() async {
         let browser = EventTracker.TrackedApp(pid: -5, name: "Strawberry", bundleID: "com.mirror-browser")
         let editor = EventTracker.TrackedApp(pid: -6, name: "Editor", bundleID: "com.example.editor")
@@ -200,7 +200,7 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         var context = await tracker.currentContext()
         #expect(context.appName == "Strawberry" && context.url == "https://app.test/chat")
 
-        // From the start on it is the app under test, whatever comes to the front while Nit is active.
+        // From the start on it is the app under test, whatever comes to the front while Renn is active.
         tracker.start()
         visible = editor
         context = await tracker.currentContext()
@@ -220,7 +220,7 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         init(visible: EventTracker.TrackedApp?) { self.visible = visible }
     }
 
-    /// L2: the app under test quit, or its last window was closed, while Nit was in front.
+    /// L2: the app under test quit, or its last window was closed, while Renn was in front.
     @Test func anAppThatIsGoneIsNoLongerNamed() async {
         let gone = EventTracker.TrackedApp(pid: -5, name: "Gone", bundleID: "com.example.gone")
         let editor = EventTracker.TrackedApp(pid: -6, name: "Editor", bundleID: "com.example.editor")

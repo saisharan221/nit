@@ -202,7 +202,7 @@ private final class Log {
             #expect(text(at: bundle).contains("Alice"))
 
             let cli = try #require(await store.latestMarkdown())
-            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nit_get_latest_session","arguments":{"includeImages":false}}}"#
+            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"renn_get_latest_session","arguments":{"includeImages":false}}}"#
             let mcp = try mcpText(try #require(await MCPServer.handleRequestLine(request, store: store)))
             #expect(cli == mcp)
             #expect(!cli.contains("Alice"))

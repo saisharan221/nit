@@ -15,7 +15,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     ) {
         if window == nil {
             let size = OnboardingView.size
-            let window = EditableWindow.onCanvas(title: "Welcome to Nit", size: size, minSize: size, styleMask: [])
+            let window = EditableWindow.onCanvas(title: "Welcome to Renn", size: size, minSize: size, styleMask: [])
             window.standardWindowButton(.miniaturizeButton)?.isHidden = true
             window.standardWindowButton(.zoomButton)?.isHidden = true
             window.isMovableByWindowBackground = true
@@ -120,7 +120,7 @@ struct OnboardingView: View {
             if let next = OnboardingStep(rawValue: step.rawValue + 1) {
                 button("Continue", .strong) { go(to: next) }.keyboardShortcut(.defaultAction)
             } else {
-                button("Start Using Nit", .strong, action: onFinish).keyboardShortcut(.defaultAction)
+                button("Start Using Renn", .strong, action: onFinish).keyboardShortcut(.defaultAction)
             }
         }
         // The label of Back, not its invisible box, lines up with the content.
@@ -176,7 +176,7 @@ private struct HowItWorksStep: View {
                     .interpolation(.high)
                     .frame(width: 56, height: 56)
                     .accessibilityHidden(true)
-                Text("Think out loud. Sketch what’s off.\nHand it to your AI.")
+                Text("Show it. Say it.\nHand it to your AI.")
                     .font(.system(size: 22, weight: .semibold))
                     .tracking(-0.3)
                     .accessibilityAddTraits(.isHeader)
@@ -187,7 +187,7 @@ private struct HowItWorksStep: View {
             FrozenScreenPreview()
 
             HStack(alignment: .top, spacing: 20) {
-                beat(shortcuts.toggleSession, "Start", "Voice and video record on their own. Use your app and talk.")
+                beat(shortcuts.toggleSession, "Start", "Voice and video record on their own. Use any app and talk.")
                 beat(shortcuts.pinIssue, "Sketch & Point", "The screen freezes. Circle, box or arrow, then press ↵ to go on.")
                 beat(shortcuts.endSession, "End & Share", "Review it, copy the brief, ship to Linear, or let your AI read it.")
             }
@@ -310,7 +310,7 @@ private struct PermissionsStep: View {
             VStack(spacing: 0) {
                 row(
                     "Screen Recording", "Required", symbol: "rectangle.dashed.badge.record",
-                    detail: "Captures highlights and session video. macOS may ask you to reopen Nit.",
+                    detail: "Captures highlights and session video. macOS may ask you to reopen Renn.",
                     status: permissions.screenRecording, prominence: .strong, grant: permissions.requestScreenRecording
                 )
                 RowDivider()
@@ -327,7 +327,7 @@ private struct PermissionsStep: View {
                 )
             }
             .modifier(CardChrome())
-            Text("If Nit isn’t listed in System Settings, click + and pick Nit from Applications.")
+            Text("If Renn isn’t listed in System Settings, click + and pick Renn from Applications.")
                 .font(.system(size: 11))
                 .foregroundStyle(NitTheme.inkSecondary)
                 .padding(.top, 14)
@@ -391,7 +391,7 @@ private struct SuccessMark: View {
 
 // MARK: - AI apps
 
-/// Nit connects what is here on its own at launch, so this shows the result rather than a list of chores.
+/// Renn connects what is here on its own at launch, so this shows the result rather than a list of chores.
 private struct AIAppsStep: View {
     @ObservedObject var connections: AgentConnections
 
@@ -441,11 +441,11 @@ private struct AIAppsStep: View {
         if let message = connections.errorMessage {
             InlineError(message: message)
         } else if connections.needsClaudeRestart {
-            Note("Restart Claude Desktop once, then ask: “Grab my latest Nit session.”")
+            Note("Restart Claude Desktop once, then ask: “Grab my latest Renn session.”")
         } else if connections.connectedCount > 0 {
-            Note("Just ask: “Grab my latest Nit session.” Change this anytime in Settings.")
+            Note("Just ask: “Grab my latest Renn session.” Change this anytime in Settings.")
         } else if apps.isEmpty, !connections.isBusy {
-            Note("Install one, and Nit connects to it the next time Nit opens.")
+            Note("Install one, and Renn connects to it the next time Renn opens.")
         }
     }
 }

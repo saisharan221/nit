@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "Nit",
+    name: "Renn",
     platforms: [.macOS(.v14)],
     dependencies: [
         // Local Whisper on the Neural Engine. 0.x minors change API, so take patches only.
@@ -14,7 +14,7 @@ let package = Package(
             dependencies: [.product(name: "WhisperKit", package: "WhisperKit")],
             path: "Sources/NitKit"
         ),
-        .executableTarget(name: "Nit", dependencies: ["NitKit"], path: "Sources/Nit"),
+        .executableTarget(name: "Renn", dependencies: ["NitKit"], path: "Sources/Renn"),
         .testTarget(name: "NitTests", dependencies: ["NitKit"], path: "Tests/NitTests"),
     ]
 )

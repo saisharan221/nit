@@ -18,7 +18,7 @@ on:
         type: boolean
         default: false
       dry_run:
-        description: Build, sign, and notarize without publishing to saisharan221/nit-releases
+        description: Build, sign, and notarize without publishing to saisharan221/renn-releases
         type: boolean
         default: false
 
@@ -95,7 +95,7 @@ jobs:
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
         run: |
           umask 077
-          KEYCHAIN="$RUNNER_TEMP/nit-signing.keychain-db"
+          KEYCHAIN="$RUNNER_TEMP/renn-signing.keychain-db"
           security list-keychains -d user | sed -E 's/^ *"(.*)"$/\1/' > "$RUNNER_TEMP/keychain-search-list.txt"
 
           printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
@@ -137,7 +137,7 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
-          export CODESIGN_KEYCHAIN="$RUNNER_TEMP/nit-signing.keychain-db"
+          export CODESIGN_KEYCHAIN="$RUNNER_TEMP/renn-signing.keychain-db"
           export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
           ./scripts/notarize-dmg.sh
 
@@ -145,8 +145,8 @@ jobs:
         if: always()
         run: |
           rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8"
-          if [[ -f "$RUNNER_TEMP/nit-signing.keychain-db" ]]; then
-              security delete-keychain "$RUNNER_TEMP/nit-signing.keychain-db" || rm -f "$RUNNER_TEMP/nit-signing.keychain-db"
+          if [[ -f "$RUNNER_TEMP/renn-signing.keychain-db" ]]; then
+              security delete-keychain "$RUNNER_TEMP/renn-signing.keychain-db" || rm -f "$RUNNER_TEMP/renn-signing.keychain-db"
           fi
           if [[ -s "$RUNNER_TEMP/keychain-search-list.txt" ]]; then
               KEYCHAINS=()
@@ -159,15 +159,15 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Nit-${{ env.VERSION }}
+          name: Renn-${{ env.VERSION }}
           path: |
-            dist/Nit-${{ env.VERSION }}.dmg
-            dist/Nit.dmg
+            dist/Renn-${{ env.VERSION }}.dmg
+            dist/Renn.dmg
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish to saisharan221/nit-releases
+      - name: Publish to saisharan221/renn-releases
         if: env.DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
@@ -178,7 +178,7 @@ jobs:
           {
               echo "Signed and notarized by Apple. Requires **macOS 14 or later on Apple silicon**."
               echo
-              echo "Open \`Nit.dmg\` and drag Nit to Applications."
+              echo "Open \`Renn.dmg\` and drag Renn to Applications."
               echo
               echo "**SHA-256 checksums**"
               echo
@@ -187,8 +187,8 @@ jobs:
               echo '```'
           } > "$NOTES"
 
-          RELEASE=(gh release create "v$VERSION" --repo saisharan221/nit-releases --title "Nit $VERSION" --notes-file "$NOTES")
+          RELEASE=(gh release create "v$VERSION" --repo saisharan221/renn-releases --title "Renn $VERSION" --notes-file "$NOTES")
           if [[ "$DRAFT" == "true" ]]; then RELEASE+=(--draft); fi
           # A pushed tag can't tick the box, and a beta must never take over the permanent download link.
           if [[ "$PRERELEASE" == "true" || "$VERSION" == *-* ]]; then RELEASE+=(--prerelease); fi
-          "${RELEASE[@]}" "dist/Nit-$VERSION.dmg" dist/Nit.dmg dist/SHA256SUMS.txt
+          "${RELEASE[@]}" "dist/Renn-$VERSION.dmg" dist/Renn.dmg dist/SHA256SUMS.txt

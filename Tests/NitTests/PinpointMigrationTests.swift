@@ -2,17 +2,17 @@ import Foundation
 import Testing
 @testable import NitKit
 
-/// Every folder here is a temporary one. No test may touch the real `~/.pinpoint` or `~/.nit`.
+/// Every folder here is a temporary one. No test may touch the real `~/.pinpoint`, `~/.nit` or `~/.renn`.
 @Suite struct PinpointMigrationTests {
     private let files = FileManager.default
 
-    /// What Pinpoint left behind, and where Nit will keep its own, which doesn't exist yet.
+    /// What Pinpoint left behind, and where Renn will keep its own, which doesn't exist yet.
     private func withHome(_ body: (_ old: URL, _ new: URL) throws -> Void) throws {
         let home = files.temporaryDirectory.appending(path: "nit-migration-\(UUID().uuidString)")
         defer { try? files.removeItem(at: home) }
         let old = home.appending(path: ".pinpoint")
         try files.createDirectory(at: old, withIntermediateDirectories: true)
-        try body(old, home.appending(path: ".nit"))
+        try body(old, home.appending(path: ".renn"))
     }
 
     private func write(_ text: String, to url: URL) throws {
@@ -65,7 +65,7 @@ import Testing
         }
     }
 
-    /// A key deleted in Nit isn't brought back by the next launch.
+    /// A key deleted in Renn isn't brought back by the next launch.
     @Test func runsOnlyOnce() throws {
         try withHome { old, new in
             try CredentialsStore(baseURL: old).update { $0["a"] = "old" }
@@ -86,7 +86,7 @@ import Testing
         }
     }
 
-    /// A planted link must not make Nit copy a file from elsewhere.
+    /// A planted link must not make Renn copy a file from elsewhere.
     @Test func neverFollowsALinkInPlaceOfTheKeys() throws {
         try withHome { old, new in
             let elsewhere = old.appending(path: "elsewhere.json")
@@ -205,7 +205,7 @@ import Testing
         try withDefaults { old, new in
             try save(pinpoint(), in: old)
             PinpointMigration.migrateSettings(from: old, to: new)
-            #expect(new.bool(forKey: "nit.migratedPinpointSettings"))
+            #expect(new.bool(forKey: "renn.migratedPinpointSettings"))
             try SettingsStore(defaults: new).save(NitSettings())
             PinpointMigration.migrateSettings(from: old, to: new)
             #expect(SettingsStore(defaults: new).load() == NitSettings())
@@ -217,7 +217,7 @@ import Testing
             PinpointMigration.migrateSettings(from: old, to: new)
             old.set(["linearTeamKey": 1], forKey: "pinpoint.settings")
             PinpointMigration.migrateSettings(from: old, to: new)
-            #expect(new.dictionary(forKey: "nit.settings") == nil && !new.bool(forKey: "nit.migratedPinpointSettings"))
+            #expect(new.dictionary(forKey: "renn.settings") == nil && !new.bool(forKey: "renn.migratedPinpointSettings"))
         }
     }
 
@@ -248,12 +248,12 @@ import Testing
             try save(pinpoint(), in: old)
             let damaged: Any = isDictionary
                 ? ["sendScreenshotsToCloudLLM": false, "keepsWritingOnDevice": true, "webBridgePort": "x"] as [String: Any] : "damaged"
-            new.set(damaged, forKey: "nit.settings")
+            new.set(damaged, forKey: "renn.settings")
             let store = SettingsStore(defaults: new)
             #expect(store.stored == .unreadable)
             PinpointMigration.migrateSettings(from: old, to: new)
-            #expect(new.object(forKey: "nit.settings") as? NSObject == damaged as? NSObject)
-            #expect(!new.bool(forKey: "nit.migratedPinpointSettings"))
+            #expect(new.object(forKey: "renn.settings") as? NSObject == damaged as? NSObject)
+            #expect(!new.bool(forKey: "renn.migratedPinpointSettings"))
 
             // Finishing the guide saves over it. The next launch must not take that for the user's choices.
             var recovered = store.load()
@@ -261,7 +261,7 @@ import Testing
             recovered.hasCompletedOnboarding = true
             try store.save(recovered)
             PinpointMigration.migrateSettings(from: old, to: new)
-            #expect(store.load() == recovered && !new.bool(forKey: "nit.migratedPinpointSettings"))
+            #expect(store.load() == recovered && !new.bool(forKey: "renn.migratedPinpointSettings"))
         }
     }
 
@@ -276,9 +276,9 @@ import Testing
             chosen.keepsWritingOnDevice = true
             chosen.disconnectedAgentApps = ["cursor"]
             try store.save(chosen)
-            var raw = try #require(new.dictionary(forKey: "nit.settings"))
+            var raw = try #require(new.dictionary(forKey: "renn.settings"))
             raw["linearTeamKey"] = 123
-            new.set(raw, forKey: "nit.settings")
+            new.set(raw, forKey: "renn.settings")
             #expect(store.stored == .unreadable)
 
             var settings = store.load()
@@ -304,7 +304,7 @@ import Testing
             new.set([
                 "linearTeamKey": 123, "sendScreenshotsToCloudLLM": true, "keepsWritingOnDevice": "x",
                 "transcriptionProvider": "openai", "disconnectedAgentApps": ["cursor", 1],
-            ] as [String: Any], forKey: "nit.settings")
+            ] as [String: Any], forKey: "renn.settings")
             let settings = SettingsStore(defaults: new).load()
             #expect(settings.sendScreenshotsToCloudLLM && settings.keepsWritingOnDevice && settings.keepsTranscriptionLocal)
             #expect(settings.transcriptionProvider == .local && settings.disconnectedAgentApps == ["cursor"])

@@ -14,7 +14,7 @@ public enum MarkdownExporter {
         let duration = formatDuration(session.durationSeconds) + (session.endedAt == nil ? " (still recording)" : "")
         let video = tellsStory ? recording(of: session, in: sessionDirectory) : nil
         let header = [
-            "# Nit QA Session `\(session.id)`",
+            "# Renn Session `\(session.id)`",
             "",
             session.exportedTitle.map { "- **Title:** \($0)" },
             "- **Started:** \(format(session.startedAt, "yyyy-MM-dd HH:mm:ss xxx"))",

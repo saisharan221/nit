@@ -264,7 +264,7 @@ final class OverlayPanel: NSPanel {
         isMovable = false
         isReleasedWhenClosed = false
         appearance = NSAppearance(named: .darkAqua)
-        setAccessibilityLabel("Pin an issue")
+        setAccessibilityLabel("Add a pin")
     }
 
     func show(_ host: NSView) {

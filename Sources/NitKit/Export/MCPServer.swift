@@ -35,7 +35,7 @@ public enum MCPServer {
             case "--list":
                 try printLine(try await sessionListJSON(limit: 10, store: store))
             default:
-                guard arguments.indices.contains(index + 1) else { return fail("Usage: Nit --show <session-id>") }
+                guard arguments.indices.contains(index + 1) else { return fail("Usage: Renn --show <session-id>") }
                 let session = try await store.loadSession(id: arguments[index + 1])
                 try printLine(MarkdownExporter.renderSession(
                     session,
@@ -226,7 +226,7 @@ public enum MCPServer {
             return [
                 "protocolVersion": supportedProtocols.contains(requested) ? requested : supportedProtocols[0],
                 "capabilities": ["tools": [String: Any]()],
-                "serverInfo": ["name": "nit", "version": version],
+                "serverInfo": ["name": "renn", "version": version],
             ]
         case "ping":
             return [:]
@@ -259,22 +259,22 @@ public enum MCPServer {
         ]
         return [
             tool(
-                "nit_list_sessions",
-                "List recent Nit QA sessions, newest first, with their IDs, titles, times, highlight titles, first "
+                "renn_list_sessions",
+                "List recent Renn sessions, what the user showed and said in any Mac app, newest first, with their IDs, titles, times, highlight titles, first "
                     + "spoken words and whether everything said is transcribed.",
                 ["limit": ["type": "integer", "minimum": 1, "maximum": 50, "default": 10]]
             ),
             tool(
-                "nit_get_latest_session",
-                "Get the most recently finished QA session: the spoken walkthrough as a timeline, the screen "
+                "renn_get_latest_session",
+                "Get the most recently finished session: the spoken walkthrough as a timeline, the screen "
                     + "recording's path, and every selected highlight with its notes, repro steps and annotated screenshot.",
                 ["includeImages": includeImages]
             ),
             tool(
-                "nit_get_session",
-                "Get one QA session by ID, in the same format as nit_get_latest_session.",
+                "renn_get_session",
+                "Get one session by ID, in the same format as renn_get_latest_session.",
                 [
-                    "sessionId": ["type": "string", "description": "ID from nit_list_sessions."],
+                    "sessionId": ["type": "string", "description": "ID from renn_list_sessions."],
                     "includeImages": includeImages,
                 ],
                 required: ["sessionId"]
@@ -303,16 +303,16 @@ public enum MCPServer {
         let arguments = params["arguments"] as? [String: Any] ?? [:]
         do {
             switch name {
-            case "nit_list_sessions":
+            case "renn_list_sessions":
                 let limit = try argument("limit", in: arguments) ?? 10
                 return textResult(try await sessionListJSON(limit: min(max(limit, 1), 50), store: store))
-            case "nit_get_latest_session":
+            case "renn_get_latest_session":
                 let includeImages = try argument("includeImages", in: arguments) ?? true
                 guard let session = try await store.latestSession() else {
-                    return textResult("No finished Nit sessions yet.")
+                    return textResult("No finished Renn sessions yet.")
                 }
                 return sessionResult(session, includeImages: includeImages, store: store)
-            case "nit_get_session":
+            case "renn_get_session":
                 let includeImages = try argument("includeImages", in: arguments) ?? true
                 guard let id: String = try argument("sessionId", in: arguments) else {
                     throw RPCError.invalidParams("sessionId is required")

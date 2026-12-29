@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds a signed, notarized dist/Nit-<version>.dmg, a copy called dist/Nit.dmg for the permanent download link, and
+# Builds a signed, notarized dist/Renn-<version>.dmg, a copy called dist/Renn.dmg for the permanent download link, and
 # dist/SHA256SUMS.txt. See docs/RELEASING.md.
 #   DEVELOPER_ID    e.g. "Developer ID Application: Example Inc (TEAMID1234)", or the certificate's SHA-1 fingerprint
 # Notarization, one of:
@@ -32,22 +32,22 @@ else
     echo "  NOTARY_PROFILE (created with \`xcrun notarytool store-credentials <profile>\`)" >&2
     exit 1
 fi
-DMG="dist/Nit-$VERSION.dmg"
+DMG="dist/Renn-$VERSION.dmg"
 
-# Signs the app with scripts/Nit.entitlements. The DMG itself can't carry entitlements, so check the app instead of
+# Signs the app with scripts/Renn.entitlements. The DMG itself can't carry entitlements, so check the app instead of
 # finding out from users that dictation and browser URLs are blocked.
 ./scripts/build-app.sh
-SIGNED="$(codesign -d --entitlements - --xml dist/Nit.app 2>/dev/null)"
+SIGNED="$(codesign -d --entitlements - --xml dist/Renn.app 2>/dev/null)"
 for key in com.apple.security.automation.apple-events com.apple.security.device.audio-input; do
-    [[ "$SIGNED" == *"$key"* ]] || { echo "dist/Nit.app is missing the $key entitlement." >&2; exit 1; }
+    [[ "$SIGNED" == *"$key"* ]] || { echo "dist/Renn.app is missing the $key entitlement." >&2; exit 1; }
 done
 
 echo "==> Creating $DMG"
 STAGING="$(mktemp -d)"
 trap 'rm -rf "$STAGING"' EXIT
-ditto dist/Nit.app "$STAGING/Nit.app"
+ditto dist/Renn.app "$STAGING/Renn.app"
 ln -s /Applications "$STAGING/Applications"
-hdiutil create -volname Nit -srcfolder "$STAGING" -format UDZO -ov "$DMG"
+hdiutil create -volname Renn -srcfolder "$STAGING" -format UDZO -ov "$DMG"
 SIGN=(codesign --force --timestamp --sign "$DEVELOPER_ID")
 if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then SIGN+=(--keychain "$CODESIGN_KEYCHAIN"); fi
 "${SIGN[@]}" "$DMG"
@@ -60,7 +60,7 @@ xcrun stapler validate "$DMG"
 echo "==> Checking that Gatekeeper accepts it"
 spctl -a -vvv -t open --context context:primary-signature "$DMG"
 
-cp "$DMG" dist/Nit.dmg
-(cd dist && shasum -a 256 "Nit-$VERSION.dmg" Nit.dmg > SHA256SUMS.txt)
+cp "$DMG" dist/Renn.dmg
+(cd dist && shasum -a 256 "Renn-$VERSION.dmg" Renn.dmg > SHA256SUMS.txt)
 
-echo "==> Ready to share: $DMG, dist/Nit.dmg and dist/SHA256SUMS.txt"
+echo "==> Ready to share: $DMG, dist/Renn.dmg and dist/SHA256SUMS.txt"

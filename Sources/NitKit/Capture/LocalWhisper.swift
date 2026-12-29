@@ -1,7 +1,7 @@
 import Foundation
 @preconcurrency import WhisperKit
 
-/// Downloads, loads and removes the local Whisper model. Files live only in `~/.nit/models`: the Core ML model
+/// Downloads, loads and removes the local Whisper model. Files live only in `~/.renn/models`: the Core ML model
 /// under `argmaxinc/whisperkit-coreml/<variant>` and its tokenizer under `openai/<name>`.
 @MainActor
 public final class WhisperModelManager: ObservableObject {
@@ -225,9 +225,9 @@ public final class WhisperModelManager: ObservableObject {
 
     private nonisolated static let modelRepo = "argmaxinc/whisperkit-coreml"
     /// Written last, so a half-finished download never counts as downloaded.
-    private nonisolated static let completeMarker = ".nit-complete"
-    /// In models downloaded when Nit was called Pinpoint.
-    private nonisolated static let formerCompleteMarker = ".pinpoint-complete"
+    private nonisolated static let completeMarker = ".renn-complete"
+    /// In models downloaded when Renn was called Nit or Pinpoint.
+    private nonisolated static let formerCompleteMarkers = [".nit-complete", ".pinpoint-complete"]
 
     nonisolated static func modelsURL(in baseURL: URL) -> URL {
         baseURL.appendingPathComponent("models", isDirectory: true)
@@ -255,12 +255,12 @@ public final class WhisperModelManager: ObservableObject {
         )
     }
 
-    /// Has a model that Pinpoint finished downloading count as downloaded.
+    /// Has a model that Nit or Pinpoint finished downloading count as downloaded.
     nonisolated static func renameFormerMarkers(in baseURL: URL) throws {
         for variant in WhisperModelVariant.allCases {
             let folder = modelFolder(variant, in: baseURL)
-            let former = folder.appendingPathComponent(formerCompleteMarker)
-            guard FileManager.default.fileExists(atPath: former.path) else { continue }
+            guard let former = formerCompleteMarkers.map(folder.appendingPathComponent)
+                .first(where: { FileManager.default.fileExists(atPath: $0.path) }) else { continue }
             try FileManager.default.moveItem(at: former, to: folder.appendingPathComponent(completeMarker))
         }
     }
@@ -301,8 +301,8 @@ public final class WhisperModelManager: ObservableObject {
         try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys]).write(to: file, options: .atomic)
     }
 
-    /// WhisperKit's Hub client puts everything under `<downloadBase>/models/<repo>`, so `~/.nit` as the base
-    /// keeps it all in `~/.nit/models`.
+    /// WhisperKit's Hub client puts everything under `<downloadBase>/models/<repo>`, so `~/.renn` as the base
+    /// keeps it all in `~/.renn/models`.
     private nonisolated static func fetch(
         _ variant: WhisperModelVariant,
         into baseURL: URL,
@@ -391,7 +391,7 @@ protocol WhisperTranscribing: Sendable {
 /// Owns a loaded WhisperKit pipeline. Give it one recording at a time.
 final class WhisperRunner: WhisperTranscribing, @unchecked Sendable {
     /// Names Whisper mostly gets wrong otherwise. A prompt biases spelling without forcing words in.
-    static let vocabulary = "Nit, GitHub, Linear, Figma, MCP, API, modal, dropdown, sidebar, localhost, staging."
+    static let vocabulary = "Renn, GitHub, Linear, Figma, MCP, API, modal, dropdown, sidebar, localhost, staging."
 
     private let kit: WhisperKit
     private let promptTokens: [Int]

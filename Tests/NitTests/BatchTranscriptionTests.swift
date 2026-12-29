@@ -117,7 +117,7 @@ private final class FakeWhisper: WhisperTranscribing, @unchecked Sendable {
 private func installModel(_ variant: WhisperModelVariant = .accurate, in base: URL) throws {
     let folder = WhisperModelManager.modelFolder(variant, in: base)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    try Data().write(to: folder.appending(path: ".nit-complete"))
+    try Data().write(to: folder.appending(path: ".renn-complete"))
 }
 
 // MARK: - Recording
@@ -751,7 +751,7 @@ extension LiveSessionTests {
                 #expect(chflags(folder.path, 0) == 0 && chmod(folder.path, 0o700) == 0)
             }
             #expect(audioFiles(in: folder).isEmpty == isRepairable)
-            // Nothing else is Nit's to delete.
+            // Nothing else is Renn's to delete.
             for name in ["notes.wav", "audio.txt", "session.json"] {
                 #expect(FileManager.default.fileExists(atPath: folder.appending(path: name).path))
             }
@@ -808,7 +808,7 @@ extension LiveSessionTests {
                 return try await store.finalizeSession(id: id) { MarkdownExporter.renderSession($0, sessionDirectory: $1) }
             }
             func fromMCP() async throws -> String {
-                let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nit_get_session","arguments":{"sessionId":"\#(id)"}}}"#
+                let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"renn_get_session","arguments":{"sessionId":"\#(id)"}}}"#
                 return try #require(await MCPServer.handleRequestLine(request, store: store))
             }
             let pending = try await session(.pending)
@@ -857,7 +857,7 @@ extension LiveSessionTests {
         }
     }
 
-    /// M4: a second Nit opened meanwhile leaves the first one's session alone.
+    /// M4: a second Renn opened meanwhile leaves the first one's session alone.
     @Test func anotherNitNeverTouchesASessionInUse() async throws {
         let whisper = FakeWhisper([.success([TimedSpeech(start: 0, end: 1, text: "Still here.")])])
         try await withSession(environment(whisper)) { controller, store, _ in

@@ -53,7 +53,7 @@ struct CredentialsStore: Sendable {
         }
     }
 
-    /// Changes the keys while no other thread or Nit can. `afterwards` runs before anyone else gets their turn, and
+    /// Changes the keys while no other thread or Renn can. `afterwards` runs before anyone else gets their turn, and
     /// only once the change is on disk.
     func update<Value>(_ change: (inout Contents) -> Value, afterwards: () -> Void = {}) throws -> Value {
         guard let directory = try openDirectory(creating: true) else { throw failure("it couldn’t be created") }

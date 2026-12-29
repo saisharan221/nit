@@ -51,7 +51,7 @@ func withKeys(_ old: FakeKeychain = FakeKeychain(), _ body: (KeychainHelper, URL
     let parent = FileManager.default.temporaryDirectory.appending(path: "nit.tests.\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: parent) }
-    let base = parent.appending(path: ".nit", directoryHint: .isDirectory)
+    let base = parent.appending(path: ".renn", directoryHint: .isDirectory)
     try body(KeychainHelper(credentials: CredentialsStore(baseURL: base), legacy: old.legacy), base)
 }
 
@@ -229,7 +229,7 @@ private func files(in base: URL) -> [String]? { try? FileManager.default.content
         try withKeys(old) { keys, base in
             if isReplacedFirst { try keys.saveKey("new", account: "a") }
             #expect(throws: NitError.self) { try keys.deleteKey(account: "a") }
-            // Also after Nit was opened again.
+            // Also after Renn was opened again.
             let reopened = KeychainHelper(credentials: CredentialsStore(baseURL: base), legacy: old.legacy)
             for keys in [keys, reopened] {
                 #expect(keys.readKey(account: "a") == .missing && keys.status(account: "a").source == .none)
@@ -309,7 +309,7 @@ private func files(in base: URL) -> [String]? { try? FileManager.default.content
         }
     }
 
-    /// Keys saved when Nit was called Pinpoint are under another name in the Keychain.
+    /// Keys saved when Renn was called Pinpoint are under another name in the Keychain.
     @Test func looksUnderThePreviousNameOnlyWithoutAKeyUnderTheCurrentOne() throws {
         let current = FakeKeychain(["a": "new"]), former = FakeKeychain(["a": "old", "b": "former"])
         let keychain = current.legacy.fallingBack(to: former.legacy)

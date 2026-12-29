@@ -1,12 +1,12 @@
 import Darwin
 import Foundation
 
-/// Sole owner of `~/.nit/`, except for the API keys in `CredentialsStore`. Disk is the only source of truth: every mutation loads, changes and atomically
+/// Sole owner of `~/.renn/`, except for the API keys in `CredentialsStore`. Disk is the only source of truth: every mutation loads, changes and atomically
 /// rewrites `session.json`, so a crash loses nothing and the separate `--mcp` process always reads current data.
 /// Every write is redacted here, so no caller can persist an unscrubbed note, title, transcript or URL.
 public actor SessionStore {
     public static let defaultBaseURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".nit", isDirectory: true)
+        .appendingPathComponent(".renn", isDirectory: true)
 
     public nonisolated let baseURL: URL
     private var maxUnpinnedKeyframes: Int
@@ -39,7 +39,7 @@ public actor SessionStore {
 
     // MARK: Recording
 
-    /// - Parameter isRecording: Marks the session as in use, for other Nits too, until `release(_:)`.
+    /// - Parameter isRecording: Marks the session as in use, for other Renns too, until `release(_:)`.
     public func createSession(startedAt: Date = Date(), isRecording: Bool = false) throws -> QASession {
         let session = QASession(id: Self.makeID(for: startedAt), startedAt: startedAt)
         let directory = directory(for: session.id)
@@ -64,7 +64,7 @@ public actor SessionStore {
         locks.removeValue(forKey: id)?.release()
     }
 
-    /// Whether any running Nit is recording or transcribing the session.
+    /// Whether any running Renn is recording or transcribing the session.
     nonisolated func isInUse(_ id: String) -> Bool {
         Self.isValidID(id) && SessionLock.isHeld(in: directory(for: id))
     }
@@ -445,7 +445,7 @@ public actor SessionStore {
         return directory(for: id)
     }
 
-    private static func isValidID(_ id: String) -> Bool {
+    static func isValidID(_ id: String) -> Bool {
         !id.isEmpty && id.utf8.allSatisfy { byte in
             switch byte {
             case UInt8(ascii: "0")...UInt8(ascii: "9"),
@@ -532,7 +532,7 @@ public actor SessionStore {
     }
 }
 
-/// Tells every running Nit that a session's folder is in use. macOS drops it when the process ends, however that
+/// Tells every running Renn that a session's folder is in use. macOS drops it when the process ends, however that
 /// happens, so a session that crashed never looks busy.
 final class SessionLock: Sendable {
     private static let name = ".active.lock"

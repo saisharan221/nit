@@ -82,7 +82,7 @@ public final class SessionController: ObservableObject {
         let provider: WritingProvider
         let sendsScreenshots: Bool
     }
-    /// Who writes up each session recorded since Nit opened, or nobody else than this Mac, and whether they see its
+    /// Who writes up each session recorded since Renn opened, or nobody else than this Mac, and whether they see its
     /// screenshots. Fixed when it starts, for the same reason.
     private var writingConsents: [String: WritingConsent] = [:]
     /// Nothing new is written about these.
@@ -267,7 +267,9 @@ public final class SessionController: ObservableObject {
         narrationStart = nil
         voice.stop()
         webBridge.stop()
-        registerHotKeys([.toggleSession])
+        // Without reporting a refused one again: it was when the session started, and would hide what went wrong since.
+        activeHotKeys = [.toggleSession]
+        applyHotKeys()
         hud.hide()
     }
 
@@ -1033,13 +1035,13 @@ public final class SessionController: ObservableObject {
         return try copyToClipboard(markdown, copyGeneration: copyGeneration)
     }
 
-    /// Nothing leaves Nit with half of what was said missing.
+    /// Nothing leaves Renn with half of what was said missing.
     private func requireTranscript(of id: String) async throws {
         guard try await isTranscriptPending(id) else { return }
         throw NitError.nothingToExport("What you said is still being transcribed. Try again in a moment.")
     }
 
-    /// A session left pending by a copy of Nit that is gone is given up instead.
+    /// A session left pending by a copy of Renn that is gone is given up instead.
     private func isTranscriptPending(_ id: String) async throws -> Bool {
         if transcribingSessionIDs.contains(id) { return true }
         guard try await store.loadSession(id: id).transcriptionStatus == .pending else { return false }
@@ -1171,7 +1173,7 @@ public final class SessionController: ObservableObject {
 
     // MARK: Welcome guide
 
-    /// Only for people new to Nit: whoever has recorded before the guide existed knows their way around.
+    /// Only for people new to Renn: whoever has recorded before the guide existed knows their way around.
     nonisolated static func shouldShowOnboardingOnLaunch(settings: NitSettings, hasExistingSessions: Bool) -> Bool {
         !settings.hasCompletedOnboarding && !hasExistingSessions
     }
@@ -1338,7 +1340,7 @@ public final class SessionController: ObservableObject {
         return hotKeys.register(wanted).map { shortcuts[$0].displayString }.sorted()
     }
 
-    /// Nit can do nothing without it, so ask right away instead of failing on the first pin.
+    /// Renn can do nothing without it, so ask right away instead of failing on the first pin.
     private func ensureScreenRecording() -> Bool {
         if let hasScreenRecording = environment.hasScreenRecording { return hasScreenRecording }
         permissions.refresh()

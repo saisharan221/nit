@@ -137,7 +137,7 @@ private final class HUDPanel: NSPanel {
         hasShadow = true
         isReleasedWhenClosed = false
         appearance = NSAppearance(named: .darkAqua)
-        setAccessibilityLabel("Nit session")
+        setAccessibilityLabel("Renn session")
     }
 }
 

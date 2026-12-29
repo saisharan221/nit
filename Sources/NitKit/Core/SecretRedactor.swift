@@ -25,7 +25,7 @@ public enum SecretRedactor {
     /// Redirect chains rarely nest deeper; anything beyond is dropped rather than parsed.
     private static let maxNesting = 3
     /// URL-safe stand-in, so re-sanitizing an already redacted URL can't percent-encode the brackets.
-    private static let protectedPlaceholder = "NIT_REDACTED_PLACEHOLDER"
+    private static let protectedPlaceholder = "RENN_REDACTED_PLACEHOLDER"
 
     private static func strippingSecrets(fromURL string: String, depth: Int) -> String {
         let protected = string.replacingOccurrences(of: placeholder, with: protectedPlaceholder)

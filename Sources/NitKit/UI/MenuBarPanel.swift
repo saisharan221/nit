@@ -102,7 +102,7 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
             defer: false
         )
         panel.onCancel = { [weak self] in self?.close() }
-        panel.title = "Nit"
+        panel.title = "Renn"
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true

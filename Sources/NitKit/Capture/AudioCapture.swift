@@ -104,7 +104,7 @@ final class AudioClipWriter: @unchecked Sendable {
         ]
     }
 
-    let queue = DispatchQueue(label: "com.nit.audio.writer", qos: .utility)
+    let queue = DispatchQueue(label: "com.renn.audio.writer", qos: .utility)
 
     private let url: @Sendable (_ number: Int) -> URL
     private let onFailure: @Sendable (_ generation: Int) -> Void

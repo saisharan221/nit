@@ -321,8 +321,8 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
 
 @Suite struct CommandLineTests {
     @Test func launchesTheAppOnlyWithoutFlags() {
-        #expect(!MCPServer.handles(["Nit"]))
-        #expect(!MCPServer.handles(["Nit", "-NSDocumentRevisionsDebugMode", "YES"]))
-        for flag in ["--mcp", "--latest", "--list", "--show"] { #expect(MCPServer.handles(["Nit", flag])) }
+        #expect(!MCPServer.handles(["Renn"]))
+        #expect(!MCPServer.handles(["Renn", "-NSDocumentRevisionsDebugMode", "YES"]))
+        for flag in ["--mcp", "--latest", "--list", "--show"] { #expect(MCPServer.handles(["Renn", flag])) }
     }
 }

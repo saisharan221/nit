@@ -352,7 +352,7 @@ private func site(_ url: String) throws -> WebSite { try #require(WebSite(url)) 
 
     @Test func theSnippetFollowsTheConfiguredPort() throws {
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appending(path: "../../web/nit-bridge.js").standardizedFileURL
+            .appending(path: "../../web/renn-bridge.js").standardizedFileURL
         #expect(WebBridgeSnippet.load(from: source, port: 47892)?.contains("http://127.0.0.1:47892/event") == true)
         #expect(WebBridgeSnippet.load(from: source, port: 5000)?.contains("http://127.0.0.1:5000/event") == true)
         #expect(WebBridgeSnippet.load(from: nil, port: 5000) == nil)

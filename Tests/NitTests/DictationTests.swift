@@ -200,7 +200,7 @@ private final class LevelLog: @unchecked Sendable {
     @Test func autoListenIsOnByDefaultAndSurvivesOlderSettings() throws {
         let defaults = try #require(UserDefaults(suiteName: "nit.tests.\(UUID().uuidString)"))
         // Saved by a version without the voice settings.
-        defaults.set(["linearTeamKey": "ENG"], forKey: "nit.settings")
+        defaults.set(["linearTeamKey": "ENG"], forKey: "renn.settings")
         let settings = SettingsStore(defaults: defaults).load()
         #expect(settings.linearTeamKey == "ENG")
         #expect(settings.autoListenOnPin)
@@ -225,7 +225,7 @@ private final class LevelLog: @unchecked Sendable {
         // A half-finished download, without the completion marker, doesn't count.
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         #expect(!model.isDownloaded)
-        try Data().write(to: folder.appendingPathComponent(".nit-complete"))
+        try Data().write(to: folder.appendingPathComponent(".renn-complete"))
         #expect(model.isDownloaded)
 
         await model.remove()
@@ -281,17 +281,17 @@ private final class LevelLog: @unchecked Sendable {
 
 // MARK: - Whisper, end to end
 
-/// Opt-in: set `NIT_WHISPER_BASE` to a folder holding `models/…` as Nit lays it out, and
-/// `NIT_WHISPER_AUDIO` to a speech recording longer than 30 seconds.
+/// Opt-in: set `RENN_WHISPER_BASE` to a folder holding `models/…` as Renn lays it out, and
+/// `RENN_WHISPER_AUDIO` to a speech recording longer than 30 seconds.
 @MainActor
 @Suite struct WhisperIntegrationTests {
     private nonisolated static let environment = ProcessInfo.processInfo.environment
 
-    @Test(.enabled(if: environment["NIT_WHISPER_BASE"] != nil && environment["NIT_WHISPER_AUDIO"] != nil))
+    @Test(.enabled(if: environment["RENN_WHISPER_BASE"] != nil && environment["RENN_WHISPER_AUDIO"] != nil))
     func readsALongRecordingInOnePass() async throws {
-        let base = URL(fileURLWithPath: try #require(Self.environment["NIT_WHISPER_BASE"]))
+        let base = URL(fileURLWithPath: try #require(Self.environment["RENN_WHISPER_BASE"]))
         let clip = AudioClip(
-            startedAt: Date(timeIntervalSince1970: 0), url: URL(fileURLWithPath: try #require(Self.environment["NIT_WHISPER_AUDIO"]))
+            startedAt: Date(timeIntervalSince1970: 0), url: URL(fileURLWithPath: try #require(Self.environment["RENN_WHISPER_AUDIO"]))
         )
         let model = WhisperModelManager(variant: .accurate, baseURL: base)
         let began = Date()
@@ -312,9 +312,9 @@ private final class LevelLog: @unchecked Sendable {
     }
 }
 
-/// Opt-in: set `NIT_AX_BROWSER` to the bundle ID of a running browser with a web page open.
+/// Opt-in: set `RENN_AX_BROWSER` to the bundle ID of a running browser with a web page open.
 @Suite struct AccessibilityURLIntegrationTests {
-    private static let browser = ProcessInfo.processInfo.environment["NIT_AX_BROWSER"]
+    private static let browser = ProcessInfo.processInfo.environment["RENN_AX_BROWSER"]
 
     @Test(.enabled(if: browser != nil))
     func readsTheOpenPageQuickly() async throws {

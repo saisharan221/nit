@@ -5,11 +5,11 @@ import SwiftUI
 public enum NitAppEntry {
     /// Runs the menubar app and never returns. Handle command-line flags before calling it.
     ///
-    /// Plain AppKit on purpose. A SwiftUI `App` needs a scene, and macOS opens that scene as a blank window whenever Nit
+    /// Plain AppKit on purpose. A SwiftUI `App` needs a scene, and macOS opens that scene as a blank window whenever Renn
     /// is launched again.
     @MainActor public static func run() {
         // Before the delegate, whose controller reads the settings this brings over.
-        PinpointMigration.run()
+        NitMigration.run()
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.setActivationPolicy(.accessory)
@@ -33,7 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.controller = controller
     }
 
-    /// Never on screen, as Nit has no menu bar of its own, but its shortcuts work in every Nit window.
+    /// Never on screen, as Renn has no menu bar of its own, but its shortcuts work in every Renn window.
     func makeMainMenu() -> NSMenu {
         func item(_ title: String, _ action: Selector, _ key: String, shift: Bool = false, target: AnyObject? = nil) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
@@ -42,10 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return item
         }
         let menus: [(title: String, items: [NSMenuItem])] = [
-            ("Nit", [
+            ("Renn", [
                 item("Settings…", #selector(openSettings), ",", target: self),
                 .separator(),
-                item("Quit Nit", #selector(NSApplication.terminate(_:)), "q"),
+                item("Quit Renn", #selector(NSApplication.terminate(_:)), "q"),
             ]),
             ("Edit", [
                 item("Undo", Selector(("undo:")), "z"),
@@ -76,14 +76,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         iconUpdates = controller.$liveSession.map { $0 != nil }.removeDuplicates().sink { [menuBar] isLive in
-            menuBar.setIcon(symbol: isLive ? "record.circle.fill" : "dot.viewfinder", label: isLive ? "Nit, recording" : "Nit")
+            menuBar.setIcon(symbol: isLive ? "record.circle.fill" : "dot.viewfinder", label: isLive ? "Renn, recording" : "Renn")
         }
         controller.activate()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Opening Nit from Finder or Spotlight while it runs shows the menubar panel.
+    /// Opening Renn from Finder or Spotlight while it runs shows the menubar panel.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         menuBar.openFromItem()
         return false

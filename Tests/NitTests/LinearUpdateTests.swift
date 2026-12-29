@@ -125,9 +125,9 @@ private final class Events: @unchecked Sendable {
     func append(_ event: LinearShipEvent) { lock.withLock { stored.append(event) } }
 }
 
-private let nowhere = URL(filePath: "/nonexistent/nit-session")
+private let nowhere = URL(filePath: "/nonexistent/renn-session")
 
-private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(kind)`_" }
+private func marker(_ kind: String) -> String { "\n\n_Tracked by Renn · `renn-\(kind)`_" }
 
 @Suite struct LinearUpdateTests {
     private static let words = ["Alpha", "Bravo", "Charlie"]
@@ -155,7 +155,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
     @Test func aGroupedIssueIsRewrittenInPlace() async throws {
         let linear = FakeLinear(["ACME-1": .init(
             description: "Old\n\n## Recording\n\nOld" + marker("session-s-original"),
-            comments: ["chat": "Looks bad!", "context": "Old\n\n_Nit context · `nit-session-s-original`_"]
+            comments: ["chat": "Looks bad!", "context": "Old\n\n_Renn context · `renn-session-s-original`_"]
         )])
         let updated = try await linear.client.updateShippedIssues(
             in: session(["ACME-1", "ACME-1"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
@@ -171,7 +171,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
         #expect(issue.comments.count == 2 && issue.comments["chat"] == "Looks bad!")
         let context = try #require(issue.comments["context"])
         #expect(context.contains("Spoken story.") && context.contains("BravoError") && !context.contains("Old"))
-        #expect(context.hasSuffix("_Nit context · `nit-session-s-original`_"))
+        #expect(context.hasSuffix("_Renn context · `renn-session-s-original`_"))
     }
 
     /// Whether this one issue about one highlight is about the session is stored or, for an older one, seen in Linear.
@@ -180,7 +180,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
         let isInComment = evidence == "comment"
         let linear = FakeLinear(["ACME-3993": .init(
             description: (evidence == "stored" || isInComment ? "" : evidence) + marker("session-s-a"),
-            comments: isInComment ? ["new": "### Walkthrough Timeline\n\n_Nit context · `nit-session-s-a`_"] : [:]
+            comments: isInComment ? ["new": "### Walkthrough Timeline\n\n_Renn context · `renn-session-s-a`_"] : [:]
         )])
         var session = session(["ACME-3993"])
         if evidence == "stored" { session.pins[0].linearIncludesWalkthrough = true }
@@ -190,7 +190,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
         #expect(issue.description.contains("app/recording)") && issue.description.hasSuffix(marker("session-s-a")))
         #expect(linear.writes == ["issueUpdate ACME-3993", isInComment ? "commentUpdate new" : "commentCreate ACME-3993"])
         #expect(issue.comments["new"]?.contains("Spoken story.") == true)
-        #expect(issue.comments["new"]?.hasSuffix("_Nit context · `nit-session-s-a`_") == true)
+        #expect(issue.comments["new"]?.hasSuffix("_Renn context · `renn-session-s-a`_") == true)
     }
 
     @Test func separateIssuesEachKeepToTheirHighlight() async throws {
@@ -248,7 +248,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
     /// #3: what was removed may still be in the comment, so nobody is told that all is well.
     @Test(arguments: ["commentUpdate", "commentCreate"])
     func aFailedCommentIsReported(operation: String) async throws {
-        let comments = operation == "commentUpdate" ? ["c": "_Nit context · `nit-pin-s-a`_"] : [:]
+        let comments = operation == "commentUpdate" ? ["c": "_Renn context · `renn-pin-s-a`_"] : [:]
         let linear = FakeLinear(["ACME-1": .init(description: marker("pin-s-a"), comments: comments)], failing: operation)
         let error = await #expect(throws: NitError.self) {
             _ = try await linear.client.updateShippedIssues(
@@ -276,13 +276,13 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
     /// What the user removed since doesn't live on in the comment.
     @Test func aCommentWithNothingLeftToSayIsEmptied() async throws {
         let linear = FakeLinear(["ACME-1": .init(
-            description: marker("pin-s-a"), comments: ["c": "AlphaError\n\n_Nit context · `nit-pin-s-a`_"]
+            description: marker("pin-s-a"), comments: ["c": "AlphaError\n\n_Renn context · `renn-pin-s-a`_"]
         )])
         var session = session(["ACME-1"])
         session.pins[0].consoleErrors = []
         _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
         let comment = try #require(linear["ACME-1"].comments["c"])
-        #expect(!comment.contains("AlphaError") && comment.contains("_Nit context · `nit-pin-s-a`_"))
+        #expect(!comment.contains("AlphaError") && comment.contains("_Renn context · `renn-pin-s-a`_"))
     }
 
     @Test func anIssueThatIsGoneDoesNotHoldUpTheOthers() async throws {
@@ -320,7 +320,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
         try await withFiles(["pins/1.png", "pins/2.png", "pins/2-crop.png"]) { directory in
             let linear = FakeLinear(["ACME-1": .init(
                 description: "## Recording\n\nBravo" + marker("session-s-a"),
-                comments: ["c": "Bravo\n\n_Nit context · `nit-session-s-a`_"]
+                comments: ["c": "Bravo\n\n_Renn context · `renn-session-s-a`_"]
             )])
             var session = session(["ACME-1", "ACME-1"])
             for index in 0...1 { session.pins[index].uploadedAssetURLs = [:] }
@@ -423,8 +423,8 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
 
     // MARK: Identity
 
-    /// Issues carry the footer with its italics as sent or as Linear returns them, the same from when Nit was called
-    /// Pinpoint, or HTML comments from before that. An old key stays, since it is what the session has saved.
+    /// Issues carry the footer with its italics as sent or as Linear returns them, the same from when Renn was called
+    /// Nit or Pinpoint, or HTML comments from before that. An old key stays, since it is what the session has saved.
     @Test(arguments: [
         ("<!-- pinpoint-id: KEY -->", "<!-- pinpoint-context: KEY -->", "pinpoint"),
         ("_Tracked by Pinpoint · `KEY`_", "_Pinpoint context · `KEY`_", "pinpoint"),
@@ -432,6 +432,9 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
         ("_Tracked by Nit · `KEY`_", "_Nit context · `KEY`_", "pinpoint"),
         ("_Tracked by Nit · `KEY`_", "_Nit context · `KEY`_", "nit"),
         ("*Tracked by Nit ·* `KEY`", "*Nit context ·* `KEY`", "nit"),
+        ("_Tracked by Renn · `KEY`_", "_Renn context · `KEY`_", "nit"),
+        ("_Tracked by Renn · `KEY`_", "_Renn context · `KEY`_", "renn"),
+        ("*Tracked by Renn ·* `KEY`", "*Renn context ·* `KEY`", "renn"),
     ])
     func everyFormOfTheMarkersIsRecognizedAndBecomesTheFooter(id: String, context: String, product: String) async throws {
         let key = "\(product)-session-s-a"
@@ -445,15 +448,15 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
         _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
         #expect(linear.writes == ["issueUpdate ACME-3993", "commentUpdate context"])
         let issue = linear["ACME-3993"]
-        #expect(issue.description.hasSuffix("\n\n_Tracked by Nit · `\(key)`_"))
-        #expect(issue.comments["context"]?.hasSuffix("\n\n_Nit context · `\(key)`_") == true)
+        #expect(issue.description.hasSuffix("\n\n_Tracked by Renn · `\(key)`_"))
+        #expect(issue.comments["context"]?.hasSuffix("\n\n_Renn context · `\(key)`_") == true)
         #expect(!issue.description.contains("<!--") && issue.comments["context"]?.contains("<!--") == false)
         #expect(issue.comments["other"] == other)
     }
 
     /// The query must let the comments of every version through.
     @Test func markersAreFoundByTheirKey() {
-        for prefix in ["nit-session-", "nit-pin-", "nit-walkthrough-", "pinpoint-"] {
+        for prefix in ["renn-session-", "renn-pin-", "renn-walkthrough-", "nit-session-", "nit-pin-", "nit-walkthrough-", "pinpoint-"] {
             #expect(LinearClient.issueForUpdateQuery.contains(#"{ body: { contains: "\#(prefix)" } }"#))
         }
         #expect(LinearClient.issueLookupQuery.contains("description: { contains: $key }"))
@@ -466,13 +469,13 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
         marker("session-s-a") + marker("session-other-a"),
     ])
     func anIssueThatIsNotOursIsNeverTouched(description: String) async throws {
-        let linear = FakeLinear(["ACME-3993": .init(description: description, comments: ["c": "_Nit context · `nit-session-s-a`_"])])
+        let linear = FakeLinear(["ACME-3993": .init(description: description, comments: ["c": "_Renn context · `renn-session-s-a`_"])])
         let error = await #expect(throws: NitError.self) {
             _ = try await linear.client.updateShippedIssues(
                 in: session(["ACME-3993"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey
             )
         }
-        #expect(error?.errorDescription?.contains("ACME-3993 doesn’t carry this session’s Nit marker") == true)
+        #expect(error?.errorDescription?.contains("ACME-3993 doesn’t carry this session’s Renn marker") == true)
         #expect(linear.writes.isEmpty && linear["ACME-3993"].description == description)
     }
 
@@ -480,7 +483,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
     @Test func anIssueOfOtherHighlightsIsNeverTouched() async throws {
         let linear = FakeLinear(["ACME-1": .init(description: marker("pin-s-b"))])
         var session = session(["ACME-1"])
-        session.pins[0].linearSubmissionKey = "nit-pin-s-a"
+        session.pins[0].linearSubmissionKey = "renn-pin-s-a"
         await #expect(throws: NitError.self) {
             _ = try await linear.client.updateShippedIssues(in: session, pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
         }
@@ -489,7 +492,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
 
     /// #4
     @Test func onlyTheCommentOfThisIssueIsRewritten() async throws {
-        let other = "Theirs\n\n_Nit context · `nit-pin-s-b`_"
+        let other = "Theirs\n\n_Renn context · `renn-pin-s-b`_"
         let linear = FakeLinear(["ACME-1": .init(description: marker("pin-s-a"), comments: ["other": other])])
         _ = try await linear.client.updateShippedIssues(in: session(["ACME-1"]), pinIDs: nil, directory: nowhere, apiKey: linear.apiKey)
         #expect(linear.writes == ["issueUpdate ACME-1", "commentCreate ACME-1"] && linear["ACME-1"].comments["other"] == other)
@@ -532,7 +535,7 @@ private func marker(_ kind: String) -> String { "\n\n_Tracked by Nit · `nit-\(k
     /// #8
     @Test(arguments: [true, false])
     func everyDuplicateOfTheCommentIsRewritten(fails: Bool) async throws {
-        let old = "AlphaSecret\n\n_Nit context · `nit-pin-s-a`_"
+        let old = "AlphaSecret\n\n_Renn context · `renn-pin-s-a`_"
         let linear = FakeLinear(
             ["ACME-1": .init(description: marker("pin-s-a"), comments: ["one": old, "two": old])], failing: fails ? "commentUpdate" : nil
         )

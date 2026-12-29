@@ -72,7 +72,7 @@ func withController(
     environment.legacyKeychain = FakeKeychain().legacy
     // Never this Mac's AI apps.
     environment.agentConnector = AgentConnector(
-        homeURL: base.appending(path: "home"), executablePath: "/nowhere/Nit", applicationDirectories: []
+        homeURL: base.appending(path: "home"), executablePath: "/nowhere/Renn", applicationDirectories: []
     )
     try await body(SessionController(store: store, settingsStore: settingsStore, environment: environment), store, pasteboard)
 }
@@ -187,6 +187,27 @@ extension LiveSessionTests {
             await controller.captureTask?.value
             #expect(controller.liveSession == nil)
             #expect(await store.listSessions().isEmpty)
+            #expect(controller.errorMessage?.contains("No display is available.") == true)
+        }
+    }
+
+    /// The start shortcut is still held elsewhere, as by the controller of an earlier test that isn't gone yet. That was
+    /// reported when the session started, and mustn't take the place of what went wrong since.
+    @Test func aRefusedShortcutNeverHidesAFailedCapture() async throws {
+        let environment = SessionEnvironment(
+            hasScreenRecording: true,
+            captureDisplay: { _ in throw NitError.captureFailed("No display is available.") }
+        )
+        // No other test uses it, so only `other` can hold it.
+        let modifiers = UInt32(controlKey | optionKey | shiftKey | cmdKey)
+        let taken = HotKeyBinding(keyCode: UInt32(kVK_F11), modifiers: modifiers, key: "F11")
+        try await withController(environment, configure: { $0.hotKeys.toggleSession = taken }) { controller, _, _ in
+            let other = HotKeyManager()
+            defer { other.unregisterAll() }
+            try #require(other.register([.toggleSession: taken]).isEmpty)
+            controller.pinIssue()
+            await controller.captureTask?.value
+            #expect(controller.liveSession == nil && controller.activeHotKeys == [.toggleSession])
             #expect(controller.errorMessage?.contains("No display is available.") == true)
         }
     }

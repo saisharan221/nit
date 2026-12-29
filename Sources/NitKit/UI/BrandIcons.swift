@@ -81,46 +81,34 @@ private extension AgentApp {
     }
 }
 
-/// Nit's own mark: four silver voice bars and a coral one inside a hand-drawn loop. Same geometry as trynit.app's.
+/// Renn's own mark, `//r`: two obsidian strokes, white in the dark, and a Guards Red r. Same geometry as the app icon.
 struct NitMark: View {
-    var height: CGFloat = 18
+    var height: CGFloat = 14
 
-    private static let viewBox = CGSize(width: 36, height: 32)
-    private static let bars = [
-        CGRect(x: 2.5, y: 12.5, width: 3, height: 7),
-        CGRect(x: 8.5, y: 9.5, width: 3, height: 13),
-        CGRect(x: 14.5, y: 7, width: 3, height: 18),
-        CGRect(x: 30.5, y: 12, width: 3, height: 8),
-    ]
-    private static let coralBar = CGRect(x: 22, y: 5, width: 3.5, height: 22)
-    private static let coral = [Color(nsColor: NitTheme.hex(0xF0523A)), Color(nsColor: NitTheme.hex(0xE0442B))]
-    private static let loop = Path { path in
-        path.move(to: CGPoint(x: 23.5, y: 1.8))
-        path.addCurve(to: CGPoint(x: 18.8, y: 16), control1: CGPoint(x: 20.2, y: 1.8), control2: CGPoint(x: 18.8, y: 7.5))
-        path.addCurve(to: CGPoint(x: 23.8, y: 30.2), control1: CGPoint(x: 18.8, y: 24.5), control2: CGPoint(x: 20.4, y: 30.2))
-        path.addCurve(to: CGPoint(x: 28.8, y: 15.8), control1: CGPoint(x: 27.2, y: 30.2), control2: CGPoint(x: 28.8, y: 24.2))
-        path.addCurve(to: CGPoint(x: 24.2, y: 1.9), control1: CGPoint(x: 28.8, y: 8.2), control2: CGPoint(x: 27.1, y: 2.4))
+    private static let size = CGSize(width: 530, height: 430)
+    private static let strokes = Path { path in
+        for x in [0.0, 126] {
+            path.addLines([CGPoint(x: x + 208, y: 0), CGPoint(x: x + 277, y: 0), CGPoint(x: x + 70, y: 430), CGPoint(x: x, y: 430)])
+            path.closeSubpath()
+        }
+    }
+    private static let curve = Path { path in
+        path.move(to: CGPoint(x: 253, y: 430))
+        path.addLine(to: CGPoint(x: 316, y: 297))
+        path.addCurve(to: CGPoint(x: 530, y: 171), control1: CGPoint(x: 356, y: 213), control2: CGPoint(x: 428, y: 171))
+        path.addLine(to: CGPoint(x: 530, y: 236))
+        path.addCurve(to: CGPoint(x: 377, y: 322), control1: CGPoint(x: 452, y: 236), control2: CGPoint(x: 406, y: 262))
+        path.addLine(to: CGPoint(x: 324, y: 430))
+        path.closeSubpath()
     }
 
     var body: some View {
         Canvas { context, size in
-            context.scaleBy(x: size.width / Self.viewBox.width, y: size.height / Self.viewBox.height)
-            for bar in Self.bars { fill(bar, with: [NitTheme.markTop, NitTheme.markFoot], in: context) }
-            context.stroke(Self.loop, with: .color(Self.coral[0].opacity(0.9)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
-            fill(Self.coralBar, with: Self.coral, in: context)
+            context.scaleBy(x: size.width / Self.size.width, y: size.height / Self.size.height)
+            context.fill(Self.strokes, with: .color(NitTheme.markStroke))
+            context.fill(Self.curve, with: .color(NitTheme.guardsRed))
         }
-        .frame(width: height * Self.viewBox.width / Self.viewBox.height, height: height)
+        .frame(width: height * Self.size.width / Self.size.height, height: height)
         .accessibilityHidden(true)
-    }
-
-    private func fill(_ bar: CGRect, with colors: [Color], in context: GraphicsContext) {
-        context.fill(
-            Path(roundedRect: bar, cornerRadius: bar.width / 2),
-            with: .linearGradient(
-                Gradient(colors: colors),
-                startPoint: CGPoint(x: bar.midX, y: bar.minY),
-                endPoint: CGPoint(x: bar.midX, y: bar.maxY)
-            )
-        )
     }
 }

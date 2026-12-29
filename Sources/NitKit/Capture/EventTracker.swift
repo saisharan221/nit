@@ -27,7 +27,7 @@ public final class EventTracker: EventTracking {
     private var pendingSignals = 0
     private var idleWaiters: [AsyncStream<Void>.Continuation] = []
 
-    /// The app under test: the last active app that isn't Nit.
+    /// The app under test: the last active app that isn't Renn.
     private var currentApp: TrackedApp?
     private var lastURLs: [String: String] = [:]
 
@@ -64,7 +64,7 @@ public final class EventTracker: EventTracking {
         events.removeAll()
         journey.removeAll()
         lastURLs.removeAll()
-        // Started from the menubar, Nit itself is in front of the app under test.
+        // Started from the menubar, Renn itself is in front of the app under test.
         currentApp = findFrontmostApp() ?? findTopVisibleApp()
 
         let (signals, continuation) = AsyncStream.makeStream(of: Signal.self, bufferingPolicy: .bufferingNewest(Self.capacity))
@@ -93,7 +93,7 @@ public final class EventTracker: EventTracking {
             let key = NSWorkspace.applicationUserInfoKey
             guard let app = (notification.userInfo?[key] as? NSRunningApplication).flatMap(TrackedApp.init) else { return }
             MainActor.assumeIsolated {
-                // Returning from Nit's own windows isn't a switch.
+                // Returning from Renn's own windows isn't a switch.
                 guard let self, app != self.currentApp else { return }
                 self.currentApp = app
                 self.pendingSignals += 1
@@ -104,7 +104,7 @@ public final class EventTracker: EventTracking {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         })
 
-        // Global monitors only see other apps' events, so clicks on Nit's HUD are never recorded.
+        // Global monitors only see other apps' events, so clicks on Renn's HUD are never recorded.
         let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let location = event.cgEvent?.location ?? CGEvent(source: nil)?.location else { return }
             let isSecureInput = IsSecureEventInputEnabled()
@@ -263,7 +263,7 @@ public final class EventTracker: EventTracking {
             self.bundleID = bundleID
         }
 
-        /// Nil for Nit itself and for macOS's permission dialogs.
+        /// Nil for Renn itself and for macOS's permission dialogs.
         init?(_ app: NSRunningApplication) {
             guard Self.isTracked(pid: app.processIdentifier, bundleID: app.bundleIdentifier) else { return nil }
             pid = app.processIdentifier
@@ -387,7 +387,7 @@ public final class EventTracker: EventTracking {
     }
 
     /// Title of the app's frontmost window. Uses the window server, which needs only the Screen Recording permission
-    /// Nit already requires and can't be stalled by a hung app.
+    /// Renn already requires and can't be stalled by a hung app.
     private nonisolated static func windowTitle(pid: pid_t) async -> String? {
         onScreenWindows().lazy
             .filter { $0[kCGWindowOwnerPID] as? pid_t == pid && $0[kCGWindowLayer] as? Int == 0 }
@@ -439,7 +439,7 @@ enum ElementInspector {
     private static let textInputRoles: Set = ["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField"]
     /// Clicks usually land on text or an icon inside a control; this many ancestors are checked to find it.
     private static let maxDepth = 6
-    private static let queue = DispatchQueue(label: "com.nit.accessibility", qos: .userInitiated)
+    private static let queue = DispatchQueue(label: "com.renn.accessibility", qos: .userInitiated)
 
     /// Accessibility calls block on the target app, so they run off the main thread with a short timeout.
     static func element(at location: CGPoint) async -> Element? {

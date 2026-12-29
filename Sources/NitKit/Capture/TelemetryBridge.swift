@@ -11,7 +11,7 @@ struct PinTelemetry: Equatable, Sendable {
 
 // MARK: - Listener
 
-/// Receives errors and clicks from `web/nit-bridge.js` over HTTP. Bound to 127.0.0.1, so nothing outside this Mac
+/// Receives errors and clicks from `web/renn-bridge.js` over HTTP. Bound to 127.0.0.1, so nothing outside this Mac
 /// can reach it. Holds no socket and no data until `start`, and drops both on `stop`.
 ///
 /// Any page in the browser can call it, so a request is untrusted: capped in size and time, scrubbed before it is kept,
@@ -23,7 +23,7 @@ final class TelemetryBridge: @unchecked Sendable {
     private static let requestTimeout: TimeInterval = 2
 
     /// Everything below is only touched on this queue.
-    private let queue = DispatchQueue(label: "com.nit.web-bridge", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.renn.web-bridge", qos: .userInitiated)
     private let isSecureInput: @Sendable () -> Bool
     private var listener: NWListener?
     private var requestedPort: UInt16?

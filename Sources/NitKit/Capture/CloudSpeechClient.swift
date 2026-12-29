@@ -13,7 +13,7 @@ struct CloudAPI: Equatable, Sendable {
     /// Why an answer with this status is no use, without quoting it: it may repeat part of the key.
     func explanation(of status: Int, for task: String) -> String {
         switch status {
-        case 200: "\(name) sent an answer Nit couldn’t read."
+        case 200: "\(name) sent an answer Renn couldn’t read."
         case 401, 403: "\(name) didn’t accept your API key. Check it in Settings."
         case 429: "\(name) is busy, or your account has reached its limit."
         default: "\(name) couldn’t \(task) (error \(status))."
@@ -159,7 +159,7 @@ struct CloudSpeechClient: Sendable {
     }
 
     private func transcribe(_ part: Part) async throws -> [TimedSpeech] {
-        let boundary = "nit-\(UUID().uuidString)"
+        let boundary = "renn-\(UUID().uuidString)"
         var request = URLRequest(url: api.endpoint)
         request.httpMethod = "POST"
         // Nothing arrives while the service is still listening, which takes longer for longer audio.

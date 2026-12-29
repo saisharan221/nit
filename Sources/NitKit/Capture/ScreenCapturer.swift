@@ -96,13 +96,13 @@ public struct ScreenCapturer: ScreenCapturing {
         }
     }
 
-    /// The active display for a whole session, and its size in pixels. Nit must already have a window, since only
+    /// The active display for a whole session, and its size in pixels. Renn must already have a window, since only
     /// then can everything it shows later be left out.
     static func recordingFilter() async throws -> (filter: SCContentFilter, native: CGSize) {
         guard CGPreflightScreenCaptureAccess() else { throw NitError.permissionDenied(.screenRecording) }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let own = ownApplications(in: content)
-        guard !own.isEmpty else { throw NitError.captureFailed("Nit couldn't leave itself out of the recording.") }
+        guard !own.isEmpty else { throw NitError.captureFailed("Renn couldn't leave itself out of the recording.") }
         let filter = filter(for: try await display(in: content, preferring: nil), excluding: own)
         return (filter, nativeSize(of: filter))
     }

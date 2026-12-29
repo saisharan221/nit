@@ -125,8 +125,8 @@ public struct MenuBarView: View {
 
     private var header: some View {
         HStack(spacing: 7) {
-            NitMark(height: 18)
-            Text("Nit")
+            NitMark()
+            Text("Renn")
                 .font(.system(size: 13, weight: .semibold))
             Spacer()
             if let liveSession {
@@ -162,7 +162,7 @@ public struct MenuBarView: View {
             }
         } else {
             ActionPair {
-                ActionButton("Pin Issue", icon: .symbol("viewfinder"), shortcut: shortcuts.pinIssue.displayString, isPrimary: true, action: onPinIssue)
+                ActionButton("Add Pin", icon: .symbol("viewfinder"), shortcut: shortcuts.pinIssue.displayString, isPrimary: true, action: onPinIssue)
             } secondary: {
                 ActionButton("End & Review", shortcut: shortcuts.endSession.displayString, action: onEndSession)
             }
@@ -277,7 +277,7 @@ private struct PermissionsSection: View {
                         .help("Check again")
                 }
                 if permissions.screenRecording != .granted {
-                    row(.screenRecording, reason: "To freeze the screen. macOS may ask you to reopen Nit.") {
+                    row(.screenRecording, reason: "To freeze the screen. macOS may ask you to reopen Renn.") {
                         permissions.requestScreenRecording()
                     }
                 }
@@ -286,7 +286,7 @@ private struct PermissionsSection: View {
                         permissions.openAccessibilitySettings()
                     }
                 }
-                Text("Not listed? Click **+** in System Settings and pick Nit from Applications.")
+                Text("Not listed? Click **+** in System Settings and pick Renn from Applications.")
                     .font(.system(size: 11))
                     .foregroundStyle(NitTheme.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)

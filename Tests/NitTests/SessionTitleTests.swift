@@ -75,7 +75,7 @@ private func latestJSON(_ store: SessionStore) throws -> String {
 }
 
 private func listedByMCP(_ store: SessionStore) async throws -> String {
-    let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nit_list_sessions"}}"#
+    let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"renn_list_sessions"}}"#
     return try #require(await MCPServer.handleRequestLine(request, store: store))
 }
 
@@ -92,7 +92,7 @@ private func summary(_ session: QASession) -> SessionSummary {
         // A session saved before noise was filtered.
         var session = QASession(id: "s", transcriptSegments: [.init(offsetSeconds: 0, text: noise)])
         #expect(summary(session).narrationPreview == nil && summary(session).displayTitle == "Session")
-        #expect(LinearClient.walkthroughTitle(of: session) == "QA walkthrough")
+        #expect(LinearClient.walkthroughTitle(of: session) == "Walkthrough")
         session.keyframes = [.init(relativePath: "keyframes/kf-001.jpg", appName: "Linear", byteSize: 1)]
         #expect(summary(session).displayTitle == "Walkthrough in Linear")
         session.title = noise.filter { !$0.isLetter }

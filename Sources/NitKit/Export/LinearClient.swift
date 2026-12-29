@@ -8,7 +8,7 @@ public struct LinearClient: LinearShipping {
     private static let endpoint = URL(string: "https://api.linear.app/graphql")!
     private static let maxConcurrentUploads = 4
     static let maxVideoBytes = 45_000_000
-    private static let logger = Logger(subsystem: "com.nit", category: "linear")
+    private static let logger = Logger(subsystem: "com.renn", category: "linear")
     private let urlSession: URLSession
 
     public init(urlSession: URLSession = .shared) {
@@ -206,7 +206,7 @@ public struct LinearClient: LinearShipping {
         let pins = issue.pins
         guard let key = Self.key(in: filed.description ?? ""), Self.isKey(key, of: pins, in: session) else {
             throw NitError.linearRequestFailed(
-                "\(issue.identifier) doesn’t carry this session’s Nit marker, so it was left unchanged. It may belong to another session or Linear workspace."
+                "\(issue.identifier) doesn’t carry this session’s Renn marker, so it was left unchanged. It may belong to another session or Linear workspace."
             )
         }
         let comments = filed.comments.nodes.filter { Self.isContext($0.body, of: key) }
@@ -307,11 +307,11 @@ public struct LinearClient: LinearShipping {
 
     /// The submission key an issue was filed with. The last one, since the marker ends the description.
     private static func key(in description: String) -> String? {
-        description.matches(of: /(?:<!--\s*pinpoint-id:\s*|Tracked by (?:Nit|Pinpoint) ·[\s*_]*`)((?:nit|pinpoint)-[^\s`]+)/).last.map { String($0.output.1) }
+        description.matches(of: /(?:<!--\s*pinpoint-id:\s*|Tracked by (?:Renn|Nit|Pinpoint) ·[\s*_]*`)((?:renn|nit|pinpoint)-[^\s`]+)/).last.map { String($0.output.1) }
     }
 
     private static func isContext(_ comment: String, of key: String) -> Bool {
-        comment.matches(of: /(?:<!--\s*pinpoint-context:\s*|(?:Nit|Pinpoint) context ·[\s*_]*`)((?:nit|pinpoint)-[^\s`]+)/).contains { $0.output.1 == key }
+        comment.matches(of: /(?:<!--\s*pinpoint-context:\s*|(?:Renn|Nit|Pinpoint) context ·[\s*_]*`)((?:renn|nit|pinpoint)-[^\s`]+)/).contains { $0.output.1 == key }
     }
 
     /// Whether an issue with this key was filed for these highlights, or without any, for the walkthrough of `session`.
@@ -575,7 +575,8 @@ public struct LinearClient: LinearShipping {
     /// for, which leaves out most of a long discussion.
     static let issueForUpdateQuery = """
         query IssueForUpdate($id: String!) { issue(id: $id) { id identifier url title description \
-        comments(filter: { or: [{ body: { contains: "nit-session-" } }, { body: { contains: "nit-pin-" } }, \
+        comments(filter: { or: [{ body: { contains: "renn-session-" } }, { body: { contains: "renn-pin-" } }, \
+        { body: { contains: "renn-walkthrough-" } }, { body: { contains: "nit-session-" } }, { body: { contains: "nit-pin-" } }, \
         { body: { contains: "nit-walkthrough-" } }, { body: { contains: "pinpoint-" } }] }, first: 50) { nodes { id body } } } }
         """
     static let issueUpdateMutation = """
@@ -670,26 +671,34 @@ public struct LinearClient: LinearShipping {
     }
 
     /// Of issues that hold several highlights.
-    static let sessionKeyPrefix = "nit-session-"
-    static let pinKeyPrefix = "nit-pin-"
+    static let sessionKeyPrefix = "renn-session-"
+    static let pinKeyPrefix = "renn-pin-"
 
-    /// Nit was called Pinpoint, and issues filed back then keep their keys.
-    private static let formerKeyPrefix = "pinpoint-"
+    /// Renn was called Pinpoint, then Nit, and issues filed back then keep their keys.
+    private static let formerKeyPrefixes = ["nit-", "pinpoint-"]
 
     /// What the key would be if it was made today, to compare it with others.
     private static func currentForm(of key: String) -> String {
-        key.hasPrefix(formerKeyPrefix) ? "nit-" + key.dropFirst(formerKeyPrefix.count) : key
+        formerKeyPrefixes.first(where: key.hasPrefix).map { "renn-" + key.dropFirst($0.count) } ?? key
     }
 
     static func isSessionKey(_ key: String) -> Bool { currentForm(of: key).hasPrefix(sessionKeyPrefix) }
 
-    static func walkthroughKey(of session: QASession) -> String { "nit-walkthrough-\(session.id)" }
+    static func walkthroughKey(of session: QASession) -> String { "renn-walkthrough-\(session.id)" }
+
+    /// Also as Nit filed it, since a session forgets the key once its issue is there.
+    static func walkthroughKeys(of session: QASession) -> [String] { [walkthroughKey(of: session), "nit-walkthrough-\(session.id)"] }
 
     /// A visible footer, since Linear shows HTML comments, which older versions used, as text. Linear also takes the
     /// italics off the key, so what it returns must never be compared with this exactly.
-    static func marker(_ key: String) -> String { "_Tracked by Nit · `\(key)`_" }
+    static func marker(_ key: String) -> String { "_Tracked by Renn · `\(key)`_" }
 
-    static func contextMarker(_ key: String) -> String { "_Nit context · `\(key)`_" }
+    static func contextMarker(_ key: String) -> String { "_Renn context · `\(key)`_" }
+
+    /// Whether `line` is `marker`, or the same from when Renn was called Nit.
+    static func isMarker(_ line: String?, _ marker: String) -> Bool {
+        line == marker || line == marker.replacing("Renn ", with: "Nit ")
+    }
 
     /// Replaces a context comment there is nothing left to say in.
     static let emptyContext = "_The description says it all._"
@@ -706,7 +715,7 @@ public struct LinearClient: LinearShipping {
 
     static func groupedTitle(for pins: [PinItem]) -> String {
         let first = SecretRedactor.redactLabelled(pins[0].displayTitle)
-        return pins.count == 1 ? first : "QA session: \(first) (+\(pins.count - 1) more)"
+        return pins.count == 1 ? first : "Session: \(first) (+\(pins.count - 1) more)"
     }
 
     static func walkthroughTitle(of session: QASession) -> String {
@@ -714,7 +723,7 @@ public struct LinearClient: LinearShipping {
         let opening = session.transcriptSegments.map { WhisperTextFilter.removingBrackets(from: $0.text) }
             .filter { !$0.isEmpty }.prefix(3).joined(separator: " ")
         let title = VoiceFeedbackStructurer.structure(opening).title
-        return title.isEmpty ? "QA walkthrough" : "Walkthrough: \(SecretRedactor.redactLabelled(title))"
+        return title.isEmpty ? "Walkthrough" : "Walkthrough: \(SecretRedactor.redactLabelled(title))"
     }
 
     /// The session's video, as far as Linear can take it.

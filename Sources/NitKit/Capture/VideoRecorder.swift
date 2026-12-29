@@ -143,7 +143,7 @@ final class SecureInputTimeline: @unchecked Sendable {
     }
 }
 
-/// Records the active display, without Nit's own windows and without sound, for one session.
+/// Records the active display, without Renn's own windows and without sound, for one session.
 final class VideoRecorder: NSObject, SessionVideoRecording, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private static let stopTimeout: Duration = .seconds(3)
 
@@ -239,7 +239,7 @@ final class VideoFileWriter: @unchecked Sendable {
     static let maxHeldFrames = 4
 
     /// Everything that touches the writer runs here.
-    let queue = DispatchQueue(label: "com.nit.video", qos: .utility)
+    let queue = DispatchQueue(label: "com.renn.video", qos: .utility)
 
     private let url: URL
     private let stagingURL: URL
@@ -276,7 +276,7 @@ final class VideoFileWriter: @unchecked Sendable {
         self.isPlayable = isPlayable
         stagingURL = VideoFile.stagingURL(for: url)
         writer = try AVAssetWriter(outputURL: stagingURL, fileType: .mp4)
-        // Leaves a playable file behind if Nit is killed mid-session.
+        // Leaves a playable file behind if Renn is killed mid-session.
         writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
         input = AVAssetWriterInput(
             mediaType: .video,

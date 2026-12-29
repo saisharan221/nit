@@ -242,7 +242,7 @@ extension MenuBarPanelTests {
         ))
     }
 
-    /// The bug: launching Nit while it ran opened an empty window called "Nit Settings".
+    /// The bug: launching Renn while it ran opened an empty window called "Renn Settings".
     @Test func launchingAndReopeningNeverOpenABlankSettingsWindow() async throws {
         try await withController(SessionEnvironment(), configure: { $0.hasCompletedOnboarding = true }) { controller, _, _ in
             let app = NSApplication.shared
@@ -255,7 +255,7 @@ extension MenuBarPanelTests {
                 // `true` would let AppKit open a window of its own.
                 #expect(!delegate.applicationShouldHandleReopen(app, hasVisibleWindows: hasVisibleWindows))
                 let panel = try #require(delegate.menuBar.panel)
-                #expect(panel.isVisible && panel.title == "Nit")
+                #expect(panel.isVisible && panel.title == "Renn")
                 #expect(settingsWindows().isEmpty)
                 let opened = app.windows.filter { $0.isVisible && $0.styleMask.contains(.titled) && !before.contains(ObjectIdentifier($0)) }
                 #expect(opened.isEmpty)
@@ -285,12 +285,12 @@ extension MenuBarPanelTests {
     @Test func theMainMenuHasEveryStandardShortcut() async throws {
         try await withController(SessionEnvironment()) { controller, _, _ in
             let menu = AppDelegate(controller: controller).makeMainMenu()
-            #expect(menu.items.map(\.title) == ["Nit", "Edit", "Window"])
+            #expect(menu.items.map(\.title) == ["Renn", "Edit", "Window"])
             let shortcuts = menu.items.flatMap { $0.submenu?.items ?? [] }.filter { !$0.isSeparatorItem }.map {
                 "\($0.title) \($0.keyEquivalentModifierMask.contains(.shift) ? "⇧" : "")⌘\($0.keyEquivalent.uppercased())"
             }
             #expect(shortcuts == [
-                "Settings… ⌘,", "Quit Nit ⌘Q", "Undo ⌘Z", "Redo ⇧⌘Z", "Cut ⌘X", "Copy ⌘C", "Paste ⌘V", "Select All ⌘A", "Close ⌘W",
+                "Settings… ⌘,", "Quit Renn ⌘Q", "Undo ⌘Z", "Redo ⇧⌘Z", "Cut ⌘X", "Copy ⌘C", "Paste ⌘V", "Select All ⌘A", "Close ⌘W",
             ])
         }
     }

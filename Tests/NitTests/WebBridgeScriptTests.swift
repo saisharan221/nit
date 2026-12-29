@@ -3,7 +3,7 @@ import JavaScriptCore
 import Testing
 @testable import NitKit
 
-/// Just enough of a browser to run the real `web/nit-bridge.js`. `sent` holds what reached Nit; `nextFetch`
+/// Just enough of a browser to run the real `web/renn-bridge.js`. `sent` holds what reached Renn; `nextFetch`
 /// is what the page's own requests get.
 private let browser = """
 var window = globalThis, sent = [], pageFetches = [], nativeErrors = [], listeners = {}, clock = 0;
@@ -37,7 +37,7 @@ private func page() throws -> JSContext {
     let context = try #require(JSContext())
     context.evaluateScript(browser)
     let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        .appending(path: "../../web/nit-bridge.js").standardizedFileURL
+        .appending(path: "../../web/renn-bridge.js").standardizedFileURL
     context.evaluateScript(try String(contentsOf: source, encoding: .utf8))
     try #require(context.exception == nil, "\(context.exception!)")
     return context

@@ -6,7 +6,7 @@ public struct SettingsStore {
     private let key: String
 
     public init(defaults: UserDefaults = .standard) {
-        self.init(defaults: defaults, key: "nit.settings")
+        self.init(defaults: defaults, key: "renn.settings")
     }
 
     init(defaults: UserDefaults, key: String) {
@@ -17,7 +17,7 @@ public struct SettingsStore {
     enum Stored: Equatable {
         case missing
         case valid(NitSettings)
-        /// Something is there, but not in a form Nit understands, so what the user chose isn't known.
+        /// Something is there, but not in a form Renn understands, so what the user chose isn't known.
         case unreadable
     }
 
@@ -60,9 +60,12 @@ public struct SettingsStore {
 
     private var lostChoicesKey: String { key + ".lostChoices" }
 
+    /// For settings taken over from an app that had lost them.
+    func markChoicesUnknown() { defaults.set(true, forKey: lostChoicesKey) }
+
     public func save(_ settings: NitSettings) throws {
         let values = try Self.dictionary(from: settings)
-        if stored == .unreadable { defaults.set(true, forKey: lostChoicesKey) }
+        if stored == .unreadable { markChoicesUnknown() }
         defaults.set(values, forKey: key)
     }
 

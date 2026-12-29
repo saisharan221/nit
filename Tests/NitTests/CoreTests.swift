@@ -193,11 +193,11 @@ import Testing
         settings.linearTeamKey = "ABC"
         settings.groupLinearIssues = true
         settings.linearDefaultStateName = "Triage"
-        settings.linearDefaultLabelName = "nit"
+        settings.linearDefaultLabelName = "renn"
         try store.save(settings)
         #expect(store.load() == settings)
 
-        defaults.set(["linearTeamKey": "OLD"], forKey: "nit.settings")
+        defaults.set(["linearTeamKey": "OLD"], forKey: "renn.settings")
         #expect(store.load().linearTeamKey == "OLD")
         #expect(store.load().maxUnpinnedKeyframes == 30)
         #expect(store.load().linearDefaultStateName.isEmpty && store.load().linearDefaultLabelName.isEmpty)
@@ -342,7 +342,7 @@ import Testing
         try await store.deleteSession(id: ids[2])
         #expect(await store.listSessions().map(\.id) == [ids[1], ids[0]])
         #expect(try await store.latestSession()?.id == ids[1])
-        #expect(await store.latestMarkdown()?.hasPrefix("# Nit QA Session `\(ids[1])`") == true)
+        #expect(await store.latestMarkdown()?.hasPrefix("# Renn Session `\(ids[1])`") == true)
 
         try await store.deleteSession(id: ids[1])
         try await store.deleteSession(id: ids[0])

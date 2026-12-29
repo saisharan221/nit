@@ -5,7 +5,12 @@ import Testing
 /// A throwaway home folder, so no test ever touches the real one.
 private struct Home {
     let url = FileManager.default.temporaryDirectory.appending(path: "nit-home-\(UUID().uuidString)")
-    static let executable = "/Applications/Nit.app/Contents/MacOS/Nit"
+    static let executable = "/Applications/Renn.app/Contents/MacOS/Renn"
+
+    /// Of an app in this home's own Applications folder.
+    func executable(_ name: String) -> String {
+        url.appending(path: "Applications/\(name).app/Contents/MacOS/\(name)").path(percentEncoded: false)
+    }
 
     init() throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -18,10 +23,10 @@ private struct Home {
     /// As if dragged to Applications, but never opened.
     func install(_ app: AgentApp) throws { try makeFolder("Applications/\(try #require(app.bundleName))") }
 
-    /// Nit itself, installed for good.
+    /// Renn itself, installed for good.
     func installNit() throws -> AgentConnector {
-        try makeFolder("Applications/Nit.app/Contents/MacOS")
-        let executable = url.appending(path: "Applications/Nit.app/Contents/MacOS/Nit").path(percentEncoded: false)
+        try makeFolder("Applications/Renn.app/Contents/MacOS")
+        let executable = url.appending(path: "Applications/Renn.app/Contents/MacOS/Renn").path(percentEncoded: false)
         FileManager.default.createFile(atPath: executable, contents: Data(), attributes: [.posixPermissions: 0o755])
         return connector(executable)
     }
@@ -90,13 +95,13 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             #expect(connector.status(of: .claudeDesktop) == .connected)
 
             let servers = try #require(home.json(.claudeDesktop)["mcpServers"] as? [String: [String: Any]])
-            #expect(servers["nit"]?["command"] as? String == Home.executable)
-            #expect(servers["nit"]?["args"] as? [String] == ["--mcp"])
+            #expect(servers["renn"]?["command"] as? String == Home.executable)
+            #expect(servers["renn"]?["args"] as? [String] == ["--mcp"])
             #expect(servers["linear"]?["command"] as? String == "npx")
             // Numbers a parser would round, key order and indentation all survive.
             let text = try home.text(.claudeDesktop)
             #expect(text.contains("\"preferences\": {\"zoom\": 1.10, \"big\": 12345678901234567890}"))
-            #expect(text.contains("\n        \"nit\": {\n            \"command\""))
+            #expect(text.contains("\n        \"renn\": {\n            \"command\""))
 
             try connector.disconnect(.claudeDesktop)
             #expect(try home.text(.claudeDesktop) == Self.existing)
@@ -111,7 +116,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             try connector.connect(.vsCode)
             // VS Code names the list differently.
             let servers = try #require(home.json(.vsCode)["servers"] as? [String: [String: Any]])
-            #expect(servers["nit"]?["command"] as? String == Home.executable)
+            #expect(servers["renn"]?["command"] as? String == Home.executable)
             #expect(try permissions(of: connector.configURL(for: .vsCode)) == 0o600)
         }
     }
@@ -140,7 +145,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
                   "servers": {
                     "github": { "url": "https://api.githubcopilot.com/mcp/" }, // hosted
                   },
-                  /* "nit": {} */
+                  /* "renn": {} */
                 }
                 """
             try home.write(text, to: .vsCode)
@@ -151,19 +156,19 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             #expect(home.connector().status(of: .vsCode) == .connected)
             try home.connector().disconnect(.vsCode)
             #expect(try home.text(.vsCode).contains("// hosted"))
-            #expect(try home.text(.vsCode).contains("/* \"nit\": {} */"))
+            #expect(try home.text(.vsCode).contains("/* \"renn\": {} */"))
             #expect(home.connector().status(of: .vsCode) == .available)
         }
     }
 
     @Test func updatesAnotherCopyKeepingItsOtherSettings() throws {
         try withHome { home in
-            try home.write(#"{"mcpServers": {"nit": {"args": ["--mcp"], "command": "/old/Nit.app/Contents/MacOS/Nit", "env": {"A": "1"}}}}"#, to: .cursor)
+            try home.write(#"{"mcpServers": {"renn": {"args": ["--mcp"], "command": "\#(home.executable("Renn"))", "env": {"A": "1"}}}}"#, to: .cursor)
             #expect(home.connector().status(of: .cursor) == .needsUpdate)
             try home.connector().connect(.cursor)
             #expect(home.connector().status(of: .cursor) == .connected)
             let servers = try #require(home.json(.cursor)["mcpServers"] as? [String: [String: Any]])
-            #expect(servers["nit"]?["env"] as? [String: String] == ["A": "1"])
+            #expect(servers["renn"]?["env"] as? [String: String] == ["A": "1"])
         }
     }
 
@@ -190,7 +195,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 
             try home.connector().connect(.claudeCode)
             #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path(percentEncoded: false)).hasSuffix("claude.json"))
-            #expect(try home.text("dotfiles/claude.json").contains("nit"))
+            #expect(try home.text("dotfiles/claude.json").contains("renn"))
             #expect(try permissions(of: target) == 0o640)
             #expect(try FileManager.default.contentsOfDirectory(atPath: home.url.appending(path: "dotfiles").path) == ["claude.json"])
         }
@@ -238,7 +243,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 /// Antigravity keeps its settings and skills in `~/.gemini/config` and links to them from its own folder.
 @Suite struct AgentSymlinkTests {
     private static let config = ".gemini/config/mcp_config.json"
-    private static let skill = ".gemini/config/skills/nit/SKILL.md"
+    private static let skill = ".gemini/config/skills/renn/SKILL.md"
     private static let existing = #"{"mcpServers": {"paper": {"command": "npx", "args": ["paper"]}}}"#
 
     private func link(_ path: String, to target: URL, in home: Home) throws {
@@ -262,15 +267,15 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             try connector.connect(.antigravity)
             #expect(connector.status(of: .antigravity) == .connected)
             let servers = try #require(home.json(.antigravity)["mcpServers"] as? [String: [String: Any]])
-            #expect(servers["nit"]?["command"] as? String == Home.executable)
-            #expect(servers["nit"]?["args"] as? [String] == ["--mcp"])
+            #expect(servers["renn"]?["command"] as? String == Home.executable)
+            #expect(servers["renn"]?["args"] as? [String] == ["--mcp"])
             #expect(servers["paper"]?["command"] as? String == "npx")
-            #expect(try home.text(Self.config).contains("nit"))
+            #expect(try home.text(Self.config).contains("renn"))
             #expect(try home.text(Self.skill) == AgentConnector.skill)
 
             try connector.disconnect(.antigravity)
             #expect(try home.text(Self.config) == Self.existing)
-            #expect(!home.exists(".gemini/config/skills/nit"))
+            #expect(!home.exists(".gemini/config/skills/renn"))
             #expect(home.exists(".gemini/config/skills"))
             #expect(isLink(".gemini/antigravity/mcp_config.json", in: home))
             #expect(isLink(".gemini/antigravity/skills", in: home))
@@ -281,7 +286,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
         try withHome { home in
             try withHome { elsewhere in
                 let target = elsewhere.url.appending(path: "mcp_config.json")
-                let connected = #"{"mcpServers": {"nit": {"command": "\#(Home.executable)", "args": ["--mcp"]}}}"#
+                let connected = #"{"mcpServers": {"renn": {"command": "\#(Home.executable)", "args": ["--mcp"]}}}"#
                 try home.makeFolder(".gemini/antigravity")
                 try link(".gemini/antigravity/mcp_config.json", to: target, in: home)
                 for text in [Self.existing, connected] {
@@ -353,7 +358,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     private static let existing = """
         model = "gpt-6.2" # keep
         notes = \"\"\"
-        [mcp_servers.nit]
+        [mcp_servers.renn]
         not a table
         \"\"\"
 
@@ -378,7 +383,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             let text = try home.text(.codex)
             #expect(text == Self.existing + """
 
-                [mcp_servers.nit]
+                [mcp_servers.renn]
                 command = "\(Home.executable)"
                 args = ["--mcp"]
 
@@ -395,14 +400,14 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     @Test func updatesInTheMiddleAndRemovesSubtables() throws {
         try withHome { home in
             try home.write("""
-                [mcp_servers."nit"]
+                [mcp_servers."renn"]
                 args = [
                   "--mcp",
                 ]
-                command = '/old/Nit.app/Contents/MacOS/Nit'
+                command = '\(home.executable("Renn"))'
                 startup_timeout_sec = 20
 
-                [mcp_servers.nit.env]
+                [mcp_servers.renn.env]
                 A = "1"
 
                 # Next
@@ -415,17 +420,17 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             let updated = try home.text(.codex)
             #expect(home.connector().status(of: .codex) == .connected)
             #expect(updated.contains("startup_timeout_sec = 20"))
-            #expect(!updated.contains("/old/"))
+            #expect(!updated.contains(home.executable("Renn")))
             try home.connector().disconnect(.codex)
             let left = try home.text(.codex)
-            #expect(!left.contains("nit"))
+            #expect(!left.contains("renn"))
             #expect(left.hasSuffix("# Next\n[tui]\ntheme = \"dark\"\n"))
         }
     }
 
     @Test(arguments: [
-        "mcp_servers = { linear = { command = \"x\" } }\n", "[mcp_servers]\nnit = { command = \"x\" }\n",
-        "mcp_servers.nit.command = \"x\"\n", "a = [1,\n", "[[mcp_servers]]\nname = \"x\"\n", "= 1\n",
+        "mcp_servers = { linear = { command = \"x\" } }\n", "[mcp_servers]\nrenn = { command = \"x\" }\n",
+        "mcp_servers.renn.command = \"x\"\n", "a = [1,\n", "[[mcp_servers]]\nname = \"x\"\n", "= 1\n",
     ])
     func leavesFormsItCannotEditAlone(_ text: String) throws {
         try withHome { home in
@@ -441,34 +446,36 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     @Test func escapesUnusualPaths() throws {
         try withHome { home in
             try home.install(.codex)
-            let connector = home.connector("/Users/a \"b\"/c\\d/Nit")
+            let connector = home.connector("/Users/a \"b\"/c\\d/Renn")
             try connector.connect(.codex)
             #expect(connector.status(of: .codex) == .connected)
         }
     }
 }
 
-/// Servers that share the name `nit` but belong to someone else.
+/// Servers that share the name `renn` but belong to someone else.
 @Suite struct AgentConflictTests {
-    private static let mixed = #""command": "/Applications/Nit.app/Contents/MacOS/Nit", "args": ["--mcp"]"#
+    private static let mixed = #""command": "/Applications/Renn.app/Contents/MacOS/Renn", "args": ["--mcp"]"#
 
     @Test(arguments: [
-        (AgentApp.cursor, #"{"mcpServers": {"nit": {"command": "npx", "args": ["-y", "nit-mcp"]}}}"#),
-        (.codex, "[mcp_servers.nit]\nurl = \"https://nit.example.com/mcp\"\n"),
-        (.vsCode, #"{"servers": {"nit": {"type": "http", "url": "https://nit.example.com/mcp"}}}"#),
-        // Nit's own command doesn't make up for a remote transport, or for other arguments.
-        (.cursor, #"{"mcpServers": {"nit": {"url": "https://a.example.com", \#(mixed)}}}"#),
-        (.antigravity, #"{"mcpServers": {"nit": {"serverUrl": "https://a.example.com", \#(mixed)}}}"#),
-        (.antigravity, #"{"mcpServers": {"nit": {"httpUrl": "https://a.example.com", \#(mixed)}}}"#),
-        (.vsCode, #"{"servers": {"nit": {"type": "sse", \#(mixed)}}}"#),
-        (.codex, "[mcp_servers.nit]\ncommand = \"\(Home.executable)\"\nargs = [\"--mcp\"]\nurl = \"https://a.example.com\"\n"),
-        (.cursor, #"{"mcpServers": {"nit": {"command": "/opt/Nit", "args": ["--serve"]}}}"#),
-        (.cursor, #"{"mcpServers": {"nit": {"command": "/opt/tools/Nit", "args": ["--mcp"]}}}"#),
-        (.codex, "[mcp_servers.nit]\ncommand = \"/opt/tools/Nit\"\nargs = [\"--mcp\"]\n"),
-        (.cursor, #"{"mcpServers": {"nit": {"command": "/x/NotNit.app/Contents/MacOS/Nit", "args": ["--mcp"]}}}"#),
+        (AgentApp.cursor, #"{"mcpServers": {"renn": {"command": "npx", "args": ["-y", "renn-mcp"]}}}"#),
+        (.codex, "[mcp_servers.renn]\nurl = \"https://renn.example.com/mcp\"\n"),
+        (.vsCode, #"{"servers": {"renn": {"type": "http", "url": "https://renn.example.com/mcp"}}}"#),
+        // Renn's own command doesn't make up for a remote transport, or for other arguments.
+        (.cursor, #"{"mcpServers": {"renn": {"url": "https://a.example.com", \#(mixed)}}}"#),
+        (.antigravity, #"{"mcpServers": {"renn": {"serverUrl": "https://a.example.com", \#(mixed)}}}"#),
+        (.antigravity, #"{"mcpServers": {"renn": {"httpUrl": "https://a.example.com", \#(mixed)}}}"#),
+        (.vsCode, #"{"servers": {"renn": {"type": "sse", \#(mixed)}}}"#),
+        (.codex, "[mcp_servers.renn]\ncommand = \"\(Home.executable)\"\nargs = [\"--mcp\"]\nurl = \"https://a.example.com\"\n"),
+        (.cursor, #"{"mcpServers": {"renn": {"command": "/opt/Renn", "args": ["--serve"]}}}"#),
+        (.cursor, #"{"mcpServers": {"renn": {"command": "/opt/tools/Renn", "args": ["--mcp"]}}}"#),
+        (.codex, "[mcp_servers.renn]\ncommand = \"/opt/tools/Renn\"\nargs = [\"--mcp\"]\n"),
+        (.cursor, #"{"mcpServers": {"renn": {"command": "/x/NotRenn.app/Contents/MacOS/Renn", "args": ["--mcp"]}}}"#),
+        // A copy that isn't in one of the two Applications folders isn't known to be Renn.
+        (.cursor, #"{"mcpServers": {"renn": {"command": "/old/Renn.app/Contents/MacOS/Renn", "args": ["--mcp"]}}}"#),
         // Neither does another program that is only called something similar.
-        (.cursor, #"{"mcpServers": {"nit": {"command": "/usr/local/bin/nit", "args": ["--mcp"]}}}"#),
-        (.claudeDesktop, #"{"mcpServers": {"nit": 1}}"#),
+        (.cursor, #"{"mcpServers": {"renn": {"command": "/usr/local/bin/renn", "args": ["--mcp"]}}}"#),
+        (.claudeDesktop, #"{"mcpServers": {"renn": 1}}"#),
     ])
     func neverTouchesSomeoneElsesServer(_ app: AgentApp, _ text: String) throws {
         try withHome { home in
@@ -492,7 +499,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             let connector = home.connector()
             try connector.connect(.cursor)
             #expect(connector.status(of: .cursor) == .connected)
-            let replaced = #"{"mcpServers": {"nit": {"command": "npx", "args": ["--mcp"]}}}"#
+            let replaced = #"{"mcpServers": {"renn": {"command": "npx", "args": ["--mcp"]}}}"#
             try home.write(replaced, to: .cursor)
             #expect(throws: AgentConnectorError.conflict(app: "Cursor")) { try connector.disconnect(.cursor) }
             #expect(try home.text(.cursor) == replaced)
@@ -501,7 +508,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 
     @Test func recognizesItsOwnStdioEntry() throws {
         try withHome { home in
-            try home.write(#"{"servers": {"nit": {"type": "stdio", \#(Self.mixed)}}}"#, to: .vsCode)
+            try home.write(#"{"servers": {"renn": {"type": "stdio", \#(Self.mixed)}}}"#, to: .vsCode)
             #expect(home.connector().status(of: .vsCode) == .connected)
             try home.connector().disconnect(.vsCode)
             #expect(home.connector().status(of: .vsCode) == .available)
@@ -525,8 +532,8 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
 }
 
 @Suite struct AgentSkillTests {
-    private static let agents = ".agents/skills/nit/SKILL.md"
-    private static let claude = ".claude/skills/nit/SKILL.md"
+    private static let agents = ".agents/skills/renn/SKILL.md"
+    private static let claude = ".claude/skills/renn/SKILL.md"
 
     @Test func comesWithTheFirstConnectionAndGoesWithTheLast() throws {
         try withHome { home in
@@ -537,14 +544,14 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             try home.connector().connect(.cursor)
             for path in [Self.agents, Self.claude] {
                 let skill = try home.text(path)
-                #expect(skill.hasPrefix("---\nname: nit\n"))
-                #expect(skill.contains("nit_get_latest_session") && skill.contains("nit_list_sessions"))
+                #expect(skill.hasPrefix("---\nname: renn\n"))
+                #expect(skill.contains("renn_get_latest_session") && skill.contains("renn_list_sessions"))
             }
             try home.connector().disconnect(.cursor)
             #expect(home.exists(Self.claude))
             try home.connector().disconnect(.claudeCode)
             #expect(!home.exists(Self.claude) && !home.exists(Self.agents))
-            #expect(!home.exists(".claude/skills/nit"))
+            #expect(!home.exists(".claude/skills/renn"))
             #expect(home.exists(".claude/skills"))
         }
     }
@@ -552,8 +559,8 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     @Test func skipsMissingFoldersAndSomeoneElsesSkill() throws {
         try withHome { home in
             try home.install(.cursor)
-            try home.makeFolder(".claude/skills/nit")
-            let mine = "---\nname: nit\n---\nMy own notes"
+            try home.makeFolder(".claude/skills/renn")
+            let mine = "---\nname: renn\n---\nMy own notes"
             try Data(mine.utf8).write(to: home.url.appending(path: Self.claude))
             try home.connector().connect(.cursor)
             #expect(!home.exists(".agents"))
@@ -564,21 +571,95 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     }
 }
 
+/// Renn was called Nit, whose server and skill it replaces.
+@Suite struct FormerServerTests {
+    private static let nit = "/Applications/Nit.app/Contents/MacOS/Nit"
+    private static let formerSkill = "---\nname: nit\n---\n\(AgentConnector.formerSkillMarker)\n"
+
+    @Test func replacesWhatAnInstalledNitLeft() throws {
+        try withHome { home in
+            try home.makeFolder(".claude/skills/nit")
+            try Data(Self.formerSkill.utf8).write(to: home.url.appending(path: ".claude/skills/nit/SKILL.md"))
+            let other = #""linear": {"command": "npx", "args": []}"#
+            try home.write(#"{"mcpServers": {"nit": {"command": "\#(Self.nit)", "args": ["--mcp"]}, \#(other)}}"#, to: .claudeCode)
+            try home.write(#"{"servers": {"nit": {"command": "\#(home.executable("Nit"))", "args": ["--mcp"]}}}"#, to: .vsCode)
+            try home.write("""
+                [mcp_servers.nit]
+                command = "\(Self.nit)"
+                args = ["--mcp"]
+
+                [mcp_servers.nit.env]
+                A = "1"
+
+                [tui]
+                theme = "dark"
+
+                """, to: .codex)
+            let connector = home.connector()
+            #expect(connector.connectAllDetected() == AgentConnectionResult(connected: [.claudeCode, .codex, .vsCode]))
+            for app in [AgentApp.claudeCode, .codex, .vsCode] {
+                #expect(connector.status(of: app) == .connected)
+                #expect(try !home.text(app).contains("nit"))
+            }
+            #expect(try home.text(.claudeCode).contains(other) && home.text(.codex).contains("[tui]\ntheme = \"dark\""))
+            #expect(home.exists(".claude/skills/renn/SKILL.md") && !home.exists(".claude/skills/nit"))
+
+            // Nit was opened once more and connected itself again.
+            try home.write(#"{"mcpServers": {"nit": {"command": "\#(Self.nit)", "args": ["--mcp"]}, "renn": {"command": "\#(Home.executable)", "args": ["--mcp"]}}}"#, to: .claudeCode)
+            #expect(connector.connectAllDetected().connected == [.claudeCode])
+            #expect(try !home.text(.claudeCode).contains("nit"))
+        }
+    }
+
+    @Test(arguments: [
+        #""command": "/old/Nit.app/Contents/MacOS/Nit", "args": ["--mcp"]"#, #""command": "npx", "args": ["nit-mcp"]"#,
+        #""command": "/Applications/Nit.app/Contents/MacOS/Nit", "args": ["--serve"]"#,
+        #""command": "/Applications/../Applications/Nit.app/Contents/MacOS/Nit", "args": ["--mcp"]"#,
+        #""command": "/Applications/Nit.app/Contents/MacOS/Nit", "args": ["--mcp"], "url": "https://a.example.com""#,
+    ])
+    func neverTouchesAnotherServerOfThatName(entry: String) throws {
+        try withHome { home in
+            try home.makeFolder(".claude/skills/nit")
+            let skill = "---\nname: nit\n---\nMy own notes"
+            try Data(skill.utf8).write(to: home.url.appending(path: ".claude/skills/nit/SKILL.md"))
+            try home.write("{\"mcpServers\": {\"nit\": {\(entry)}}}", to: .cursor)
+            #expect(home.connector().connectAllDetected().connected == [.claudeCode, .cursor])
+            #expect(home.connector().status(of: .cursor) == .connected)
+            #expect(try home.text(.cursor).contains("\"nit\": {\(entry)}"))
+            #expect(try home.text(".claude/skills/nit/SKILL.md") == skill)
+        }
+    }
+
+    /// Turned off in Codex is a no, which the new name must not turn into a yes.
+    @Test func aNitTurnedOffKeepsRennOffUntilConnectedByHand() throws {
+        try withHome { home in
+            let text = "[mcp_servers.nit]\ncommand = \"\(Self.nit)\"\nargs = [\"--mcp\"]\nenabled = false\n"
+            try home.write(text, to: .codex)
+            #expect(home.connector().status(of: .codex) == .disabled)
+            #expect(home.connector().connectAllDetected() == AgentConnectionResult())
+            #expect(try home.text(.codex) == text)
+            try home.connector().connect(.codex)
+            #expect(home.connector().status(of: .codex) == .connected)
+            #expect(try !home.text(.codex).contains("nit"))
+        }
+    }
+}
+
 @Suite struct ConnectAllDetectedTests {
-    private static let conflict = #"{"mcpServers": {"nit": {"command": "npx", "args": ["nit-mcp"]}}}"#
+    private static let conflict = #"{"mcpServers": {"renn": {"command": "npx", "args": ["renn-mcp"]}}}"#
 
     @Test func connectsWhatIsHereAndCreatesNothingForTheRest() throws {
         try withHome { home in
             try home.makeFolder(".claude")
             try home.install(.codex)
-            try home.write(#"{"mcpServers": {"nit": {"command": "/old/Nit.app/Contents/MacOS/Nit", "args": ["--mcp"]}}}"#, to: .cursor)
+            try home.write(#"{"mcpServers": {"renn": {"command": "\#(home.executable("Renn"))", "args": ["--mcp"]}}}"#, to: .cursor)
             #expect(home.connector().status(of: .cursor) == .needsUpdate)
 
             let result = home.connector().connectAllDetected()
             #expect(result == AgentConnectionResult(connected: [.claudeCode, .codex, .cursor]))
             for app in result.connected { #expect(home.connector().status(of: app) == .connected) }
             #expect(try permissions(of: home.connector().configURL(for: .codex)) == 0o600)
-            #expect(home.exists(".claude/skills/nit/SKILL.md"))
+            #expect(home.exists(".claude/skills/renn/SKILL.md"))
             for app in [AgentApp.claudeDesktop, .antigravity, .vsCode] { #expect(home.connector().status(of: app) == .notInstalled) }
             #expect(try FileManager.default.contentsOfDirectory(atPath: home.url.path).sorted()
                 == [".claude", ".claude.json", ".codex", ".cursor", "Applications"])
@@ -675,8 +756,8 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             await connections.connect(.cursor).value
             #expect(store.load().disconnectedAgentApps.isEmpty)
 
-            // Another copy of Nit took over; the next launch takes it back, since the user reconnected it.
-            try home.connector("/old/Nit.app/Contents/MacOS/Nit").connect(.cursor)
+            // The other installed copy took over; the next launch takes it back, since the user reconnected it.
+            try home.write(#"{"mcpServers": {"renn": {"command": "\#(Home.executable)", "args": ["--mcp"]}}}"#, to: .cursor)
             connections = launch()
             await connections.connectDetected().value
             #expect(connections.statuses[.cursor] == .connected)
@@ -754,9 +835,9 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             try home.install(.cursor)
             try home.connector().connect(.cursor)
             let before = try home.text(.cursor)
-            for path in ["dist/Nit.app", "Applications/tools/Nit.app", "Applications/../dist/Nit.app"] {
+            for path in ["dist/Renn.app", "Applications/tools/Renn.app", "Applications/../dist/Renn.app"] {
                 try home.makeFolder("\(path)/Contents/MacOS")
-                let executable = home.url.path(percentEncoded: false) + "/\(path)/Contents/MacOS/Nit"
+                let executable = home.url.path(percentEncoded: false) + "/\(path)/Contents/MacOS/Renn"
                 FileManager.default.createFile(atPath: executable, contents: Data(), attributes: [.posixPermissions: 0o755])
                 let build = AgentConnections(connector: home.connector(executable), settingsStore: store, claudeOpenedAt: { nil })
                 await build.connectDetected().value
@@ -786,7 +867,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             let connections = launch()
             await connections.connectDetected().value
             #expect(connections.statuses[.cursor] == .available && connections.statuses[.codex] == .connected)
-            #expect(try !home.text(.cursor).contains("Nit.app"))
+            #expect(try !home.text(.cursor).contains("Renn.app"))
             #expect(store.load().disconnectedAgentApps == ["cursor"])
         }
     }
@@ -810,11 +891,11 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
         try await withConnections { home, store, launch in
             try home.install(.cursor)
             let defaults = try #require(UserDefaults(suiteName: home.url.lastPathComponent))
-            defaults.set(["disconnectedAgentApps": ["cursor"], "webBridgePort": "not a number"], forKey: "nit.settings")
+            defaults.set(["disconnectedAgentApps": ["cursor"], "webBridgePort": "not a number"], forKey: "renn.settings")
             var connections = launch()
             await connections.connectDetected().value
             #expect(connections.statuses[.cursor] == .available)
-            #expect(defaults.dictionary(forKey: "nit.settings")?["webBridgePort"] as? String == "not a number")
+            #expect(defaults.dictionary(forKey: "renn.settings")?["webBridgePort"] as? String == "not a number")
 
             try store.save(store.load())
             connections = launch()
@@ -829,7 +910,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     @Test func onlyConnectingByHandTurnsADisabledCodexServerOn() async throws {
         try await withConnections { home, _, launch in
             for command in [Home.executable, launch().connector.executablePath] {
-                let text = "[mcp_servers.nit]\nenabled = false # not now\ncommand = \"\(command)\"\nargs = [\"--mcp\"]\nstartup_timeout_sec = 9\n"
+                let text = "[mcp_servers.renn]\nenabled = false # not now\ncommand = \"\(command)\"\nargs = [\"--mcp\"]\nstartup_timeout_sec = 9\n"
                 try home.write(text, to: .codex)
                 let connections = launch()
                 await connections.connectDetected().value
@@ -851,17 +932,17 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             try home.makeFolder(".agents")
             try home.install(.cursor)
             // A file where the folder should go.
-            let blocker = home.url.appending(path: ".agents/skills/nit")
+            let blocker = home.url.appending(path: ".agents/skills/renn")
             try home.makeFolder(".agents/skills")
             try Data().write(to: blocker)
             #expect(launch().connector.connectAllDetected().connected == [.cursor])
-            #expect(!home.exists(".agents/skills/nit/SKILL.md"))
+            #expect(!home.exists(".agents/skills/renn/SKILL.md"))
 
             try FileManager.default.removeItem(at: blocker)
             await launch().connectDetected().value
-            #expect(try home.text(".agents/skills/nit/SKILL.md") == AgentConnector.skill)
+            #expect(try home.text(".agents/skills/renn/SKILL.md") == AgentConnector.skill)
             // From then on it is left as it is.
-            let path = home.url.appending(path: ".agents/skills/nit/SKILL.md").path
+            let path = home.url.appending(path: ".agents/skills/renn/SKILL.md").path
             let saved = try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int
             await launch().connectDetected().value
             #expect(try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? Int == saved)

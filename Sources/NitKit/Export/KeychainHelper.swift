@@ -213,7 +213,7 @@ struct LegacyKeychain: Sendable {
     /// Succeeds when there is nothing to delete.
     var delete: @Sendable (_ account: String) throws -> Void
 
-    /// The second is from when Nit was called Pinpoint.
+    /// From when Renn was called Nit, and before that Pinpoint.
     static let login = items(of: "com.videntic.nit").fallingBack(to: items(of: "com.videntic.pinpoint"))
 
     /// Looks in `other` only when there is nothing here. Deleting clears both, so an old key can't come back.

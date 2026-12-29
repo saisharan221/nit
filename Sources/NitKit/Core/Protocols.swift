@@ -196,18 +196,18 @@ public enum NitError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .permissionDenied(let permission):
-            "Nit needs \(permission.label) permission. Enable it in System Settings → Privacy & Security."
+            "Renn needs \(permission.label) permission. Enable it in System Settings → Privacy & Security."
         case .captureFailed(let reason): "Couldn't capture the screen: \(reason)"
         case .voiceUnavailable(let reason): "Dictation is unavailable: \(reason)"
         case .transcriptionFailed(let reason), .writingFailed(let reason), .credentialsFailed(let reason): reason
         case .audioNotDeleted(let folder):
-            "A recording of your voice couldn't be deleted. Nit tries again when it next opens, or delete it yourself in \(folder)"
+            "A recording of your voice couldn't be deleted. Renn tries again when it next opens, or delete it yourself in \(folder)"
         case .storageFailed(let reason): "Couldn't save or read session files: \(reason)"
         case .webBridgeFailed(let port, let reason): "Web Bridge couldn't listen on port \(port): \(reason)"
         case .sessionNotFound(let id): "No session found for “\(id)”."
         case .linearAPIKeyMissing: "Add a Linear API key in Settings first."
         case .linearAPIKeyDenied:
-            "Nit couldn’t read your saved Linear key. Save it again in Settings."
+            "Renn couldn’t read your saved Linear key. Save it again in Settings."
         case .linearTeamNotFound(let key): "No Linear team with key “\(key)”."
         case .linearTeamKeyRequired(let keys):
             keys.isEmpty
@@ -222,7 +222,7 @@ public enum NitError: LocalizedError, Equatable, Sendable {
                 + (updated.count == 1 ? "its context comment" : "the context comment of \(outdated.joined(separator: ", "))")
                 + ": \(reason)"
         case .githubNotConnected: "Connect GitHub in Settings first: add a token, or run “gh auth login” in Terminal."
-        case .githubTokenDenied: "Nit couldn’t read your saved GitHub token. Save it again in Settings."
+        case .githubTokenDenied: "Renn couldn’t read your saved GitHub token. Save it again in Settings."
         // Doesn't repeat what was entered, which can be a token pasted into the wrong field.
         case .githubRepoInvalid: "Enter your GitHub repository as owner/repo in Settings."
         case .githubRequestFailed(let reason, _): "GitHub request failed: \(reason)"

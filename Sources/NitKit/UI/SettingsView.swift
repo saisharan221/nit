@@ -119,7 +119,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         permissions.refresh()
         if window == nil {
             let size = NSSize(width: 640, height: 480)
-            let window = EditableWindow.onCanvas(title: "Nit Settings", size: size, minSize: size)
+            let window = EditableWindow.onCanvas(title: "Renn Settings", size: size, minSize: size)
             window.contentMaxSize = NSSize(width: size.width, height: 900)
             window.delegate = self
             let host = NSHostingView(rootView: SettingsView(
@@ -541,7 +541,7 @@ final class AgentConnections: ObservableObject {
         enqueue { [self] in await perform { _ in } }
     }
 
-    /// At launch: everything that is here, except what the user disconnected. Only looks when this copy of Nit isn't
+    /// At launch: everything that is here, except what the user disconnected. Only looks when this copy of Renn isn't
     /// installed for good, or when what the user disconnected can't be known.
     @discardableResult
     func connectDetected() -> Task<Void, Never> {
@@ -575,7 +575,7 @@ final class AgentConnections: ObservableObject {
         }
     }
 
-    /// Remembered first, so whatever happens next, Nit doesn't connect it again on its own.
+    /// Remembered first, so whatever happens next, Renn doesn't connect it again on its own.
     @discardableResult
     func disconnect(_ app: AgentApp) -> Task<Void, Never> {
         enqueue { [self] in
@@ -729,7 +729,7 @@ struct AgentAppRow<Connected: View>: View {
             case .notInstalled:
                 Note("Not installed").padding(.trailing, 12)
             case .conflict:
-                Note("Another MCP server named nit already exists")
+                Note("Another MCP server named renn already exists")
                     .multilineTextAlignment(.trailing)
                     .padding(.trailing, 12)
             case .disabled:
@@ -744,7 +744,7 @@ struct AgentAppRow<Connected: View>: View {
                     .accessibilityLabel("Connect \(app.name)")
             case .needsUpdate:
                 SettingsButton("Update") { connections.connect(app) }
-                    .help("Connected to another copy of Nit")
+                    .help("Connected to another copy of Renn")
                     .accessibilityLabel("Update \(app.name)")
             case .connected:
                 connected
@@ -1137,7 +1137,7 @@ private struct CloudKeySettings: View {
     }
 
     private var deniedMessage: String? {
-        status?.source == .denied ? "Nit couldn’t read this key. Save it again." : nil
+        status?.source == .denied ? "Renn couldn’t read this key. Save it again." : nil
     }
 
     private func save(_ newKey: String) {
@@ -1182,7 +1182,7 @@ private struct WebBridgeSettings: View {
 
     private func copySnippet() {
         guard let snippet = WebBridgeSnippet.load(port: settings.webBridgePort) else {
-            return error = "The snippet is missing from this build. Copy web/nit-bridge.js from the repository instead."
+            return error = "The snippet is missing from this build. Copy web/renn-bridge.js from the repository instead."
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(snippet, forType: .string)
@@ -1195,10 +1195,10 @@ private struct WebBridgeSettings: View {
     }
 }
 
-/// `web/nit-bridge.js`, which `build-app.sh` puts in the app's resources.
+/// `web/renn-bridge.js`, which `build-app.sh` puts in the app's resources.
 enum WebBridgeSnippet {
     static func load(
-        from url: URL? = Bundle.main.url(forResource: "nit-bridge", withExtension: "js"),
+        from url: URL? = Bundle.main.url(forResource: "renn-bridge", withExtension: "js"),
         port: UInt16
     ) -> String? {
         let source = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
@@ -1351,7 +1351,7 @@ private struct LinearSettings: View {
                 nameRow("Default status", prompt: "Team default (e.g. Triage)", text: $settings.linearDefaultStateName, field: .state)
                     .help("The status new issues start in. Ignored if your team has no status with this name.")
                 RowDivider()
-                nameRow("Default label", prompt: "Optional (e.g. nit)", text: $settings.linearDefaultLabelName, field: .label)
+                nameRow("Default label", prompt: "Optional (e.g. renn)", text: $settings.linearDefaultLabelName, field: .label)
                     .help("Added to every new issue. Ignored if Linear has no label with this name.")
                 RowDivider()
                 SettingsRow(title: "Group highlights into one issue") {
@@ -1446,7 +1446,7 @@ private struct GitHubSettings: View {
                 row("Repository", prompt: "owner/repo", text: $repo, field: .repo)
                     .help("Where new issues go")
                 RowDivider()
-                row("Label", prompt: "Optional (e.g. bug)", text: $settings.githubLabel, field: .label)
+                row("Label", prompt: "Optional (e.g. feedback)", text: $settings.githubLabel, field: .label)
                     .help("Added to every new issue")
                 RowDivider()
                 SettingsRow(title: "Login") { Text(Self.label(for: status)).foregroundStyle(NitTheme.inkSecondary) }

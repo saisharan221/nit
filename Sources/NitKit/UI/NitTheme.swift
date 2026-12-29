@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Nit's visual tokens.
+/// Renn's visual tokens.
 ///
 /// Capture chrome (HUD, overlay) is always dark glass, because it floats over arbitrary screens. Windows and
 /// the menubar use soft neutrals: cards on a canvas, separated by dividers instead of borders. The one warm accent
@@ -46,8 +46,8 @@ enum NitTheme {
         startPoint: .top,
         endPoint: .bottom
     )
-    static let markTop = adaptive(light: hex(0x48484D), dark: hex(0xFFFFFF))
-    static let markFoot = adaptive(light: hex(0x1D1D1F), dark: hex(0xB4B4BC))
+    static let markStroke = adaptive(light: hex(0x14161C), dark: hex(0xFFFFFF))
+    static let guardsRed = Color(nsColor: hex(0xD52B1E))
     static let ink = adaptive(light: hex(0x171717), dark: hex(0xF4F4F5))
     static let inkSecondary = adaptive(light: hex(0x71717A), dark: hex(0xA1A1AA))
     static let divider = adaptive(light: hex(0xE4E4E7), dark: .white.withAlphaComponent(0.08))
@@ -676,7 +676,7 @@ enum EditingShortcuts {
 }
 
 extension NSWindow {
-    /// In front of every other app, even when macOS doesn't let Nit become active: a menubar-only app opening a
+    /// In front of every other app, even when macOS doesn't let Renn become active: a menubar-only app opening a
     /// window from a hotkey or the pill is often refused, which left the window behind the browser.
     func bringToFront() {
         if isMiniaturized { deminiaturize(nil) }

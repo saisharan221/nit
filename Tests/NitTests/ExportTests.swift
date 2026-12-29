@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 private let directory = makeFixtureDirectory("s1")
 
 private func makeFixtureDirectory(_ name: String) -> URL {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("nit-fixture/\(name)", isDirectory: true)
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("renn-fixture/\(name)", isDirectory: true)
     try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url
 }
@@ -155,7 +155,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             pins: [makePin(title: "Kept"), makePin(index: 2, title: "Skipped", selected: false)]
         )
         let selected = MarkdownExporter.renderSession(session, sessionDirectory: directory)
-        #expect(selected.hasPrefix("# Nit QA Session `20260528-abc`\n"))
+        #expect(selected.hasPrefix("# Renn Session `20260528-abc`\n"))
         #expect(selected.contains("- **Duration:** 4m 12s"))
         #expect(selected.contains("- **Highlights:** 1 selected of 2"))
         #expect(selected.contains("- **Session JSON:** `\(directory.path)/session.json`"))
@@ -199,7 +199,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             let json = try await call(store, "initialize", ["protocolVersion": requested])
             let result = try #require(json["result"] as? [String: Any])
             #expect(result["protocolVersion"] as? String == expected)
-            #expect((result["serverInfo"] as? [String: String]) == ["name": "nit", "version": "0.1.0"])
+            #expect((result["serverInfo"] as? [String: String]) == ["name": "renn", "version": "0.1.0"])
             #expect((result["capabilities"] as? [String: Any])?["tools"] != nil)
         }
     }
@@ -209,7 +209,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             let json = try await call(store, "tools/list")
             let tools = try #require((json["result"] as? [String: Any])?["tools"] as? [[String: Any]])
             #expect(tools.map { $0["name"] as? String } == [
-                "nit_list_sessions", "nit_get_latest_session", "nit_get_session",
+                "renn_list_sessions", "renn_get_latest_session", "renn_get_session",
             ])
             let schema = try #require(tools[2]["inputSchema"] as? [String: Any])
             #expect(schema["type"] as? String == "object")
@@ -233,8 +233,8 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             for (method, params, code) in [
                 ("nope", [:], -32601),
                 ("tools/call", ["name": "nope"], -32602),
-                ("tools/call", ["name": "nit_get_session"], -32602),
-                ("tools/call", ["name": "nit_list_sessions", "arguments": ["limit": "x"]], -32602),
+                ("tools/call", ["name": "renn_get_session"], -32602),
+                ("tools/call", ["name": "renn_list_sessions", "arguments": ["limit": "x"]], -32602),
             ] as [(String, [String: Any], Int)] {
                 let error = try await call(store, method, params)["error"] as? [String: Any]
                 #expect(error?["code"] as? Int == code)
@@ -245,7 +245,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
     @Test func listsSessions() async throws {
         try await withStore { store in
             let session = try await seedSession(in: store, pngs: [try makePNG(width: 4, height: 4)])
-            let (content, _) = try await callTool(store, "nit_list_sessions")
+            let (content, _) = try await callTool(store, "renn_list_sessions")
             let text = try #require(content[0]["text"] as? String)
             let summaries = try JSONDecoder.nit.decode([SessionSummary].self, from: Data(text.utf8))
             #expect(summaries.map(\.id) == [session.id])
@@ -256,7 +256,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
     @Test func latestSessionReturnsMarkdownAndDownscaledJPEG() async throws {
         try await withStore { store in
             let session = try await seedSession(in: store, pngs: [try makePNG(width: 2560, height: 1600)])
-            let (content, isError) = try await callTool(store, "nit_get_latest_session")
+            let (content, isError) = try await callTool(store, "renn_get_latest_session")
             #expect(!isError)
             #expect(content.count == 2)
             let markdown = try #require(content[0]["text"] as? String)
@@ -269,7 +269,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
             let image = try decodeJPEG(content[1])
             #expect((image.width, image.height) == (1280, 800))
 
-            let textOnly = try await callTool(store, "nit_get_latest_session", ["includeImages": false])
+            let textOnly = try await callTool(store, "renn_get_latest_session", ["includeImages": false])
             #expect(textOnly.content.count == 1)
         }
     }
@@ -278,7 +278,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
         try await withStore { store in
             let png = try makePNG(width: 20, height: 60)
             let session = try await seedSession(in: store, pngs: Array(repeating: png, count: 8))
-            let (content, _) = try await callTool(store, "nit_get_session", ["sessionId": session.id])
+            let (content, _) = try await callTool(store, "renn_get_session", ["sessionId": session.id])
             #expect(content.count == 7)
             let text = try #require(content[0]["text"] as? String)
             #expect(text.contains("**Attached images, in order:** Highlight #1, Highlight #2, Highlight #3, Highlight #4, Highlight #5, Highlight #6\n"))
@@ -293,7 +293,7 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
     @Test(arguments: ["../../etc", "..", "/etc/passwd", "a/b", "", "20260101-000000-abcdef"])
     func rejectsUnsafeOrUnknownSessionIDs(id: String) async throws {
         try await withStore { store in
-            let (content, isError) = try await callTool(store, "nit_get_session", ["sessionId": id])
+            let (content, isError) = try await callTool(store, "renn_get_session", ["sessionId": id])
             #expect(isError)
             #expect((content[0]["text"] as? String)?.contains("No session found") == true)
         }
@@ -301,9 +301,9 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
 
     @Test func emptyStoreIsNotAnError() async throws {
         try await withStore { store in
-            let (content, isError) = try await callTool(store, "nit_get_latest_session")
+            let (content, isError) = try await callTool(store, "renn_get_latest_session")
             #expect(!isError)
-            #expect(content[0]["text"] as? String == "No finished Nit sessions yet.")
+            #expect(content[0]["text"] as? String == "No finished Renn sessions yet.")
         }
     }
 
@@ -327,10 +327,10 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
 
     @Test func cliFallsThroughToGUIWithoutFlags() async throws {
         try await withStore { store in
-            #expect(await MCPServer.runCLI(arguments: ["/path/Nit", "-NSFoo", "YES"], store: store) == nil)
-            #expect(await MCPServer.runCLI(arguments: ["Nit", "--latest"], store: store) == 1)
-            #expect(await MCPServer.runCLI(arguments: ["Nit", "--show"], store: store) == 1)
-            #expect(await MCPServer.runCLI(arguments: ["Nit", "--show", "../x"], store: store) == 1)
+            #expect(await MCPServer.runCLI(arguments: ["/path/Renn", "-NSFoo", "YES"], store: store) == nil)
+            #expect(await MCPServer.runCLI(arguments: ["Renn", "--latest"], store: store) == 1)
+            #expect(await MCPServer.runCLI(arguments: ["Renn", "--show"], store: store) == 1)
+            #expect(await MCPServer.runCLI(arguments: ["Renn", "--show", "../x"], store: store) == 1)
         }
     }
 }
@@ -596,7 +596,7 @@ extension [LinearStub.Call] {
             #expect(results.map(\.identifier) == ["ACME-1"])
             let issues = calls().operations("issueCreate").map(\.input)
             #expect(issues.count == 1)
-            #expect(issues[0]["title"] as? String == "QA session: First (+1 more)")
+            #expect(issues[0]["title"] as? String == "Session: First (+1 more)")
             let description = try #require(issues[0]["description"] as? String)
             #expect(description.contains("uploads.linear.app/pin-001-annotated.png"))
             #expect(description.contains("uploads.linear.app/pin-003-annotated.png"))
@@ -618,7 +618,7 @@ extension [LinearStub.Call] {
                 session, directory: directory, apiKey: "lin_api_abc", teamKey: "ACME", grouped: true
             )
             let title = calls().operations("issueCreate").first?.input["title"] as? String
-            #expect(title == (hasEverything ? session.title : "QA session: First (+1 more)"))
+            #expect(title == (hasEverything ? session.title : "Session: First (+1 more)"))
         }
     }
 
@@ -626,15 +626,15 @@ extension [LinearStub.Call] {
     func newIssuesStartWithTheDefaultStatusAndLabel(grouped: Bool) async throws {
         // The last one is inherited from a parent team.
         let labels = LinearStub.labels(team: """
-            {"id":"old","name":"nit","isGroup":false,"retiredBy":{"id":"u"}},\
-            {"id":"group","name":"nit","isGroup":true,"retiredBy":null},\
-            {"id":"label-1","name":"Nit","isGroup":false,"retiredBy":null}
+            {"id":"old","name":"renn","isGroup":false,"retiredBy":{"id":"u"}},\
+            {"id":"group","name":"renn","isGroup":true,"retiredBy":null},\
+            {"id":"label-1","name":"Renn","isGroup":false,"retiredBy":null}
             """)
         try await withSession { session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (200, labels)))
             _ = try await LinearClient(urlSession: urlSession).shipSession(
                 session, directory: directory, apiKey: "k", teamKey: "ACME", grouped: grouped,
-                defaultStateName: " triage ", defaultLabelName: " nit "
+                defaultStateName: " triage ", defaultLabelName: " renn "
             )
             let issues = calls().operations("issueCreate").map(\.input)
             #expect(issues.count == (grouped ? 1 : 2))
@@ -646,18 +646,18 @@ extension [LinearStub.Call] {
             #expect(calls().operations("teams").count == 1)
             let lookups = calls().operations("issueLabels")
             #expect(lookups.count == 1)
-            #expect(lookups.first?.variables["labelName"] as? String == "nit")
+            #expect(lookups.first?.variables["labelName"] as? String == "renn")
             #expect(lookups.first?.variables["teamId"] as? String == "team-1")
         }
     }
 
     @Test func aWalkthroughStartsWithTheDefaultStatusAndLabel() async throws {
-        let labels = LinearStub.labels(workspace: #"{"id":"label-1","name":"nit","isGroup":false}"#)
+        let labels = LinearStub.labels(workspace: #"{"id":"label-1","name":"renn","isGroup":false}"#)
         try await withWalkthrough([]) { _, session, directory in
             let (urlSession, calls) = LinearStub.session(LinearStub.workspace(labels: (200, labels)))
             _ = try await LinearClient(urlSession: urlSession).shipSession(
                 session, directory: directory, apiKey: "k", teamKey: "", grouped: false,
-                defaultStateName: "TODO", defaultLabelName: "nit"
+                defaultStateName: "TODO", defaultLabelName: "renn"
             )
             let issue = try #require(calls().operations("issueCreate").first?.input)
             #expect(issue["stateId"] as? String == "state-todo")
@@ -856,7 +856,7 @@ extension [LinearStub.Call] {
             let key = try #require(afterFailure.pins[0].linearSubmissionKey)
             #expect(afterFailure.groupedLinearSubmissionKey == (grouped ? key : nil))
             let filed = try #require(calls().operations("issueCreate").first?.input["description"] as? String)
-            #expect(filed.hasSuffix("_Tracked by Nit · `\(key)`_"))
+            #expect(filed.hasSuffix("_Tracked by Renn · `\(key)`_"))
 
             let results = try await client.shipSession(
                 LinearClient.unshipped(afterFailure, pinIDs: pinIDs), directory: directory, apiKey: "k", teamKey: "ACME",
@@ -903,7 +903,7 @@ extension [LinearStub.Call] {
             let bodies = calls().operations("commentCreate").compactMap { $0.input["body"] as? String }
             try #require(!bodies.isEmpty)
             #expect(bodies.count == (comments.areMissing ? 2 : 1))
-            #expect(Set(bodies).count == 1 && bodies[0].contains("Checkout") && bodies[0].hasSuffix("_Nit context · `\(key)`_"))
+            #expect(Set(bodies).count == 1 && bodies[0].contains("Checkout") && bodies[0].hasSuffix("_Renn context · `\(key)`_"))
             #expect(calls().operations("commentCreate").allSatisfy { $0.input["issueId"] as? String == "i1" })
             let lookup = try #require(calls().operations("issues").last)
             #expect(lookup.variables["key"] as? String == key)
@@ -933,7 +933,7 @@ extension [LinearStub.Call] {
             var texts = try ["sessions/\(id)/session.json", "sessions/\(id)/bundle.md", "latest.json", "latest.md"].map {
                 try String(contentsOf: store.baseURL.appending(path: $0), encoding: .utf8)
             }
-            for call in [#""nit_list_sessions""#, #""nit_get_latest_session""#, #""nit_get_session","arguments":{"sessionId":"\#(id)"}"#] {
+            for call in [#""renn_list_sessions""#, #""renn_get_latest_session""#, #""renn_get_session","arguments":{"sessionId":"\#(id)"}"#] {
                 let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":\#(call)}}"#
                 texts.append(try #require(await MCPServer.handleRequestLine(request, store: store)))
             }
@@ -1002,7 +1002,7 @@ extension [LinearStub.Call] {
             var texts = try ["session.json", "bundle.md"].map {
                 try String(contentsOf: store.directory(for: id).appending(path: $0), encoding: .utf8)
             }
-            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nit_get_session","arguments":{"sessionId":"\#(id)"}}}"#
+            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"renn_get_session","arguments":{"sessionId":"\#(id)"}}}"#
             texts.append(try #require(await MCPServer.handleRequestLine(request, store: store)))
             let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
             _ = try await LinearClient(urlSession: urlSession).shipSession(
@@ -1094,7 +1094,7 @@ extension [LinearStub.Call] {
             for present in [
                 "**Observed:** Too much at once, [REDACTED].", "**Expected:** Show less.",
                 "**Page:** [app.acme.dev/projects/42](https://app.acme.dev/projects/42?tab=actions)",
-                "![Annotated](https://uploads.linear.app/1-annotated)", "_Tracked by Nit · `nit-",
+                "![Annotated](https://uploads.linear.app/1-annotated)", "_Tracked by Renn · `renn-",
             ] where grouped || description == descriptions[0] { #expect(description.contains(present), "\(present)") }
             for absent in [
                 "Strawberry", "Cropped", "-crop", "Raw voice", "Timeline", "Um", "[00:", "Clicked", "Console", "Component",
@@ -1110,7 +1110,7 @@ extension [LinearStub.Call] {
             for present in [
                 "> **Raw voice:** um so there is way too much here [REDACTED]", "![Cropped](https://uploads.linear.app/\(index + 1)-crop)",
                 "Clicked Tab \(index + 1)", "**Component:** ActionList (div)", "**Console Errors:**", "`GET https://a.com/api` → 500",
-                "**Window:** Project | Acme (Strawberry)", "_Session `20261227-rich` • 1m 52s_", "_Nit context · `nit-",
+                "**Window:** Project | Acme (Strawberry)", "_Session `20261227-rich` • 1m 52s_", "_Renn context · `renn-",
             ] { #expect(body.contains(present), "\(present)") }
             for secret in ["hunter2", "ghp_voice", "sk-console"] { #expect(!body.contains(secret)) }
             #expect(body.contains("- [00:03] “The inbox is clumped.”") == grouped)
@@ -1186,7 +1186,7 @@ extension [LinearStub.Call] {
 
                 The loader is really choppy. And, it never stops.
 
-                _Tracked by Nit · `nit-walkthrough-
+                _Tracked by Renn · `renn-walkthrough-
                 """))
             let comment = try #require(calls().operations("commentCreate").first?.input["body"] as? String)
             #expect(comment.contains("- [00:06] “Um...”") && comment.contains("- [00:08] “And, um, it never stops.”"))
@@ -1339,7 +1339,7 @@ extension [LinearStub.Call] {
         }
     }
 
-    /// Its first try was made when Nit was called Pinpoint.
+    /// Its first try was made when Renn was called Pinpoint.
     @Test func aWalkthroughFiledByPinpointIsFoundInsteadOfFiledAgain() async throws {
         try await withWalkthrough([]) { _, session, directory in
             var session = session

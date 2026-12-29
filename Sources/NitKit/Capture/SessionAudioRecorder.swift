@@ -211,7 +211,7 @@ enum VoicePermissions {
     /// macOS kills a process that asks for these permissions without the matching Info.plist text.
     private static func requireUsageDescription(_ key: String) throws {
         guard Bundle.main.object(forInfoDictionaryKey: key) != nil else {
-            throw NitError.voiceUnavailable("run Nit from its app bundle to use the microphone.")
+            throw NitError.voiceUnavailable("run Renn from its app bundle to use the microphone.")
         }
     }
 }

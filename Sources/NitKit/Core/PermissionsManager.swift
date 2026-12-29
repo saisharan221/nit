@@ -80,7 +80,7 @@ public final class PermissionsManager: ObservableObject {
 
     public func requestScreenRecording() {
         if !CGRequestScreenCaptureAccess() {
-            // A ScreenCaptureKit request is what reliably adds Nit to the Screen Recording list.
+            // A ScreenCaptureKit request is what reliably adds Renn to the Screen Recording list.
             Task.detached { _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) }
             // Give macOS a moment to add the row before the pane opens.
             Task {
@@ -106,7 +106,7 @@ public final class PermissionsManager: ObservableObject {
     public func openAccessibilitySettings() {
         // A menubar app that isn't active can have its prompt silently dropped.
         NSApp.activate(ignoringOtherApps: true)
-        // The prompt option is what adds Nit to the Accessibility list, so there is a row to switch on.
+        // The prompt option is what adds Renn to the Accessibility list, so there is a row to switch on.
         // Literal key: the `kAXTrustedCheckOptionPrompt` global isn't concurrency-safe in Swift 6.
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         openSettings(for: .accessibility)

@@ -17,10 +17,10 @@ struct GitHubRepository: Equatable, Sendable {
 /// files, so screenshots are committed to a branch of their own that shares no history with the code. Recordings stay on
 /// this Mac.
 struct GitHubClient: Sendable {
-    static let assetsBranch = "nit-assets"
+    static let assetsBranch = "renn-assets"
     /// GitHub refuses more than 65,536 and 256.
     static let maxBodyLength = 60_000, maxTitleLength = 250
-    private static let logger = Logger(subsystem: "com.nit", category: "github")
+    private static let logger = Logger(subsystem: "com.renn", category: "github")
     /// Keeps nothing on disk.
     var urlSession = URLSession(configuration: .ephemeral)
 
@@ -151,11 +151,11 @@ struct GitHubClient: Sendable {
                 guard let repo = GitHubRepository(issue.id ?? "") else { throw NitError.githubRepoInvalid }
                 let api = API(repo: repo, token: token, urlSession: urlSession)
                 let pins = issue.pins
-                let key = pins.isEmpty ? LinearClient.walkthroughKey(of: session) : pins[0].linearSubmissionKey ?? ""
-                guard let number = Int(issue.identifier.dropFirst()), pins.allSatisfy({ $0.linearSubmissionKey == key }) else {
+                let keys = pins.isEmpty ? LinearClient.walkthroughKeys(of: session) : [pins[0].linearSubmissionKey ?? ""]
+                guard let number = Int(issue.identifier.dropFirst()), pins.allSatisfy({ $0.linearSubmissionKey == keys[0] }) else {
                     throw API.unmarked(name)
                 }
-                _ = try await api.issue(number, markedWith: key, name: name)
+                let key = try await api.issue(number, markedWith: keys, name: name).key
                 let grouped = Self.isGrouped(pins, key)
                 let scoped = LinearClient.scoped(
                     session, to: pins, grouped: grouped,
@@ -168,7 +168,7 @@ struct GitHubClient: Sendable {
                 images[repo.name] = shown
                 let content = Self.content(of: scoped, pins: scoped.pins, grouped: grouped, images: shown)
                 // Someone may have changed or moved it during the uploads.
-                let filed = try await api.issue(number, markedWith: key, name: name)
+                let filed = try await api.issue(number, markedWith: [key], name: name).issue
                 let _: API.Issue = try await api.send("PATCH", "issues/\(number)", Self.fields(content, key: key))
                 updated.append(LinearIssueResult(id: repo.name, identifier: name, url: filed.htmlUrl, title: content.title))
                 do {
@@ -186,7 +186,7 @@ struct GitHubClient: Sendable {
         return updated
     }
 
-    /// Rewrites the context comment Nit wrote, or adds one when there is none. Returns its ID.
+    /// Rewrites the context comment Renn wrote, or adds one when there is none. Returns its ID.
     private func updateContext(_ context: String?, on issue: API.Issue, known: Int?, key: String, _ api: API) async throws -> Int? {
         let marker = LinearClient.contextMarker(key)
         guard let comment = try await api.contextComment(of: issue, key: key, id: known) else {
@@ -244,23 +244,27 @@ struct GitHubClient: Sendable {
         data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) || data.starts(with: [0xFF, 0xD8, 0xFF])
     }
 
-    private static func target(_ path: String, _ sessionID: String) -> String { "nit/\(sessionID)/\((path as NSString).lastPathComponent)" }
+    private static func target(_ path: String, _ sessionID: String, folder: String = "renn") -> String {
+        "\(folder)/\(sessionID)/\((path as NSString).lastPathComponent)"
+    }
 
     private static func filesURL(in repo: GitHubRepository) -> String { "https://github.com/\(repo.name)/blob/" }
 
     /// What follows the commit. This address shows for everyone who can see the repository, also a private one.
-    private static func suffix(_ path: String, _ sessionID: String) -> String {
-        let target = target(path, sessionID)
+    private static func suffix(_ path: String, _ sessionID: String, folder: String = "renn") -> String {
+        let target = target(path, sessionID, folder: folder)
         return "/\(target.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? target)?raw=true"
     }
 
-    /// Where earlier uploads are. Leaves out any address that isn't exactly that of this file of this session in `repo`.
+    /// Where earlier uploads are, also those from when Renn was called Nit. Leaves out any address that isn't exactly
+    /// that of this file of this session in `repo`.
     private static func hosted(_ pins: [PinItem], of sessionID: String, in repo: GitHubRepository) -> [String: String] {
         let start = filesURL(in: repo)
         return pins.reduce(into: [:]) { urls, pin in
             for path in screenshots(of: [pin]) {
-                guard let url = pin.uploadedAssetURLs[path], url.hasPrefix(start), url.hasSuffix(suffix(path, sessionID)),
-                      url.dropFirst(start.count).dropLast(suffix(path, sessionID).count).wholeMatch(of: /[0-9a-f]{40}/) != nil
+                guard let url = pin.uploadedAssetURLs[path], url.hasPrefix(start),
+                      let suffix = ["renn", "nit"].map({ suffix(path, sessionID, folder: $0) }).first(where: url.hasSuffix),
+                      url.dropFirst(start.count).dropLast(suffix.count).wholeMatch(of: /[0-9a-f]{40}/) != nil
                 else { continue }
                 urls[path] = url
             }
@@ -306,7 +310,7 @@ struct GitHubClient: Sendable {
 
 // MARK: - Requests
 
-/// What Nit asks of one repository.
+/// What Renn asks of one repository.
 private struct API {
     static let pageSize = 100
 
@@ -349,24 +353,24 @@ private struct API {
         }
 
         /// Whether this is the issue filed with `key`: its footer must be the very last line.
-        func isMarked(_ key: String) -> Bool { pullRequest == nil && lastLine(of: body) == LinearClient.marker(key) }
+        func isMarked(_ key: String) -> Bool { pullRequest == nil && LinearClient.isMarker(lastLine(of: body), LinearClient.marker(key)) }
     }
 
     static func unmarked(_ name: String) -> NitError {
-        .githubRequestFailed("\(name) doesn’t end with this session’s Nit marker, so it was left unchanged.")
+        .githubRequestFailed("\(name) doesn’t end with this session’s Renn marker, so it was left unchanged.")
     }
 
     private var root: String { "https://api.github.com/repos/\(repo.name)" }
 
-    /// The issue with this number, if it is still the one filed with `key`. One that was transferred can come back with
+    /// The issue with this number and its key, if it is still the one filed with any of `keys`. One that was transferred can come back with
     /// the number it has elsewhere, which means a different issue here.
-    func issue(_ number: Int, markedWith key: String, name: String) async throws -> Issue {
+    func issue(_ number: Int, markedWith keys: [String], name: String) async throws -> (issue: Issue, key: String) {
         let issue: Issue = try await send("GET", "issues/\(number)")
         guard issue.number == number, Self.isSame(issue.repositoryUrl, root),
               Self.isSame(issue.htmlUrl, "https://github.com/\(repo.name)/issues/\(number)")
         else { throw NitError.githubRequestFailed("\(name) was moved to another repository, so it was left unchanged.") }
-        guard issue.isMarked(key) else { throw Self.unmarked(name) }
-        return issue
+        guard let key = keys.first(where: issue.isMarked) else { throw Self.unmarked(name) }
+        return (issue, key)
     }
 
     /// GitHub ignores case in names.
@@ -389,32 +393,33 @@ private struct API {
         found.sort { $0.issue.number < $1.issue.number }
         guard Set(found.map(\.key)).count == found.count else {
             throw NitError.githubRequestFailed(
-                "\(found.map { "#\($0.issue.number)" }.joined(separator: ", ")) end with the same Nit marker, so it isn’t clear which one is yours. Remove it from the copy."
+                "\(found.map { "#\($0.issue.number)" }.joined(separator: ", ")) end with the same Renn marker, so it isn’t clear which one is yours. Remove it from the copy."
             )
         }
         return found
     }
 
     /// The context comment of `issue`, which must end with its marker. Nil when there is none.
-    /// - Parameter id: The one Nit wrote. If that wasn't saved, it is the only one with the marker, by whoever filed the
+    /// - Parameter id: The one Renn wrote. If that wasn't saved, it is the only one with the marker, by whoever filed the
     ///   issue; anything else may be someone's copy.
     func contextComment(of issue: Issue, key: String, id: Int? = nil) async throws -> Comment? {
         let marker = LinearClient.contextMarker(key)
         if let id {
             let comment: Comment
             do { comment = try await send("GET", "issues/comments/\(id)") } catch NitError.githubRequestFailed(_, status: 404) { return nil }
-            guard comment.id == id, Self.isSame(comment.issueUrl, "\(root)/issues/\(issue.number)"), lastLine(of: comment.body) == marker else {
+            guard comment.id == id, Self.isSame(comment.issueUrl, "\(root)/issues/\(issue.number)"),
+                  LinearClient.isMarker(lastLine(of: comment.body), marker) else {
                 throw NitError.githubRequestFailed("Someone changed it, so it was left unchanged.")
             }
             return comment
         }
         var found: [Comment] = []
         try await forEachPage(of: "issues/\(issue.number)/comments?") { (page: [Comment]) in
-            found += page.filter { lastLine(of: $0.body) == marker }
+            found += page.filter { LinearClient.isMarker(lastLine(of: $0.body), marker) }
             return true
         }
         guard found.count <= 1, found.allSatisfy({ $0.user != nil && $0.user == issue.user }) else {
-            throw NitError.githubRequestFailed("It isn’t clear which comment is Nit’s, so all were left unchanged.")
+            throw NitError.githubRequestFailed("It isn’t clear which comment is Renn’s, so all were left unchanged.")
         }
         return found.first
     }
@@ -424,22 +429,22 @@ private struct API {
     }
 
     /// The latest commit on the branch for screenshots, and its tree. Nil when there is no such branch. Throws when it
-    /// holds anything but Nit's screenshots.
+    /// holds anything but Renn's screenshots.
     func assetsHead() async throws -> Head? {
         let reference: Reference
         do { reference = try await send("GET", "git/ref/\(Self.branch)") } catch NitError.githubRequestFailed(_, status: 404) { return nil }
         let head = reference.object.sha
         let latest: Commit = try await send("GET", "git/commits/\(head)")
         let tree: Tree = try await send("GET", "git/trees/\(latest.tree.sha)")
-        guard latest.message.hasPrefix(Self.commitPrefix), tree.tree.map(\.path) == ["nit"], tree.tree[0].type == "tree" else {
+        guard latest.message.hasPrefix(Self.commitPrefix), tree.tree.map(\.path) == ["renn"], tree.tree[0].type == "tree" else {
             throw NitError.githubRequestFailed(
-                "\(repo.name) has a \(GitHubClient.assetsBranch) branch that Nit didn’t make, so nothing was uploaded. Rename that branch first."
+                "\(repo.name) has a \(GitHubClient.assetsBranch) branch that Renn didn’t make, so nothing was uploaded. Rename that branch first."
             )
         }
         return (head, latest.tree.sha)
     }
 
-    private static let branch = "heads/\(GitHubClient.assetsBranch)", commitPrefix = "Nit: upload "
+    private static let branch = "heads/\(GitHubClient.assetsBranch)", commitPrefix = "Renn: upload "
 
     /// Adds files to the branch for screenshots, or starts it with them, without any history. Returns the commit.
     func commit(_ files: [[String: String]], on head: Head?) async throws -> String {

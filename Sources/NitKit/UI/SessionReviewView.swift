@@ -1242,14 +1242,14 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
 
     private func makeWindow() -> NSWindow {
         let window = EditableWindow.onCanvas(
-            title: "Nit Review",
+            title: "Renn Review",
             size: NSSize(width: 1000, height: 700),
             minSize: NSSize(width: 820, height: 540),
             styleMask: [.resizable, .miniaturizable]
         )
         window.delegate = self
         window.center()
-        window.setFrameAutosaveName("NitReview")
+        window.setFrameAutosaveName("RennReview")
         return window
     }
 

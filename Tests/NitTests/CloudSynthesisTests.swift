@@ -30,7 +30,7 @@ private final class Gate: Sendable {
     }
 }
 
-private let nowhere = URL(filePath: "/nonexistent/nit-session")
+private let nowhere = URL(filePath: "/nonexistent/renn-session")
 
 private let unavailable = FakePolisher(availability: .unavailable(reason: "No"))
 
@@ -638,7 +638,7 @@ extension ScreenshotTests {
         old["writingProvider"] = provider
         let decoded = try JSONDecoder().decode(NitSettings.self, from: JSONEncoder().encode(old))
         // As the app itself reads them.
-        defaults.set(old, forKey: "nit.settings")
+        defaults.set(old, forKey: "renn.settings")
         var settings = store.load()
         #expect(decoded == settings && settings.linearTeamKey == "ACME" && settings.maxKeyframeWidth == 1280)
         #expect(settings.writingProvider.rawValue == provider ?? "appleOnDevice" && settings.sendScreenshotsToCloudLLM == sends)
@@ -781,7 +781,7 @@ extension ScreenshotTests {
                 $0.transcriptSegments = session.transcriptSegments
                 $0.summary = session.summary
             }
-            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nit_get_session","arguments":{"sessionId":"\#(id)"}}}"#
+            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"renn_get_session","arguments":{"sessionId":"\#(id)"}}}"#
             let answer = try #require(await MCPServer.handleRequestLine(request, store: store))
             #expect(answer.contains("## Summary") && answer.contains("Export is broken.") && !answer.contains("hunter2"))
         }
@@ -1356,7 +1356,7 @@ extension ScreenshotTests {
             }
             if how == "delete" { try await store.updateSession(model.session.id) { $0.transcriptSegments = [] } }
             for tool in ["get_session\",\"arguments\":{\"sessionId\":\"\(model.session.id)\"}", "list_sessions\",\"arguments\":{}"] {
-                let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nit_\(tool)}}"
+                let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"renn_\(tool)}}"
                 exports.append(try #require(await MCPServer.handleRequestLine(request, store: store)))
             }
             for text in exports {

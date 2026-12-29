@@ -383,7 +383,7 @@ extension OnDeviceAvailability {
     }
 }
 
-/// What `@Generable` and `@Guide` would write. By hand because their macro plugin ships only with Xcode, and Nit
+/// What `@Generable` and `@Guide` would write. By hand because their macro plugin ships only with Xcode, and Renn
 /// builds with the Command Line Tools.
 @available(macOS 26.0, *)
 private struct GeneratedTicket: Generable {

@@ -225,7 +225,7 @@ private final class Attempts: @unchecked Sendable {
                 try Data().write(to: weights)
                 let cache = WhisperModelManager.downloadCacheFolder(variant, in: base)
                 try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-                try Data().write(to: folder.appending(path: ".nit-complete"))
+                try Data().write(to: folder.appending(path: ".renn-complete"))
             },
             load: { _, _ in throw ModelFailure.broken }
         ))
@@ -276,7 +276,7 @@ private final class Attempts: @unchecked Sendable {
         let model = brokenModel(base, Attempts())
         let other = WhisperModelManager.modelFolder(.accurate, in: base)
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
-        try Data().write(to: other.appending(path: ".nit-complete"))
+        try Data().write(to: other.appending(path: ".renn-complete"))
         let removal = Task { await model.remove() }
         await waitUntil { model.isRemoving }
         model.select(.accurate)

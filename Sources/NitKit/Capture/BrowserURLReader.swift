@@ -1,7 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// Reads the active tab's URL from the browsers Nit knows, already sanitized.
+/// Reads the active tab's URL from the browsers Renn knows, already sanitized.
 /// Returns nil on any failure (Automation not granted, no window, slow browser) and never waits past `deadline`.
 /// The first read of each browser triggers macOS's one-time Automation prompt. Browsers without AppleScript, like
 /// Strawberry and Firefox, are read through Accessibility instead.
@@ -93,7 +93,7 @@ public actor BrowserURLReader {
 
 /// Confines `NSAppleScript`, which isn't thread-safe, to one background queue. Scripts are compiled once.
 private final class ScriptRunner: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.nit.browser-url", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.renn.browser-url", qos: .userInitiated)
     private var compiled: [String: NSAppleScript] = [:]
 
     func run(_ expressions: [String], targeting bundleID: String) async -> String? {
@@ -140,7 +140,7 @@ enum AccessibilityURLReader {
     private static let maxNodes = 250
     private static let maxDepth = 14
     static let maxChildren = 40
-    private static let queue = DispatchQueue(label: "com.nit.browser-url.ax", qos: .userInitiated)
+    private static let queue = DispatchQueue(label: "com.renn.browser-url.ax", qos: .userInitiated)
 
     static func url(of bundleID: String) async -> String? {
         guard !IsSecureEventInputEnabled(), AXIsProcessTrusted(),

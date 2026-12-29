@@ -100,7 +100,7 @@ private final class ReviewHost {
 private func makeReview(_ pins: [PinItem], host: ReviewHost) -> SessionReviewModel {
     SessionReviewModel(
         session: QASession(id: "s", pins: pins),
-        directory: URL(fileURLWithPath: "/tmp/nit-review"),
+        directory: URL(fileURLWithPath: "/tmp/renn-review"),
         totalBytes: 0,
         groupIssues: false,
         actions: host.actions
@@ -141,7 +141,7 @@ private func type(_ text: String, into keyPath: WritableKeyPath<PinItem, String>
 
             #expect(!text(at: base.appendingPathComponent("latest.json")).contains("Deselected"))
             #expect(titles(await store.listSessions()) == ["Visible"])
-            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nit_list_sessions"}}"#
+            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"renn_list_sessions"}}"#
             let reply = try #require(await MCPServer.handleRequestLine(request, store: store))
             #expect(reply.contains("Visible"))
             #expect(!reply.contains("Deselected"))
@@ -204,7 +204,7 @@ private func linearText(of pin: PinItem) -> String {
         let segments = [TranscriptSegment(offsetSeconds: 1, text: spoken), TranscriptSegment(offsetSeconds: 5, text: "Bye")]
         let model = SessionReviewModel(
             session: QASession(id: "s", transcriptSegments: segments),
-            directory: URL(fileURLWithPath: "/tmp/nit-review"), totalBytes: 0, groupIssues: false, actions: host.actions
+            directory: URL(fileURLWithPath: "/tmp/renn-review"), totalBytes: 0, groupIssues: false, actions: host.actions
         )
         model.transcriptBinding(segments[0].id).wrappedValue = "The save button broke"
         model.removeTranscriptSegment(segments[1].id)
@@ -346,7 +346,7 @@ private func linearText(of pin: PinItem) -> String {
             )
             try await store.updateSession(created.id) { $0.pins[0].annotatedImagePath = "../../victim.png" }
 
-            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nit_get_session","arguments":{"sessionId":"\#(created.id)"}}}"#
+            let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"renn_get_session","arguments":{"sessionId":"\#(created.id)"}}}"#
             let reply = try #require(await MCPServer.handleRequestLine(request, store: store))
             #expect(!reply.contains("victim"))
             #expect(!reply.contains(#""type":"image""#))
