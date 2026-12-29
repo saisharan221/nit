@@ -204,13 +204,17 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
         }
     }
 
-    @Test func listsThreeToolsWithSchemas() async throws {
+    @Test func listsToolsWithSchemas() async throws {
         try await withStore { store in
             let json = try await call(store, "tools/list")
             let tools = try #require((json["result"] as? [String: Any])?["tools"] as? [[String: Any]])
             #expect(tools.map { $0["name"] as? String } == [
                 "renn_list_sessions", "renn_get_latest_session", "renn_get_session",
+                "renn_recall", "renn_get_project_context", "renn_save_note", "renn_delete_note",
             ])
+            func hints(_ name: String) -> [Bool?] { tools.map { ($0["annotations"] as? [String: Bool])?[name] } }
+            #expect(hints("readOnlyHint") == [true, true, true, true, true, false, false])
+            #expect(hints("destructiveHint") == [false, false, false, false, false, false, true])
             let schema = try #require(tools[2]["inputSchema"] as? [String: Any])
             #expect(schema["type"] as? String == "object")
             #expect(schema["required"] as? [String] == ["sessionId"])

@@ -305,9 +305,26 @@ import Testing
                 "linearTeamKey": 123, "sendScreenshotsToCloudLLM": true, "keepsWritingOnDevice": "x",
                 "transcriptionProvider": "openai", "disconnectedAgentApps": ["cursor", 1],
             ] as [String: Any], forKey: "renn.settings")
-            let settings = SettingsStore(defaults: new).load()
+            var settings = SettingsStore(defaults: new).load()
             #expect(settings.sendScreenshotsToCloudLLM && settings.keepsWritingOnDevice && settings.keepsTranscriptionLocal)
             #expect(settings.transcriptionProvider == .local && settings.disconnectedAgentApps == ["cursor"])
+
+            let toggles: [(name: String, path: KeyPath<NitSettings, Bool>)] = [
+                ("autoNarrateOnStart", \.autoNarrateOnStart), ("autoListenOnPin", \.autoListenOnPin),
+                ("recordSessionVideo", \.recordSessionVideo), ("webBridgeEnabled", \.webBridgeEnabled),
+            ]
+            for (name, _) in toggles {
+                for (value, expected) in [(true, true), (false, false), ("damaged", false), (nil, false)] as [(Any?, Bool)] {
+                    var raw = Dictionary(uniqueKeysWithValues: toggles.map { ($0.name, !expected as Any) })
+                    raw["linearTeamKey"] = 123
+                    raw[name] = value
+                    new.set(raw, forKey: "renn.settings")
+                    settings = SettingsStore(defaults: new).load()
+                    for toggle in toggles {
+                        #expect(settings[keyPath: toggle.path] == (toggle.name == name ? expected : !expected), "\(toggle.name)")
+                    }
+                }
+            }
         }
     }
 

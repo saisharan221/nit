@@ -81,34 +81,43 @@ private extension AgentApp {
     }
 }
 
-/// Renn's own mark, `//r`: two obsidian strokes, white in the dark, and a Guards Red r. Same geometry as the app icon.
+/// Renn's own mark: two corners of a viewfinder around five sound bars, the middle one Guards Red. Same geometry as the app
+/// icon, in a 32 by 32 box.
 struct NitMark: View {
-    var height: CGFloat = 14
+    var size: CGFloat = 20
 
-    private static let size = CGSize(width: 530, height: 430)
-    private static let strokes = Path { path in
-        for x in [0.0, 126] {
-            path.addLines([CGPoint(x: x + 208, y: 0), CGPoint(x: x + 277, y: 0), CGPoint(x: x + 70, y: 430), CGPoint(x: x, y: 430)])
-            path.closeSubpath()
+    private static let corners = Path { path in
+        path.move(to: CGPoint(x: 4.5, y: 11.5))
+        path.addLine(to: CGPoint(x: 4.5, y: 6.5))
+        path.addCurve(to: CGPoint(x: 6.5, y: 4.5), control1: CGPoint(x: 4.5, y: 5.4), control2: CGPoint(x: 5.4, y: 4.5))
+        path.addLine(to: CGPoint(x: 11.5, y: 4.5))
+        path.move(to: CGPoint(x: 27.5, y: 20.5))
+        path.addLine(to: CGPoint(x: 27.5, y: 25.5))
+        path.addCurve(to: CGPoint(x: 25.5, y: 27.5), control1: CGPoint(x: 27.5, y: 26.6), control2: CGPoint(x: 26.6, y: 27.5))
+        path.addLine(to: CGPoint(x: 20.5, y: 27.5))
+    }
+    private static let bars = Path { path in
+        for (x, top) in [(9, 14), (12.5, 11.5), (19.5, 11.5), (23, 14)] {
+            path.move(to: CGPoint(x: x, y: top))
+            path.addLine(to: CGPoint(x: x, y: 32 - top))
         }
     }
-    private static let curve = Path { path in
-        path.move(to: CGPoint(x: 253, y: 430))
-        path.addLine(to: CGPoint(x: 316, y: 297))
-        path.addCurve(to: CGPoint(x: 530, y: 171), control1: CGPoint(x: 356, y: 213), control2: CGPoint(x: 428, y: 171))
-        path.addLine(to: CGPoint(x: 530, y: 236))
-        path.addCurve(to: CGPoint(x: 377, y: 322), control1: CGPoint(x: 452, y: 236), control2: CGPoint(x: 406, y: 262))
-        path.addLine(to: CGPoint(x: 324, y: 430))
-        path.closeSubpath()
+    private static let center = Path { path in
+        path.move(to: CGPoint(x: 16, y: 8.2))
+        path.addLine(to: CGPoint(x: 16, y: 23.8))
     }
 
     var body: some View {
         Canvas { context, size in
-            context.scaleBy(x: size.width / Self.size.width, y: size.height / Self.size.height)
-            context.fill(Self.strokes, with: .color(NitTheme.markStroke))
-            context.fill(Self.curve, with: .color(NitTheme.guardsRed))
+            context.scaleBy(x: size.width / 32, y: size.height / 32)
+            func stroke(_ path: Path, _ color: Color, _ width: CGFloat) {
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
+            }
+            stroke(Self.corners, NitTheme.markStroke, 1.8)
+            stroke(Self.bars, NitTheme.markStroke, 1.85)
+            stroke(Self.center, NitTheme.guardsRed, 2)
         }
-        .frame(width: height * Self.size.width / Self.size.height, height: height)
+        .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 }

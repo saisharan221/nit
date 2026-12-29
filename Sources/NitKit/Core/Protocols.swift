@@ -165,6 +165,10 @@ public enum NitError: LocalizedError, Equatable, Sendable {
     /// The same for a service that writes tickets.
     case writingFailed(String)
     case storageFailed(String)
+    /// Carries the whole explanation.
+    case noteRejected(String)
+    /// Nothing could be looked up, which is not the same as finding nothing.
+    case memoryUnavailable(String)
     /// Carries the whole explanation, without the key.
     case credentialsFailed(String)
     /// A recording of the user's voice that should be gone is still in this folder.
@@ -199,9 +203,11 @@ public enum NitError: LocalizedError, Equatable, Sendable {
             "Renn needs \(permission.label) permission. Enable it in System Settings → Privacy & Security."
         case .captureFailed(let reason): "Couldn't capture the screen: \(reason)"
         case .voiceUnavailable(let reason): "Dictation is unavailable: \(reason)"
-        case .transcriptionFailed(let reason), .writingFailed(let reason), .credentialsFailed(let reason): reason
+        case .transcriptionFailed(let reason), .writingFailed(let reason), .credentialsFailed(let reason),
+             .noteRejected(let reason): reason
         case .audioNotDeleted(let folder):
             "A recording of your voice couldn't be deleted. Renn tries again when it next opens, or delete it yourself in \(folder)"
+        case .memoryUnavailable(let reason): "Renn’s memory is unavailable, so nothing was looked up. Try again in a moment. (\(reason))"
         case .storageFailed(let reason): "Couldn't save or read session files: \(reason)"
         case .webBridgeFailed(let port, let reason): "Web Bridge couldn't listen on port \(port): \(reason)"
         case .sessionNotFound(let id): "No session found for “\(id)”."

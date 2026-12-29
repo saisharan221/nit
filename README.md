@@ -83,6 +83,10 @@ Your agent gets the full timestamped transcript, annotated Retina screenshots, p
   <img src="docs/images/settings-ai-apps.png" width="720" alt="Renn Settings showing AI Apps with real brand logos for Claude Desktop, Claude Code, Codex, Cursor, Antigravity and VS Code and one-click Connect buttons">
 </p>
 
+### It remembers
+
+Every session adds to a memory on your Mac that all your AI apps share. Ask *"what did I say about the billing page?"*, or let your agent look up a project before it changes anything. Click **Save as rule** on a highlight, or tell your agent a preference that should last, and every later session on that project starts with it. Review also shows when you have pinned something on the same page before.
+
 ## Or ship structured tickets to Linear or GitHub Issues
 
 - **Clean to read, complete to act on:** the description keeps to what you saw, what you expected, the page link, and one annotated screenshot. The first comment adds the zoomed crop, click-by-click repro steps, and (with the optional [Web Bridge](#optional-web-bridge)) the exact React component, console errors, and failed API calls.
@@ -116,7 +120,7 @@ Drop [`web/renn-bridge.js`](web/renn-bridge.js) into your **local dev app** (or 
 }
 ```
 
-Exposes three read-only tools: `renn_get_latest_session`, `renn_get_session`, and `renn_list_sessions`. Renn doesn't even need to be running.
+Reads sessions with `renn_get_latest_session`, `renn_get_session` and `renn_list_sessions`, and memory with `renn_recall` and `renn_get_project_context`. `renn_save_note` saves a rule for a project and `renn_delete_note` removes it. Renn doesn't even need to be running.
 
 ```sh
 alias renn=/Applications/Renn.app/Contents/MacOS/Renn
@@ -139,8 +143,9 @@ renn --show <id>   # specific session as Markdown
 - **Your voice isn't kept:** The recording is deleted as soon as it is transcribed, or if that fails, you quit, or the app crashes (at the next launch).
 - **On-device rewrite:** On macOS 26 with Apple Intelligence, dictated highlights become clear tickets, and every session gets a short title, with Apple's local model. No API key, no download, nothing leaves your Mac.
 - **Optional cloud summaries:** Choose Anthropic, OpenAI or Groq under **Settings → Voice & Capture → Ticket summaries** to have the whole walkthrough written up at once, with a summary on top. OpenAI and Anthropic also look at your annotated screenshots, so "this button here" becomes the button's real name. They get redacted transcript text, page details, recent steps and up to 6 annotated screenshots; Groq gets no screenshots, and none of them get audio. Turn off **Include annotated screenshots** to send only text. Adding an OpenAI or Groq key for speech turns this on too; pick **Apple Intelligence** to stay offline. If the service fails, Apple's model takes over.
-- **No cloud backend:** Everything lives in `~/.renn/sessions/` until you choose to copy, pull via MCP, or ship to Linear or GitHub.
+- **No cloud backend:** Everything lives in `~/.renn/` until you choose to copy, pull via MCP, or ship to Linear or GitHub.
 - **Automatic scrubbing:** Recognized tokens, keys, and OAuth redirect parameters are redacted from URLs and transcripts before saving. Raw keystrokes are never logged, and video/keyframes pause automatically during macOS Secure Input (password fields).
+- **Memory follows your sessions:** `~/.renn/memory.sqlite` (`0600`) holds only what an export would show. Delete a session or highlight and its words are erased from the file too. Rules you saved stay.
 - **You control what leaves your Mac:** Uncheck highlights or delete any line of your transcript in Review before exporting — removed speech is cleared from linked highlights too.
 
 </details>

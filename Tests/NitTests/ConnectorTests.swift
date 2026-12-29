@@ -645,6 +645,28 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     }
 }
 
+extension FormerServerTests {
+    /// Disconnected in Nit or Renn, so neither may stay, even next to someone else's `renn`.
+    @Test func removesNitFromDisconnectedAppsAtLaunch() throws {
+        try withHome { home in
+            let nit = #""nit": {"command": "/Applications/Nit.app/Contents/MacOS/Nit", "args": ["--mcp"]}"#
+            let other = #""linear": {"command": "npx", "args": []}"#, foreign = #""renn": {"command": "npx", "args": ["renn-mcp"]}"#
+            let custom = #"{"mcpServers": {"nit": {"command": "npx", "args": ["nit-mcp"]}}}"#
+            try home.write("{\"mcpServers\": {\(nit), \(other)}}", to: .claudeCode)
+            try home.write("{\"mcpServers\": {\(nit), \(foreign)}}", to: .cursor)
+            try home.write(custom, to: .claudeDesktop)
+            try home.write("[mcp_servers.nit]\ncommand = \"/Applications/Nit.app/Contents/MacOS/Nit\"\nargs = [\"--mcp\"]\nenabled = false\n", to: .codex)
+            try home.makeFolder(".claude/skills/nit")
+            try Data("\(AgentConnector.formerSkillMarker)\n".utf8).write(to: home.url.appending(path: ".claude/skills/nit/SKILL.md"))
+            #expect(home.connector().connectAtLaunch(disconnected: Set(AgentApp.allCases)) == AgentConnectionResult())
+            #expect(try !home.text(.claudeCode).contains("nit") && home.text(.claudeCode).contains(other))
+            #expect(try !home.text(.cursor).contains("Nit.app") && home.text(.cursor).contains(foreign))
+            #expect(try home.text(.claudeDesktop) == custom && !home.text(.codex).contains("nit"))
+            #expect(!home.exists(".claude/skills/nit") && !home.exists(".claude/skills/renn"))
+        }
+    }
+}
+
 @Suite struct ConnectAllDetectedTests {
     private static let conflict = #"{"mcpServers": {"renn": {"command": "npx", "args": ["renn-mcp"]}}}"#
 

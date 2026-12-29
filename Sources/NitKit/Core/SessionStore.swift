@@ -1,19 +1,23 @@
 import Darwin
 import Foundation
+import os
 
 /// Sole owner of `~/.renn/`, except for the API keys in `CredentialsStore`. Disk is the only source of truth: every mutation loads, changes and atomically
 /// rewrites `session.json`, so a crash loses nothing and the separate `--mcp` process always reads current data.
+/// `MemoryStore` keeps a searchable copy in step.
 /// Every write is redacted here, so no caller can persist an unscrubbed note, title, transcript or URL.
 public actor SessionStore {
     public static let defaultBaseURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".renn", isDirectory: true)
 
     public nonisolated let baseURL: URL
+    nonisolated let memory: MemoryStore
     private var maxUnpinnedKeyframes: Int
     private let fileManager = FileManager.default
     /// Held from the start of a recording until everything said in it has been read.
     private var locks: [String: SessionLock] = [:]
 
+    private static let sessionName = "session.json"
     private static let bundleName = "bundle.md"
     private static let videoName = "recording.mp4"
     private nonisolated var sessionsURL: URL { baseURL.appendingPathComponent("sessions", isDirectory: true) }
@@ -24,7 +28,12 @@ public actor SessionStore {
         baseURL: URL = SessionStore.defaultBaseURL,
         maxUnpinnedKeyframes: Int = NitSettings().maxUnpinnedKeyframes
     ) {
+        self.init(baseURL: baseURL, maxUnpinnedKeyframes: maxUnpinnedKeyframes, memory: MemoryStore(baseURL: baseURL))
+    }
+
+    init(baseURL: URL, maxUnpinnedKeyframes: Int = NitSettings().maxUnpinnedKeyframes, memory: MemoryStore) {
         self.baseURL = baseURL
+        self.memory = memory
         self.maxUnpinnedKeyframes = max(1, maxUnpinnedKeyframes)
     }
 
@@ -85,7 +94,8 @@ public actor SessionStore {
         try write(frame.jpegData, to: keyframe.relativePath, inSession: sessionID)
         session.keyframes.append(keyframe)
         let evicted = evictExcessKeyframes(from: &session)
-        try write(session)
+        // Memory has nothing about keyframes, and there is one every few seconds.
+        try write(session, remembering: false)
         deleteAssets(evicted.map(\.relativePath), in: directory)
         return keyframe
     }
@@ -253,7 +263,7 @@ public actor SessionStore {
     public func removePin(id: UUID, sessionID: String) throws -> QASession {
         var session = try loadSession(id: sessionID)
         guard let removed = session.pins.first(where: { $0.id == id }) else { return session }
-        session.pins.removeAll { $0.id == id }
+        session.removePin(id)
         session.clearGeneratedText()
         _ = session.restoreOwnText()
         let referenced = Set(session.pins.compactMap(\.beforeKeyframePath))
@@ -293,9 +303,11 @@ public actor SessionStore {
 
     // MARK: Reading
 
-    public func loadSession(id: String) throws -> QASession {
-        let url = try validatedDirectory(for: id).appendingPathComponent("session.json")
-        guard fileManager.fileExists(atPath: url.path) else { throw NitError.sessionNotFound(id) }
+    public func loadSession(id: String) throws -> QASession { try readSession(id: id) }
+
+    private nonisolated func readSession(id: String) throws -> QASession {
+        let url = try validatedDirectory(for: id).appendingPathComponent(Self.sessionName)
+        guard FileManager.default.fileExists(atPath: url.path) else { throw NitError.sessionNotFound(id) }
         let session = try storage { try JSONDecoder.nit.decode(QASession.self, from: Data(contentsOf: url)) }
         // Its asset paths are trusted relative to this folder, so it must really be this folder's session.
         guard session.id == id else { throw NitError.storageFailed("\(id)/session.json is for “\(session.id)”.") }
@@ -336,6 +348,7 @@ public actor SessionStore {
         let directory = try validatedDirectory(for: id)
         guard fileManager.fileExists(atPath: directory.path) else { throw NitError.sessionNotFound(id) }
         try storage { try fileManager.removeItem(at: directory) }
+        updateMemory(of: id)
         release(id)
         try repairLatest()
     }
@@ -351,7 +364,67 @@ public actor SessionStore {
         return expired.count
     }
 
+    // MARK: Memory
+
+    /// Brings memory in line with the sessions on disk: those that came from Nit, changed while memory couldn't be written,
+    /// or are gone. Quick when nothing changed. Reads files itself, so a first run never keeps the actor from recording.
+    nonisolated func syncMemory() throws {
+        for id in try outdatedMemories() { try syncMemory(of: id) }
+    }
+
+    /// Looks something up, never in a memory that is behind the disk: that could bring up what the user deleted. Checked
+    /// again afterwards, since a session or a rule may go while this reads.
+    nonisolated func recall<T>(_ read: (MemoryStore) throws -> T) throws -> T {
+        // Each try takes milliseconds, and only constant deleting makes for more than one or two.
+        for _ in 0..<10 {
+            try syncMemory()
+            let erasures = try memory.erasures()
+            let result = try read(memory)
+            // Another copy of Renn may have deleted a session from both, so they agree again. The count tells, and comes last,
+            // so it covers the comparison too.
+            if try outdatedMemories().isEmpty, try memory.erasures() == erasures { return result }
+        }
+        throw NitError.memoryUnavailable("sessions are being changed")
+    }
+
+    /// Sessions that memory has another version of than the disk, or that only one of them has.
+    private nonisolated func outdatedMemories() throws -> [String] {
+        let found: [String]
+        do {
+            found = try FileManager.default.contentsOfDirectory(atPath: sessionsURL.path)
+        } catch CocoaError.fileReadNoSuchFile {
+            found = []
+        } catch {
+            throw NitError.memoryUnavailable(error.localizedDescription)
+        }
+        let indexed = try memory.indexedSessions()
+        return Set(found.filter(Self.isValidID)).union(indexed.keys).sorted(by: >).filter { changed($0) != indexed[$0] }
+    }
+
+    private nonisolated func syncMemory(of id: String) throws {
+        try memory.sync(id) {
+            // Before reading, so a change right after counts as one.
+            changed(id).map { (try? readSession(id: id), $0) }
+        }
+    }
+
+    /// Never fails a save or a deletion. `recall` makes up for it, or refuses to answer.
+    private func updateMemory(of id: String) {
+        do { try syncMemory(of: id) } catch {
+            Self.logger.error("Remembering session \(id) failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// When the file of the session last changed in any way, in nanoseconds. Nil if there is none.
+    private nonisolated func changed(_ id: String) -> Int64? {
+        var info = stat()
+        guard Self.isValidID(id), stat(directory(for: id).appendingPathComponent(Self.sessionName).path, &info) == 0 else { return nil }
+        return Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
+    }
+
     // MARK: - Private
+
+    private static let logger = Logger(subsystem: "com.renn", category: "store")
 
     /// Points `latest.*` at the newest remaining session after a deletion.
     private func repairLatest() throws {
@@ -411,10 +484,11 @@ public actor SessionStore {
 
     /// The persistence boundary: returns the redacted session that was actually written.
     @discardableResult
-    private func write(_ session: QASession) throws -> QASession {
+    private func write(_ session: QASession, remembering: Bool = true) throws -> QASession {
         let session = session.redacted()
         let data = try storage { try JSONEncoder.nit.encode(session) }
-        try write(data, to: "session.json", inSession: session.id)
+        try write(data, to: Self.sessionName, inSession: session.id)
+        if remembering { updateMemory(of: session.id) }
         return session
     }
 
@@ -435,12 +509,12 @@ public actor SessionStore {
         try storage { try data.write(to: url, options: .atomic) }
     }
 
-    private func storage<T>(_ body: () throws -> T) throws -> T {
+    private nonisolated func storage<T>(_ body: () throws -> T) throws -> T {
         do { return try body() } catch { throw NitError.storageFailed(error.localizedDescription) }
     }
 
     /// IDs arrive from MCP clients and the CLI, so reject anything that could escape `sessions/`.
-    private func validatedDirectory(for id: String) throws -> URL {
+    private nonisolated func validatedDirectory(for id: String) throws -> URL {
         guard Self.isValidID(id) else { throw NitError.sessionNotFound(id) }
         return directory(for: id)
     }
@@ -512,6 +586,9 @@ public actor SessionStore {
         defer { free(resolved) }
         return String(cString: resolved)
     }
+
+    /// Exactly what `makeID` makes, like `20261227-203436-e7ea95`, so an ID that was cut short is none.
+    static func isGeneratedID(_ id: String) -> Bool { id.wholeMatch(of: /[0-9]{8}-[0-9]{6}-[0-9a-f]{6}/) != nil }
 
     private static func makeID(for date: Date) -> String {
         let formatter = DateFormatter()

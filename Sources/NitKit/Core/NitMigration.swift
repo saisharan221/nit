@@ -9,8 +9,13 @@ enum NitMigration {
     private static let logger = Logger(subsystem: "com.renn", category: "migration")
 
     private static let settingsMigratedKey = "renn.migratedNitSettings"
-    /// Lists the sessions that came over, one per line.
     static let copiedSessionsName = ".copied-nit-sessions"
+
+    /// The sessions that came over. JSON, so a file that was cut short can't pass for a shorter list.
+    private struct CopiedSessions: Codable {
+        var version = 1
+        var migrated: [String]
+    }
 
     /// Call before anything reads the settings, and never for `--mcp`.
     static func run() {
@@ -39,11 +44,15 @@ enum NitMigration {
         let source = nit.appendingPathComponent("sessions", isDirectory: true)
         let target = new.appendingPathComponent("sessions", isDirectory: true)
         let list = new.appendingPathComponent(copiedSessionsName)
-        let known = (try? String(contentsOf: list, encoding: .utf8))?.split(separator: "\n").map(String.init)
+        let known: [String]?
+        do { known = try copiedSessions(in: list) } catch {
+            // Copying them again could bring back what the user deleted since.
+            return logger.error("No sessions copied, since \(copiedSessionsName) can't be read: \(error.localizedDescription)")
+        }
         let waiting = Set((try? files.contentsOfDirectory(atPath: source.path)) ?? []).subtracting(known ?? []).filter { id in
             let folder = source.appendingPathComponent(id, isDirectory: true)
             let type = try? files.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType
-            return SessionStore.isValidID(id) && type == .typeDirectory && !SessionLock.isHeld(in: folder)
+            return SessionStore.isGeneratedID(id) && type == .typeDirectory && !SessionLock.isHeld(in: folder)
         }
         guard !waiting.isEmpty else { return }
 
@@ -72,11 +81,28 @@ enum NitMigration {
                     try movePaths(in: copy, from: nit, to: new)
                     try? files.moveItem(at: copy, to: place)
                 }
+                guard !copied.isEmpty else { return }
+                let written = staging.appendingPathComponent(copiedSessionsName)
+                let data = try JSONEncoder().encode(CopiedSessions(migrated: copied))
+                guard files.createFile(atPath: written.path, contents: data, attributes: [.posixPermissions: 0o600]),
+                      rename(written.path, list.path) == 0
+                else { throw CocoaError(.fileWriteUnknown) }
             }
-            try Data(copied.joined(separator: "\n").utf8).write(to: list, options: .atomic)
         } catch {
             logger.error("Copying the sessions failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Nil only if there is no list, so nothing was copied yet. One that is there but isn't a list of sessions is an error.
+    private static func copiedSessions(in list: URL) throws -> [String]? {
+        var info = stat()
+        guard lstat(list.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        let copied = try JSONDecoder().decode(CopiedSessions.self, from: Data(contentsOf: list))
+        guard copied.version == 1, copied.migrated.allSatisfy(SessionStore.isGeneratedID) else { throw CocoaError(.fileReadCorruptFile) }
+        return copied.migrated
     }
 
     /// Exports name their files with absolute paths, which would go on pointing into Nit's folder.

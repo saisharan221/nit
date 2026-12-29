@@ -46,8 +46,8 @@ enum NitTheme {
         startPoint: .top,
         endPoint: .bottom
     )
-    static let markStroke = adaptive(light: hex(0x14161C), dark: hex(0xFFFFFF))
-    static let guardsRed = Color(nsColor: hex(0xD52B1E))
+    static let markStroke = adaptive(light: hex(0x0F172A), dark: hex(0xFFFFFF))
+    static let guardsRed = adaptive(light: hex(0xD52B1E), dark: hex(0xEF4435))
     static let ink = adaptive(light: hex(0x171717), dark: hex(0xF4F4F5))
     static let inkSecondary = adaptive(light: hex(0x71717A), dark: hex(0xA1A1AA))
     static let divider = adaptive(light: hex(0xE4E4E7), dark: .white.withAlphaComponent(0.08))

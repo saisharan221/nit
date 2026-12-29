@@ -34,7 +34,9 @@ struct WalkthroughView: View {
                     Note(notice)
                 }
                 if !model.session.exportsWalkthrough {
-                    Text(model.selectedCount == 0
+                    Text(model.session.pins.isEmpty
+                        ? "You left out a highlight before you deleted it. The walkthrough covers it too, so nothing is copied or shipped."
+                        : model.selectedCount == 0
                         ? "Every highlight is unchecked, so nothing is copied or shipped."
                         : model.session.pins.contains { $0.isSelectedForExport && $0.drawsOnWholeSession }
                             ? "Only the checked highlights are copied and shipped, without the walkthrough. Their text goes back to what you said about each one."

@@ -25,6 +25,11 @@ public struct SessionReviewActions {
     public var onReexportBundle: @MainActor () async throws -> Void
     /// Shared by every review of a session, so whatever one started another can stop.
     var issueWork = IssueWork()
+    /// What earlier sessions had to say about where a highlight is, and whether it is saved as a rule.
+    var onRemember: @MainActor (PinItem) async throws -> HighlightMemory = { _ in HighlightMemory() }
+    /// Saves what a highlight says, as the user sees it, for its project. Returns the ID of the rule.
+    var onSaveRule: @MainActor (PinItem) async throws -> String = { _ in "" }
+    var onDeleteRule: @MainActor (_ ruleID: String) async throws -> Void = { _ in }
 
     /// Copying and shipping get the session as it was `reviewed`, taken the moment the user clicked. Export those words,
     /// never what was saved since.
@@ -899,7 +904,8 @@ public final class SessionReviewModel: ObservableObject {
         cancelLinearWork()
         // Stays gone even if the deletion fails: by then, more of what it was made from may be gone too.
         dropGeneratedText()
-        let pin = session.pins.remove(at: index)
+        let pin = session.pins[index]
+        session.removePin(id)
         // What was written about the others knowing this one may repeat it.
         unsavedPinIDs.formUnion(session.restoreOwnText())
         scheduleSave()
@@ -909,6 +915,8 @@ public final class SessionReviewModel: ObservableObject {
         }
         return scheduleWrite {
             do {
+                // The store has to know that it was unchecked, since that outlives it.
+                if wasUnsaved, !pin.isSelectedForExport { try await self.actions.onUpdatePin(pin) }
                 try await self.actions.onDeletePin(id)
             } catch {
                 self.session.pins.insert(pin, at: min(index, self.session.pins.count))
@@ -935,6 +943,21 @@ public final class SessionReviewModel: ObservableObject {
     }
 
     /// Copies `text` right away, outdating any copy still being prepared. Returns the same as `copyBrief()`.
+    /// Nil when it can't be read, which is not the same as nothing to remember.
+    func memory(of pin: PinItem) async -> HighlightMemory? { try? await actions.onRemember(pin) }
+
+    /// Saves what the highlight says as a rule or, given the ID of the rule it is, removes that. Returns the ID it has now.
+    func toggleRule(_ ruleID: String?, from pin: PinItem) async -> String? {
+        do {
+            guard let ruleID else { return try await actions.onSaveRule(pin) }
+            try await actions.onDeleteRule(ruleID)
+            return nil
+        } catch {
+            errorMessage = error.localizedDescription
+            return ruleID
+        }
+    }
+
     func copyText(_ text: String) -> Bool {
         do {
             return try actions.onCopyText(text, actions.onBeginCopy())
@@ -1609,6 +1632,9 @@ private struct PinDetail: View {
     @FocusState private var focusedField: Field?
     /// Set for as long as this pin is open, so clearing the field doesn't remove it mid-edit.
     @State private var showsExpected: Bool
+    /// Nil when it can't be read.
+    @State private var memory: HighlightMemory? = HighlightMemory()
+    @State private var isChangingRule = false
 
     init(model: SessionReviewModel, pin: PinItem) {
         self.model = model
@@ -1622,6 +1648,14 @@ private struct PinDetail: View {
                 VStack(alignment: .leading, spacing: 12) {
                     titleField
                     typePicker
+                    if let memory {
+                        if memory.count > 0 { SeenBefore(memory: memory) }
+                    } else {
+                        Text("Memory unavailable")
+                            .font(.system(size: 12))
+                            .foregroundStyle(NitTheme.inkSecondary)
+                            .help("Renn couldn’t look up earlier pins and rules")
+                    }
                 }
                 if let notice = model.rewriteNotice, model.noticePinID == pin.id { Note(notice) }
                 PinImageViewer(images: images)
@@ -1632,7 +1666,11 @@ private struct PinDetail: View {
                             field("Expected", prompt: "What should happen?", \.expectedBehavior, equals: .expected)
                         }
                     }
-                    if !showsExpected { addExpectedButton }
+                    HStack(spacing: 0) {
+                        if !showsExpected { addExpectedButton }
+                        Spacer(minLength: 8)
+                        if !pin.ruleText.isEmpty { saveRuleButton }
+                    }
                 }
                 if let transcript = MarkdownExporter.exportedRawVoice(of: pin) { rawVoice(transcript) }
                 CapturedContext(model: model, pin: pin)
@@ -1640,6 +1678,10 @@ private struct PinDetail: View {
             .padding(.horizontal, 24)
             .padding(.top, 8)
             .padding(.bottom, 24)
+        }
+        .task(id: pin.ruleText) {
+            let memory = await model.memory(of: pin)
+            if !Task.isCancelled { self.memory = memory }
         }
         // Polishing can fill it in while the pin is open.
         .onChange(of: pin.expectedBehavior) { _, expected in if !expected.isEmpty { showsExpected = true } }
@@ -1714,6 +1756,29 @@ private struct PinDetail: View {
         .padding(.leading, -10)
     }
 
+    private var isRule: Bool { memory?.ruleID != nil }
+
+    private var saveRuleButton: some View {
+        Button {
+            isChangingRule = true
+            Task {
+                let text = pin.ruleText
+                let ruleID = await model.toggleRule(memory?.ruleID, from: pin)
+                // Typed into meanwhile, it is no longer that rule.
+                if text == model.session.pins.first(where: { $0.id == pin.id })?.ruleText { memory?.ruleID = ruleID }
+                isChangingRule = false
+            }
+        } label: {
+            Text(isRule ? "Saved as rule" : "Save as rule").padding(.horizontal, 10).frame(height: 24)
+        }
+        .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+        .disabled(isChangingRule || memory == nil)
+        .accessibilityLabel(isRule ? "Remove rule" : "Save as rule")
+        .help(isRule ? "Click to remove this rule" : "Your AI apps follow the rules of a project whenever they work on it")
+        // Lines the label up with the field above.
+        .padding(.trailing, -10)
+    }
+
     /// Visible whenever it is exported, because it goes out word for word.
     private func rawVoice(_ transcript: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1759,6 +1824,42 @@ private struct PinDetail: View {
                 .accessibilityLabel(label)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// One quiet line, with the earlier highlights a click away.
+private struct SeenBefore: View {
+    let memory: HighlightMemory
+    @State private var showsEarlier = false
+
+    var body: some View {
+        Button { showsEarlier = true } label: {
+            Text("Seen before · \(memory.count) earlier \(memory.count == 1 ? "pin" : "pins") \(memory.place)")
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+        }
+        .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+        // Lines the label up with the title.
+        .padding(.leading, -10)
+        .popover(isPresented: $showsEarlier, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(memory.earlier.enumerated()), id: \.offset) { _, pin in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pin.title).lineLimit(2)
+                        Text(pin.date.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(NitTheme.inkSecondary)
+                    }
+                }
+                if memory.count > memory.earlier.count {
+                    Text("and \(memory.count - memory.earlier.count) more").foregroundStyle(NitTheme.inkSecondary)
+                }
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(NitTheme.ink)
+            .padding(14)
+            .frame(width: 280, alignment: .leading)
+        }
     }
 }
 

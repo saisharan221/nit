@@ -70,6 +70,45 @@ private func pinIDs(_ model: SessionReviewModel) -> [PinItem.ID] {
     model.session.pins.map(\.id)
 }
 
+/// Unchecked and deleted before the uncheck was saved, which is all the store would have known it by.
+@MainActor
+@Suite struct ExcludedWalkthroughTests {
+    @Test(arguments: [false, true])
+    func deletingAnUncheckedPinNeverBringsTheWalkthroughBack(hasAnother: Bool) async throws {
+        try await withStore { store in
+            let id = try await store.createSession().id
+            for title in hasAnother ? ["Secret plan", "Shared"] : ["Secret plan"] {
+                try await store.addPin(PinItem(title: title, appName: "Arc"), annotatedPNG: Data("png".utf8), croppedPNG: nil, sessionID: id)
+            }
+            try await store.updateSession(id) { $0.transcriptSegments = [.init(offsetSeconds: 0, text: "The narwhal launch is secret")] }
+            let model = try await review(store, sessionID: id)
+            let secret = model.session.pins[0].id
+            model.binding(secret, \.isSelectedForExport, default: true).wrappedValue = false
+            let reviewed = model.session
+            #expect(await model.delete(secret)?.value == true)
+            #expect(await model.finishEditing())
+
+            let stored = try await store.loadSession(id: id)
+            for session in [stored, model.session, stored.asReviewed(model.session), stored.asReviewed(reviewed)] {
+                #expect(!session.exportsWalkthrough && !session.canShipWalkthrough && session.hasExportableContent == hasAnother)
+                #expect(!renderedMarkdown(session, store.directory(for: id)).contains("narwhal"))
+                #expect(LinearClient.unshipped(session, pinIDs: session.pins.map(\.id)).transcriptSegments.isEmpty)
+            }
+            #expect(try store.recall { try $0.recall(.init()).entries.map(\.title) } == (hasAnother ? ["Shared"] : []))
+        }
+    }
+
+    @Test func deletingACheckedPinKeepsTheWalkthrough() async throws {
+        try await withStore { store in
+            let id = try await store.createSession().id
+            let pin = PinItem(title: "Shared", appName: "Arc")
+            try await store.addPin(pin, annotatedPNG: Data("png".utf8), croppedPNG: nil, sessionID: id)
+            try await store.updateSession(id) { $0.transcriptSegments = [.init(offsetSeconds: 0, text: "All of it")] }
+            #expect(try await store.removePin(id: pin.id, sessionID: id).canShipWalkthrough)
+        }
+    }
+}
+
 private func navigationCount(_ events: [ActionEvent]) -> Int {
     events.count { $0.kind == .navigation }
 }

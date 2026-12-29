@@ -207,6 +207,7 @@ public final class SessionController: ObservableObject {
         Task {
             await store.setMaxUnpinnedKeyframes(keyframeLimit)
             await recoverInterruptedSessions()
+            Task.detached(priority: .utility) { [store] in try? store.syncMemory() }
             await refreshRecentSessions()
             guard liveSession == nil, !isQuitting, Self.shouldShowOnboardingOnLaunch(
                 settings: settingsStore.load(),
@@ -975,6 +976,16 @@ public final class SessionController: ObservableObject {
             }
         )
         actions.issueWork = issueWork
+        // Off the main actor, since another copy of Renn may be writing.
+        actions.onRemember = { [store] pin in
+            try await Task.detached { try store.recall { try $0.memory(of: pin, sessionID: id) } }.value
+        }
+        actions.onSaveRule = { [memory = store.memory] pin in
+            try await Task.detached { try memory.saveRule(from: pin, sessionID: id) }.value
+        }
+        actions.onDeleteRule = { [memory = store.memory] ruleID in
+            _ = try await Task.detached { try memory.deleteNote(id: ruleID) }.value
+        }
         return actions
     }
 
@@ -1015,8 +1026,8 @@ public final class SessionController: ObservableObject {
         try await requireTranscript(of: id)
         let stored = try await store.loadSession(id: id)
         let session = reviewed.map(stored.asReviewed) ?? stored
-        guard session.pins.isEmpty || session.hasExportableContent else {
-            throw NitError.nothingToExport("Every highlight is unchecked, so there is nothing to copy.")
+        guard session.hasExportableContent || (session.pins.isEmpty && session.exportsWalkthrough) else {
+            throw NitError.nothingToExport("You left out every highlight, so there is nothing to copy.")
         }
         let directory = store.directory(for: id)
         let markdown = await Task.detached { [render = environment.renderBrief] in await render(session, directory) }.value

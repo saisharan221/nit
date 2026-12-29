@@ -29,14 +29,18 @@ public struct SettingsStore {
         }
     }
 
-    /// For settings that can't be read as a whole. Keeps every privacy choice that still can be, and takes the rest as a
-    /// no, since the next save makes this permanent.
+    /// For settings that can't be read as a whole. Keeps every choice about what is captured and sent that still can be read,
+    /// and takes the rest as a no, since the next save makes this permanent.
     private func recovered() -> NitSettings {
         let raw = defaults.dictionary(forKey: key) ?? [:]
         var settings = NitSettings()
         settings.transcriptionProvider = .local
         settings.writingProvider = .appleOnDevice
         settings.sendScreenshotsToCloudLLM = raw["sendScreenshotsToCloudLLM"] as? Bool ?? false
+        settings.autoNarrateOnStart = raw["autoNarrateOnStart"] as? Bool ?? false
+        settings.autoListenOnPin = raw["autoListenOnPin"] as? Bool ?? false
+        settings.recordSessionVideo = raw["recordSessionVideo"] as? Bool ?? false
+        settings.webBridgeEnabled = raw["webBridgeEnabled"] as? Bool ?? false
         settings.keepsTranscriptionLocal = raw["keepsTranscriptionLocal"] as? Bool ?? true
         settings.keepsWritingOnDevice = raw["keepsWritingOnDevice"] as? Bool ?? true
         settings.disconnectedAgentApps = Set((raw["disconnectedAgentApps"] as? [Any] ?? []).compactMap { $0 as? String })

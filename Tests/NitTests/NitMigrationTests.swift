@@ -76,6 +76,41 @@ import Testing
         }
     }
 
+    @Test(arguments: ["cut short", "a short ID", "another version", "not text", "not JSON", "empty", "a folder", "locked", "a dead link"])
+    func aListItCannotReadIsNoFirstRun(what: String) async throws {
+        try await withFolders { folders in
+            let id = try await record(in: folders.nit)
+            migrate(folders)
+            let store = SessionStore(baseURL: folders.renn)
+            try await store.deleteSession(id: id)
+            try await record(in: folders.nit)
+
+            let list = folders.renn.appending(path: NitMigration.copiedSessionsName)
+            let saved = try Data(contentsOf: list)
+            #expect(try JSONSerialization.jsonObject(with: saved) as? NSDictionary == ["version": 1, "migrated": [id]])
+            #expect(try permissions(list) == 0o600)
+            let damaged: Data? = switch what {
+            case "cut short": saved.dropLast()
+            case "a short ID": Data(#"{"version":1,"migrated":["\#(id.dropLast())"]}"#.utf8)
+            case "another version": Data(#"{"version":2,"migrated":["\#(id)"]}"#.utf8)
+            case "not text": Data([0xFF, 0xFE, 0x00, 0xD8])
+            case "not JSON": Data(id.utf8)
+            case "empty": Data()
+            default: nil
+            }
+            try damaged?.write(to: list)
+            if ["a folder", "a dead link"].contains(what) { try files.removeItem(at: list) }
+            if what == "a folder" { try files.createDirectory(at: list, withIntermediateDirectories: false) }
+            if what == "a dead link" { try files.createSymbolicLink(at: list, withDestinationURL: folders.renn.appending(path: "gone")) }
+            if what == "locked" { try files.setAttributes([.posixPermissions: 0], ofItemAtPath: list.path) }
+            let before = try files.attributesOfItem(atPath: list.path)[.systemFileNumber] as? Int
+            migrate(folders)
+            #expect(await store.listSessions().isEmpty)
+            #expect(try files.attributesOfItem(atPath: list.path)[.systemFileNumber] as? Int == before)
+            if let damaged { #expect(try Data(contentsOf: list) == damaged) }
+        }
+    }
+
     @Test func aSessionStillInUseComesLater() async throws {
         try await withFolders { folders in
             let nit = SessionStore(baseURL: folders.nit)
