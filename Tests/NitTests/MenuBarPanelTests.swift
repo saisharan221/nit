@@ -193,6 +193,48 @@ private struct Menu: View {
         }
     }
 
+    // MARK: Icon
+
+    /// The menubar's look follows the wallpaper, so the same image is drawn on light and dark ones.
+    private func draw(_ icon: NSImage, scale: Int, on appearance: NSAppearance.Name) throws -> NSBitmapImageRep {
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 18 * scale, pixelsHigh: 18 * scale, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = icon.size
+        try #require(NSAppearance(named: appearance)).performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+            icon.draw(in: NSRect(origin: .zero, size: icon.size))
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        return bitmap
+    }
+
+    @Test func theMenubarIconIsRennsMark() throws {
+        let idle = NitMark.statusIcon(isRecording: false), recording = NitMark.statusIcon(isRecording: true)
+        #expect(idle.size == NSSize(width: 18, height: 18) && recording.size == idle.size)
+        #expect(idle.isTemplate && !recording.isTemplate)
+        #expect(idle.accessibilityDescription == "Renn" && recording.accessibilityDescription == "Renn, recording")
+
+        // Across the middle, all five bars are sharp: whole pixels, with nothing half covered between them.
+        for (scale, bar, gap) in [(1, 1, 1), (2, 3, 2)] {
+            let bitmap = try draw(idle, scale: scale, on: .aqua)
+            let alphas = (0..<bitmap.pixelsWide).map { bitmap.colorAt(x: $0, y: 9 * scale - 1)?.alphaComponent ?? 0 }
+            let bars = alphas.split { $0 == 0 }
+            #expect(bars.map(\.count) == Array(repeating: bar, count: 5) && bars.joined().allSatisfy { $0 == 1 })
+            #expect(zip(bars, bars.dropFirst()).allSatisfy { $1.startIndex - $0.endIndex == gap })
+        }
+
+        // While recording, the middle bar is red and the others stay visible.
+        for (appearance, isDark) in [(NSAppearance.Name.vibrantLight, false), (.vibrantDark, true)] {
+            let bitmap = try draw(recording, scale: 2, on: appearance)
+            let middle = try #require(bitmap.colorAt(x: 17, y: 17)), beside = try #require(bitmap.colorAt(x: 12, y: 17))
+            #expect(middle.redComponent > 0.75 && middle.greenComponent < 0.35)
+            #expect(isDark ? beside.greenComponent > 0.95 : beside.greenComponent < 0.15)
+        }
+    }
+
     // MARK: Video
 
     /// Just under Start Session, `y` points from the top.

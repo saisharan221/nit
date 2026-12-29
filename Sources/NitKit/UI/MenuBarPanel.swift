@@ -36,12 +36,11 @@ final class MenuBarPanelController: NSObject, NSWindowDelegate {
 
     // MARK: Menubar item
 
-    func setIcon(symbol: String, label: String) {
+    func setIcon(isRecording: Bool) {
         let item = statusItem ?? makeStatusItem()
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-        image?.isTemplate = true
+        let image = NitMark.statusIcon(isRecording: isRecording)
         item.button?.image = image
-        item.button?.setAccessibilityLabel(label)
+        item.button?.setAccessibilityLabel(image.accessibilityDescription)
     }
 
     private func makeStatusItem() -> NSStatusItem {

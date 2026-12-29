@@ -121,3 +121,52 @@ struct NitMark: View {
         .accessibilityHidden(true)
     }
 }
+
+extension NitMark {
+    /// The mark for the menubar, bolder and with every line on whole pixels, which scaling it down wouldn't give. macOS
+    /// colors the idle one. The recording one has red in it, so it picks its own colors for the menubar it is drawn on.
+    static func statusIcon(isRecording: Bool) -> NSImage {
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            let scale = abs(context.convertToDeviceSpace(CGSize(width: 1, height: 1)).width)
+            // Lines are an odd number of pixels wide, 3 on Retina and 1 elsewhere, so they are centered on half pixels.
+            let isRetina = scale > 1.5
+            let line = isRetina ? 1.5 : 1, step = isRetina ? 2.5 : 2, edge = isRetina ? 7.5 : 7, arm = isRetina ? 3.0 : 2.5
+            context.translateBy(x: 9 - 0.5 / scale, y: 9 - 0.5 / scale)
+            context.setLineCap(.round)
+            context.setLineWidth(line)
+
+            let stroke = isRecording ? NSColor(NitTheme.markStroke) : .black
+            context.setStrokeColor(stroke.cgColor)
+            for side in [-1.0, 1] {
+                context.move(to: CGPoint(x: side * edge, y: side * arm))
+                context.addArc(
+                    tangent1End: CGPoint(x: side * edge, y: side * edge), tangent2End: CGPoint(x: side * arm, y: side * edge), radius: 1.5
+                )
+                context.addLine(to: CGPoint(x: side * arm, y: side * edge))
+                for (index, reach) in [(1.0, 3.0), (2, 1)] {
+                    context.move(to: CGPoint(x: side * index * step, y: -reach))
+                    context.addLine(to: CGPoint(x: side * index * step, y: reach))
+                }
+            }
+            context.strokePath()
+
+            let accent = isRecording ? NSColor(NitTheme.guardsRed) : .black
+            context.setStrokeColor(accent.cgColor)
+            context.move(to: CGPoint(x: 0, y: -5))
+            context.addLine(to: CGPoint(x: 0, y: 5))
+            context.strokePath()
+            if isRecording {
+                // In the open corner, for anyone who can't tell the red.
+                context.setFillColor(accent.cgColor)
+                context.fillEllipse(in: CGRect(x: edge - 2.5, y: -edge - 0.5, width: 4, height: 4))
+            }
+            return true
+        }
+        // Drawn anew each time, since the menubar can turn light or dark under it.
+        image.cacheMode = .never
+        image.isTemplate = !isRecording
+        image.accessibilityDescription = isRecording ? "Renn, recording" : "Renn"
+        return image
+    }
+}

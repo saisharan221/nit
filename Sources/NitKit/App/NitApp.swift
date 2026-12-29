@@ -76,7 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         iconUpdates = controller.$liveSession.map { $0 != nil }.removeDuplicates().sink { [menuBar] isLive in
-            menuBar.setIcon(symbol: isLive ? "record.circle.fill" : "dot.viewfinder", label: isLive ? "Renn, recording" : "Renn")
+            menuBar.setIcon(isRecording: isLive)
         }
         controller.activate()
     }
