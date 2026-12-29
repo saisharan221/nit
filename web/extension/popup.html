@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Renn Web Bridge</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    width: 240px; padding: 14px; color: #f4f4f3; background: linear-gradient(#242427, #17171a);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  }
+  [hidden] { display: none !important; }
+  header { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; font-weight: 600; }
+  svg { width: 18px; height: 18px; flex: none; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px 5px 9px; border-radius: 99px;
+    background: #ffffff12; box-shadow: inset 0 0 0 1px #ffffff14;
+  }
+  .pill::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #ff5440; }
+  button {
+    width: 100%; padding: 8px 12px; border: 0; border-radius: 8px; font: inherit; font-weight: 600; color: #17171a;
+    background: #f4f4f3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  button:hover { background: #fff; }
+  button.on { color: #f4f4f3; background: #ffffff14; box-shadow: inset 0 0 0 1px #ffffff14; }
+  button.on:hover { background: #ffffff20; }
+  :focus-visible { outline: 2px solid #ff5440; outline-offset: 2px; }
+  .note { color: #a6a6a4; }
+  button + .note { margin-top: 8px; font-size: 12px; }
+  details { margin-top: 14px; font-size: 12px; color: #a6a6a4; }
+  summary { width: fit-content; }
+  label { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+  input {
+    width: 76px; padding: 4px 8px; border: 0; border-radius: 6px; font: inherit; color: #f4f4f3; background: #ffffff12;
+    box-shadow: inset 0 0 0 1px #ffffff14; font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <svg viewBox="4 4 90 90" aria-hidden="true"><path fill="#fff" d="M5.189 9.266A3.2 3.2 0 0 1 9.266 5.189L74.099 27.842A4.2 4.2 0 0 1 73.983 35.81L47.471 44.216A5 5 0 0 0 44.216 47.471L35.81 73.983A4.2 4.2 0 0 1 27.842 74.099Z"/><path fill="#ff5440" d="M92.337 51.548A56 56 0 0 1 51.548 92.337A7 7 0 0 1 48.161 78.752A42 42 0 0 0 78.752 48.161A7 7 0 0 1 92.337 51.548Z"/></svg>
+    Renn Web Bridge
+  </header>
+  <main>
+    <span id="local" class="pill" hidden>Active on localhost</span>
+    <button id="toggle" hidden></button>
+    <p id="note" class="note" hidden></p>
+  </main>
+  <details>
+    <summary>Port</summary>
+    <label>Same as in Renn <input id="port" inputmode="numeric" maxlength="5" autocomplete="off"></label>
+  </details>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

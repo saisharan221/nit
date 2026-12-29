@@ -1167,23 +1167,30 @@ private struct CloudKeySettings: View {
 private struct WebBridgeSettings: View {
     @Binding var settings: NitSettings
     @State private var didCopy = false
+    @State private var isAddingExtension = false
     @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             SettingsGroup(title: "Web pages") {
                 SettingsRow(title: "Web Bridge (localhost:\(String(settings.webBridgePort)))") {
-                    SettingsButton(didCopy ? "Copied" : "Copy Snippet", .ghost, action: copySnippet)
-                        .help("Copy the script to add to your web app")
                     Toggle("Web Bridge", isOn: $settings.webBridgeEnabled)
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .labelsHidden()
                         .help("Add console errors, failed requests and React component names to pins. Listens on this Mac, only during a session.")
                 }
+                RowDivider()
+                SettingsRow(title: "Connect pages") {
+                    SettingsButton(didCopy ? "Copied" : "Copy Snippet", .ghost, action: copySnippet)
+                        .help("For Safari and Firefox: copy the script to add to your web app")
+                    SettingsButton("Browser Extension…") { isAddingExtension = true }
+                        .help("For Chrome, Arc, Brave and Edge")
+                }
             }
             if let error { InlineError(message: error) }
         }
+        .sheet(isPresented: $isAddingExtension) { BrowserExtensionSheet() }
     }
 
     private func copySnippet() {
@@ -1209,6 +1216,83 @@ enum WebBridgeSnippet {
     ) -> String? {
         let source = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
         return source?.replacingOccurrences(of: "127.0.0.1:\(NitSettings().webBridgePort)", with: "127.0.0.1:\(port)")
+    }
+}
+
+struct BrowserExtensionSheet: View {
+    var installer = BrowserExtensionInstaller()
+    @State private var status: String?
+    @State private var error: String?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Add Renn to your browser").font(.system(size: 14, weight: .semibold))
+                Note("Page errors and failed requests on localhost then reach your pins, with nothing to add to your app.")
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                step(1, "Open **\(ExtensionBrowser.extensionsPage)** in your browser.") {
+                    HStack(spacing: 8) {
+                        ForEach(ExtensionBrowser.installed) { browser in
+                            SettingsButton(browser.name) { open(in: browser) }
+                        }
+                        SettingsButton("Copy Address", .ghost) {
+                            copyAddress()
+                            status = "Copied. Paste it into your browser’s address bar."
+                        }
+                    }
+                    if let status { Note(status) }
+                }
+                RowDivider()
+                step(2, "Turn on **Developer mode** at the top right, then click **Load unpacked**.") {}
+                RowDivider()
+                step(3, "Click **Reveal Folder** and drag **Extension** into the window your browser opened, then click **Select**.") {
+                    SettingsButton("Reveal Folder", action: installer.reveal).disabled(error != nil)
+                }
+            }
+            .modifier(CardChrome())
+            if let error { InlineError(message: error) }
+            HStack {
+                Note("Renn keeps this folder up to date.")
+                Spacer()
+                SettingsButton("Done", .strong) { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .font(.system(size: 13))
+        .foregroundStyle(NitTheme.ink)
+        .background(NitTheme.canvas)
+        .onAppear {
+            do { try installer.stage() } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func step(_ number: Int, _ text: LocalizedStringKey, @ViewBuilder controls: () -> some View) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text("\(number)").fontWeight(.semibold).monospacedDigit().foregroundStyle(NitTheme.inkSecondary)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(text).fixedSize(horizontal: false, vertical: true)
+                controls()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(12)
+    }
+
+    private func open(in browser: ExtensionBrowser) {
+        copyAddress()
+        Task {
+            status = await browser.openExtensionsPage()
+                ? "Opened \(browser.name). If you don’t see the page, paste the address: it’s copied."
+                : "Couldn’t open \(browser.name). The address is copied, so you can paste it there."
+        }
+    }
+
+    private func copyAddress() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(ExtensionBrowser.extensionsPage, forType: .string)
     }
 }
 

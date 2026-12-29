@@ -26,16 +26,17 @@ class Response {
 }
 Response.touched = 0;
 var fetch = (input, init) => {
-  if (input === 'http://127.0.0.1:47892/event') { sent.push(JSON.parse(init.body)); return Promise.resolve(new Response(204, '')); }
+  if (typeof input === 'string' && /^http:\\/\\/127\\.0\\.0\\.1:\\d+\\/event$/.test(input)) { sent.push({ ...JSON.parse(init.body), to: input }); return Promise.resolve(new Response(204, '')); }
   const method = init ? init.method : undefined;
   pageFetches.push({ input, method });
   return nextFetch();
 };
 """
 
-private func page() throws -> JSContext {
+private func page(_ setup: String = "") throws -> JSContext {
     let context = try #require(JSContext())
     context.evaluateScript(browser)
+    context.evaluateScript(setup)
     let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .appending(path: "../../web/renn-bridge.js").standardizedFileURL
     context.evaluateScript(try String(contentsOf: source, encoding: .utf8))
@@ -119,5 +120,21 @@ private func sent(_ context: JSContext) throws -> [[String: Any]] {
         #expect(events[0]["message"] as? String
             == "Save failed: TypeError: x is undefined after 3 tries [Object] [Object] [Object] null undefined true")
         #expect(try run("runs === 0 && nativeErrors.length === 1 && nativeErrors[0][3] === hostile", in: context).toBool())
+    }
+
+    /// What the browser extension sets. A site's own ?renn=1 can't be involved: this one has no localStorage.
+    @Test func theExtensionTurnsTheBridgeOnAndOffAndPicksThePort() throws {
+        let live = "location = { hostname: 'app.example.com', origin: 'https://app.example.com', pathname: '/', search: '' };"
+        let untouched = try page(live)
+        try run("console.error('one')", in: untouched)
+        #expect(try sent(untouched).isEmpty)
+
+        let context = try page(live + "window.__rennBridgeForce = true;")
+        try run("console.error('one')", in: context)
+        try run("window.__rennBridgePort = 5000; console.error('two')", in: context)
+        try run("window.__rennBridgeForce = false; console.error('three')", in: context)
+        #expect(try sent(context).map { $0["message"] as? String } == ["one", "two"])
+        #expect(try sent(context).map { $0["to"] as? String } == ["http://127.0.0.1:47892/event", "http://127.0.0.1:5000/event"])
+        #expect(try run("nativeErrors.length === 3", in: context).toBool())
     }
 }

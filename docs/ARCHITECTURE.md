@@ -105,6 +105,7 @@ Sources/NitKit/                  # The library; Sources/Renn/main.swift is the e
     CredentialsStore.swift      # API keys in ~/.renn/credentials.json (0600)
     KeychainHelper.swift        # Finds a key: credentials.json, then the old Keychain item, then LINEAR_API_KEY for Linear. For GitHub: credentials.json, environment, gh
     AgentConnector.swift        # Connects AI apps: edits only the `renn` entry in their config, installs a skill
+    BrowserExtensionInstaller.swift # Stages the browser extension for "Load unpacked"
   App/                          # Wave 3 (Wiring)
     SessionController.swift     # @MainActor coordinator tying Capture + Store + HUD + Overlay + Export
     NitApp.swift                # @main entry: checks CLI/MCP flags (`--mcp`, `--latest`, `--list`) BEFORE launching NSApplication, else MenuBarPanelController + AppDelegate + hotkeys
@@ -113,10 +114,12 @@ Tests/NitTests/
   CaptureTests.swift
   ExportTests.swift
 web/
-  renn-bridge.js                # Optional snippet for web apps; copied into the app for Settings → Copy Snippet
+  renn-bridge.js                # The bridge itself; copied into the app for Settings → Copy Snippet
+  extension/                    # Browser extension that loads it. Its renn-bridge.js is a copy: `cp web/renn-bridge.js web/extension/`
 scripts/
   build-app.sh                  # Builds release binary + Renn.app bundle + Info.plist + DevID/local cert/ad-hoc sign
   install-local.sh              # Quits Nit and Renn, copies dist/Renn.app -> /Applications/Renn.app and opens it
+  package-extension.sh          # Zips the browser extension for the Chrome Web Store
   notarize-dmg.sh               # Developer ID sign + create DMG + notarytool submit + staple (team release)
 ```
 
@@ -150,6 +153,7 @@ scripts/
 - **Any page can call it, so requests are untrusted:** 64 KiB and 2 seconds per request, 32 connections, one request each. Text and URLs go through `SecretRedactor` before they are stored, and nothing is accepted during Secure Input. CORS and `Access-Control-Allow-Private-Network` headers are on every response.
 - **Matching:** reports are filed under the browser's `Origin` header, not the address the page claims, so one site can't write into another site's pins. A pin takes the last 8 unique console errors, the last 8 failed requests (both at most 2 minutes old) and the last component clicked within 15 seconds, all from its own site and none later than the pin. If its URL couldn't be read, it uses the page last heard from in the previous 30 seconds.
 - **Snippet:** for local development. It is always on at `localhost` and does nothing on any other site, unless that browser opened it once with `?renn=1`.
+- **Browser extension:** the same script, loaded into every `http://localhost` page. Any other site needs a click on **Enable**, which asks Chrome for that one site; the sites Chrome has granted are the only record of what is on. `BrowserExtensionInstaller` copies it to `~/Library/Application Support/Renn/Extension`, the path Chrome remembers, and refreshes that copy when Renn starts. With a port other than 47892, errors from the first moment of a page load can be missed, since the extension can only set the port once the page has started.
 - **Response bodies are never read.** A failed `fetch` is reported at once with its method, URL, status, status text and duration. Logged objects appear as `[Object]`, so the page's getters never run.
 - **Review** shows everything the page reported, and each item can be removed before export.
 - **Session briefs** print the full repro trail for the first pin and only `Steps since Highlight #N` after that. A step recorded too late for the pin before it goes under `Earlier steps`. A pin exported on its own keeps its full trail.

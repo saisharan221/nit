@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Renn Web Bridge",
+  "version": "0.1.0",
+  "description": "Adds console errors, failed requests and React component names to your Renn pins. Sends only to the Renn app on this Mac.",
+  "minimum_chrome_version": "120",
+  "icons": { "16": "icon-16.png", "32": "icon-32.png", "48": "icon-48.png", "128": "icon-128.png" },
+  "action": {
+    "default_title": "Renn Web Bridge",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icon-16.png", "32": "icon-32.png" }
+  },
+  "background": { "service_worker": "background.js", "type": "module" },
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": ["http://localhost/*", "http://127.0.0.1/*", "http://*.localhost/*"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "content_scripts": [
+    {
+      "matches": ["http://localhost/*", "http://127.0.0.1/*", "http://*.localhost/*"],
+      "js": ["renn-bridge.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}

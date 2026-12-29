@@ -57,6 +57,9 @@ cp "$BIN_DIR/Renn" "$APP/Contents/MacOS/Renn"
 cp -R "$BIN_DIR"/*.bundle "$APP/Contents/Resources/"
 # For Settings → Copy Snippet.
 cp web/renn-bridge.js "$APP/Contents/Resources/"
+# For Settings → Browser Extension.
+cp -R web/extension "$APP/Contents/Resources/RennExtension"
+cp web/renn-bridge.js "$APP/Contents/Resources/RennExtension/"
 # Local Whisper crashes without it.
 if [[ ! -d "$APP/Contents/Resources/swift-transformers_Hub.bundle" ]]; then
     echo "swift-transformers_Hub.bundle not found in $BIN_DIR" >&2

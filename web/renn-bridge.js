@@ -6,6 +6,9 @@
  *   - Anywhere else it does nothing until you open the site once with ?renn=1 (?renn=0 turns it off), so your
  *     visitors never see Chrome's permission prompt for reaching this device. Allow it when Chrome asks you.
  *
+ * Or install Renn's browser extension (web/extension), which loads this file for you. It can set two globals:
+ * `__rennBridgeForce` turns the bridge on (true) or off (false) whatever the site, and `__rennBridgePort` is the port.
+ *
  * It sends only to the Renn app on this computer, which listens only during a session. It never reads request
  * headers, cookies, request or response bodies, or anything typed into a field.
  */
@@ -14,10 +17,13 @@
   window.__rennBridge = true;
 
   const ENDPOINT = 'http://127.0.0.1:47892/event';
+  // Read for every event: the extension can only set its port once the page has started loading.
+  const endpoint = () => window.__rennBridgePort ? `http://127.0.0.1:${window.__rennBridgePort}/event` : ENDPOINT;
   const nativeFetch = window.fetch;
   let connected = false, sending = false, retryAt = 0, retryDelay = 2000, queue = [];
 
   function isEnabled() {
+    if (window.__rennBridgeForce) return true;
     if (/^(localhost|127\.0\.0\.1|\[::1\]|.+\.localhost)$/.test(location.hostname)) return true;
     try {
       const choice = new URLSearchParams(location.search).get('renn');
@@ -28,7 +34,7 @@
 
   // Browsers log every refused connection, so while Renn isn't recording this tries rarely instead of every time.
   function send(event) {
-    if (Date.now() < retryAt) return;
+    if (window.__rennBridgeForce === false || Date.now() < retryAt) return;
     queue = [...queue.slice(-19), { ...event, url: location.origin + location.pathname }];
     if (connected || !sending) flush();
   }
@@ -37,7 +43,7 @@
     const events = queue.splice(0, connected ? queue.length : 1);
     sending = events.length > 0;
     for (const event of events) {
-      nativeFetch.call(window, ENDPOINT, {
+      nativeFetch.call(window, endpoint(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(event),
         credentials: 'omit', referrerPolicy: 'no-referrer',
       }).then(

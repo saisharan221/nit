@@ -100,7 +100,12 @@ For GitHub, enter `owner/repo` in **Settings → GitHub**. If you use the `gh` c
 
 ## Optional Web Bridge
 
-Drop [`web/renn-bridge.js`](web/renn-bridge.js) into your **local dev app** (or click **Copy Snippet** in **Settings → Voice & Capture**) to automatically attach console errors, failed HTTP requests, and React component names on `localhost` in any browser — no Chrome extension needed. Listens strictly on `127.0.0.1:47892` only while a session is active, and never reads headers, cookies, bodies, or typed inputs.
+Pins can carry the page's console errors, failed `fetch` requests and React component names.
+
+- **Chrome, Arc, Brave, Edge:** click **Browser Extension…** in **Settings → Voice & Capture** and follow the three steps. It then works on every `http://localhost` page, with nothing to add to your app. To use it on another site, open the site, click the extension and choose **Enable on …**; it has no access to that site until you do. Sites whose security policy blocks connections to `127.0.0.1` can't report.
+- **Safari, Firefox:** click **Copy Snippet** and add [`web/renn-bridge.js`](web/renn-bridge.js) to your local dev app.
+
+Renn listens strictly on `127.0.0.1:47892` and only while a session is active. The bridge never reads headers, cookies, bodies, or typed inputs.
 
 ## More
 

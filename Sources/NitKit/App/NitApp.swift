@@ -79,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menuBar.setIcon(isRecording: isLive)
         }
         controller.activate()
+        Task.detached(priority: .utility) { BrowserExtensionInstaller().updateIfStaged() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
