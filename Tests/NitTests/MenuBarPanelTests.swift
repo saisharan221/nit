@@ -217,21 +217,26 @@ private struct Menu: View {
         #expect(idle.isTemplate && !recording.isTemplate)
         #expect(idle.accessibilityDescription == "Renn" && recording.accessibilityDescription == "Renn, recording")
 
-        // Across the middle, all five bars are sharp: whole pixels, with nothing half covered between them.
-        for (scale, bar, gap) in [(1, 1, 1), (2, 3, 2)] {
-            let bitmap = try draw(idle, scale: scale, on: .aqua)
-            let alphas = (0..<bitmap.pixelsWide).map { bitmap.colorAt(x: $0, y: 9 * scale - 1)?.alphaComponent ?? 0 }
-            let bars = alphas.split { $0 == 0 }
-            #expect(bars.map(\.count) == Array(repeating: bar, count: 5) && bars.joined().allSatisfy { $0 == 1 })
-            #expect(zip(bars, bars.dropFirst()).allSatisfy { $1.startIndex - $0.endIndex == gap })
+        // A clear pixel or two on every side, and none of the edges half covered.
+        for scale in [1, 2] {
+            let bitmap = try draw(idle, scale: scale, on: .aqua), side = bitmap.pixelsWide
+            let alphas = (0..<side).map { y in (0..<side).map { x in bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0 } }
+            let rows = alphas.map { $0.max()! }, columns = (0..<side).map { x in alphas.map { $0[x] }.max()! }
+            for line in [rows, columns] {
+                #expect(line.indices.filter { line[$0] > 0.01 } == Array(scale..<side - scale))
+                #expect(line[side - scale - 1] > 0.5)
+            }
         }
 
-        // While recording, the middle bar is red and the others stay visible.
+        // While recording, the wave and the dot are red, and the pointer stays visible.
         for (appearance, isDark) in [(NSAppearance.Name.vibrantLight, false), (.vibrantDark, true)] {
             let bitmap = try draw(recording, scale: 2, on: appearance)
-            let middle = try #require(bitmap.colorAt(x: 17, y: 17)), beside = try #require(bitmap.colorAt(x: 12, y: 17))
-            #expect(middle.redComponent > 0.75 && middle.greenComponent < 0.35)
-            #expect(isDark ? beside.greenComponent > 0.95 : beside.greenComponent < 0.15)
+            for (x, y) in [(26, 26), (30, 6)] {
+                let red = try #require(bitmap.colorAt(x: x, y: y))
+                #expect(red.alphaComponent == 1 && red.redComponent > 0.75 && red.greenComponent < 0.35)
+            }
+            let pointer = try #require(bitmap.colorAt(x: 11, y: 11))
+            #expect(pointer.alphaComponent == 1 && (isDark ? pointer.greenComponent > 0.95 : pointer.greenComponent < 0.15))
         }
     }
 

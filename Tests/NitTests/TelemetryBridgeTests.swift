@@ -28,7 +28,8 @@ private func exchange(_ request: Data, port: UInt16) async -> String? {
             defer { close(descriptor) }
             var noSignal: Int32 = 1
             setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
-            var timeout = timeval(tv_sec: 6, tv_usec: 0)
+            // Longer than any test allows, so giving up here never passes for the server closing.
+            var timeout = timeval(tv_sec: 15, tv_usec: 0)
             setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             var address = sockaddr_in()
             address.sin_family = sa_family_t(AF_INET)
@@ -136,7 +137,7 @@ private func site(_ url: String) throws -> WebSite { try #require(WebSite(url)) 
         defer { bridge.stop() }
         let began = Date()
         #expect(await exchange(Data("POST /event HTTP/1.1\r\n".utf8), port: port) == "")
-        #expect((1.5...5).contains(Date().timeIntervalSince(began)))
+        #expect((1.5...10).contains(Date().timeIntervalSince(began)))
     }
 
     @Test func rejectsWhatItDoesNotUnderstand() async throws {

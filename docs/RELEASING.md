@@ -47,7 +47,16 @@ Both need a **Developer ID Application** certificate. In Keychain Access → **l
 
 **2. Create an API key.** In [App Store Connect → Users and Access → Integrations](https://appstoreconnect.apple.com/access/integrations/api), under **Team Keys**, click **+**. Name it `Renn notarization` and give it the **Developer** role. This needs an Account Holder or Admin, and it must be a team key, not an individual one. Download the `.p8` file; Apple lets you do that only once.
 
-**3. Save five secrets** in `saisharan221/renn`:
+**3. Save the secrets.** In Terminal, with the [GitHub CLI](https://cli.github.com) installed and logged in (`gh auth login`):
+
+```sh
+gh repo clone saisharan221/renn && cd renn
+./scripts/setup-signing.sh
+```
+
+It asks for the two files, which you can drag into the window, the password and two IDs. It checks everything on your Mac before it uploads anything, then offers to start the test in step 4. With `--dry-run` it only checks.
+
+**Or save them by hand.** These five go in `saisharan221/renn`:
 
 | Secret | Value |
 | --- | --- |

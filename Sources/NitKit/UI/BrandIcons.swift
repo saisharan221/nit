@@ -81,41 +81,42 @@ private extension AgentApp {
     }
 }
 
-/// Renn's own mark: two corners of a viewfinder around five sound bars, the middle one Guards Red. Same geometry as the app
-/// icon, in a 32 by 32 box.
+/// Renn's own mark, Point & talk: a pointer and the sound wave coming off it. Same geometry as the favicon; the app icon has
+/// it a little heavier.
 struct NitMark: View {
     var size: CGFloat = 20
 
-    private static let corners = Path { path in
-        path.move(to: CGPoint(x: 4.5, y: 11.5))
-        path.addLine(to: CGPoint(x: 4.5, y: 6.5))
-        path.addCurve(to: CGPoint(x: 6.5, y: 4.5), control1: CGPoint(x: 4.5, y: 5.4), control2: CGPoint(x: 5.4, y: 4.5))
-        path.addLine(to: CGPoint(x: 11.5, y: 4.5))
-        path.move(to: CGPoint(x: 27.5, y: 20.5))
-        path.addLine(to: CGPoint(x: 27.5, y: 25.5))
-        path.addCurve(to: CGPoint(x: 25.5, y: 27.5), control1: CGPoint(x: 27.5, y: 26.6), control2: CGPoint(x: 26.6, y: 27.5))
-        path.addLine(to: CGPoint(x: 20.5, y: 27.5))
-    }
-    private static let bars = Path { path in
-        for (x, top) in [(9, 14), (12.5, 11.5), (19.5, 11.5), (23, 14)] {
-            path.move(to: CGPoint(x: x, y: top))
-            path.addLine(to: CGPoint(x: x, y: 32 - top))
-        }
-    }
-    private static let center = Path { path in
-        path.move(to: CGPoint(x: 16, y: 8.2))
-        path.addLine(to: CGPoint(x: 16, y: 23.8))
+    private static let pointer = {
+        let path = CGMutablePath()
+        let tip = CGPoint(x: 3, y: 3), right = CGPoint(x: 86, y: 32), notch = CGPoint(x: 45, y: 45), bottom = CGPoint(x: 32, y: 86)
+        path.move(to: CGPoint(x: (tip.x + right.x) / 2, y: (tip.y + right.y) / 2))
+        path.addArc(tangent1End: right, tangent2End: notch, radius: 4.2)
+        path.addArc(tangent1End: notch, tangent2End: bottom, radius: 5)
+        path.addArc(tangent1End: bottom, tangent2End: tip, radius: 4.2)
+        path.addArc(tangent1End: tip, tangent2End: right, radius: 3.2)
+        path.closeSubpath()
+        return path.copy()!
+    }()
+    private static let wave = {
+        let arc = CGMutablePath()
+        arc.addArc(center: CGPoint(x: 38, y: 38), radius: 49, startAngle: 14 * .pi / 180, endAngle: 76 * .pi / 180, clockwise: false)
+        return arc.copy(strokingWithWidth: 14, lineCap: .round, lineJoin: .round, miterLimit: 10)
+    }()
+
+    /// The pointer and the wave, filling `rect` from edge to edge.
+    private static func shapes(in rect: CGRect) -> (pointer: CGPath, wave: CGPath) {
+        let bounds = pointer.boundingBoxOfPath.union(wave.boundingBoxOfPath)
+        var transform = CGAffineTransform(translationX: rect.minX, y: rect.minY)
+            .scaledBy(x: rect.width / bounds.width, y: rect.height / bounds.height)
+            .translatedBy(x: -bounds.minX, y: -bounds.minY)
+        return (pointer.copy(using: &transform)!, wave.copy(using: &transform)!)
     }
 
     var body: some View {
         Canvas { context, size in
-            context.scaleBy(x: size.width / 32, y: size.height / 32)
-            func stroke(_ path: Path, _ color: Color, _ width: CGFloat) {
-                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
-            }
-            stroke(Self.corners, NitTheme.markStroke, 1.8)
-            stroke(Self.bars, NitTheme.markStroke, 1.85)
-            stroke(Self.center, NitTheme.guardsRed, 2)
+            let shapes = Self.shapes(in: CGRect(origin: .zero, size: size).insetBy(dx: size.width / 10, dy: size.height / 10))
+            context.fill(Path(shapes.pointer), with: .color(NitTheme.markInk))
+            context.fill(Path(shapes.wave), with: .color(NitTheme.guardsRed))
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
@@ -123,44 +124,20 @@ struct NitMark: View {
 }
 
 extension NitMark {
-    /// The mark for the menubar, bolder and with every line on whole pixels, which scaling it down wouldn't give. macOS
-    /// colors the idle one. The recording one has red in it, so it picks its own colors for the menubar it is drawn on.
+    /// The mark for the menubar, its outer edges on whole pixels. macOS colors the idle one. The recording one has red in
+    /// it, so it picks its own colors for the menubar it is drawn on.
     static func statusIcon(isRecording: Bool) -> NSImage {
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { frame in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
-            let scale = abs(context.convertToDeviceSpace(CGSize(width: 1, height: 1)).width)
-            // Lines are an odd number of pixels wide, 3 on Retina and 1 elsewhere, so they are centered on half pixels.
-            let isRetina = scale > 1.5
-            let line = isRetina ? 1.5 : 1, step = isRetina ? 2.5 : 2, edge = isRetina ? 7.5 : 7, arm = isRetina ? 3.0 : 2.5
-            context.translateBy(x: 9 - 0.5 / scale, y: 9 - 0.5 / scale)
-            context.setLineCap(.round)
-            context.setLineWidth(line)
-
-            let stroke = isRecording ? NSColor(NitTheme.markStroke) : .black
-            context.setStrokeColor(stroke.cgColor)
-            for side in [-1.0, 1] {
-                context.move(to: CGPoint(x: side * edge, y: side * arm))
-                context.addArc(
-                    tangent1End: CGPoint(x: side * edge, y: side * edge), tangent2End: CGPoint(x: side * arm, y: side * edge), radius: 1.5
-                )
-                context.addLine(to: CGPoint(x: side * arm, y: side * edge))
-                for (index, reach) in [(1.0, 3.0), (2, 1)] {
-                    context.move(to: CGPoint(x: side * index * step, y: -reach))
-                    context.addLine(to: CGPoint(x: side * index * step, y: reach))
-                }
-            }
-            context.strokePath()
-
-            let accent = isRecording ? NSColor(NitTheme.guardsRed) : .black
-            context.setStrokeColor(accent.cgColor)
-            context.move(to: CGPoint(x: 0, y: -5))
-            context.addLine(to: CGPoint(x: 0, y: 5))
-            context.strokePath()
-            if isRecording {
-                // In the open corner, for anyone who can't tell the red.
-                context.setFillColor(accent.cgColor)
-                context.fillEllipse(in: CGRect(x: edge - 2.5, y: -edge - 0.5, width: 4, height: 4))
-            }
+            let shapes = shapes(in: frame.insetBy(dx: 1, dy: 1))
+            context.setFillColor(isRecording ? NSColor(NitTheme.markInk).cgColor : .black)
+            context.addPath(shapes.pointer)
+            context.fillPath()
+            context.setFillColor(isRecording ? NSColor(NitTheme.guardsRed).cgColor : .black)
+            context.addPath(shapes.wave)
+            // A dot in the open corner, for anyone who can't tell the red.
+            if isRecording { context.addEllipse(in: CGRect(x: 14, y: 1, width: 3, height: 3)) }
+            context.fillPath()
             return true
         }
         // Drawn anew each time, since the menubar can turn light or dark under it.
