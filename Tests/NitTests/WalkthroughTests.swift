@@ -99,6 +99,52 @@ extension LiveSessionTests {
         }
     }
 
+    /// From the menubar's switch to the finished session.
+    @Test func aStepsOnlySessionHasEverythingButTheVideo() async throws {
+        let display = CGMainDisplayID()
+        let starts = StartCounter()
+        var environment = SessionEnvironment(
+            hasScreenRecording: true,
+            captureDisplay: { _ in FreezeFrame(image: makeImage(), displayID: display) },
+            startVideo: { url, _ in
+                _ = starts.next()
+                try Data("video".utf8).write(to: url)
+                return FakeRecording()
+            }
+        )
+        environment.annotate = { _ in
+            PinDraft(note: "Nice empty state", selectionRects: [NormalizedRect(x: 0.2, y: 0.2, width: 0.3, height: 0.3)])
+        }
+        try await withController(environment, recordsVideo: true) { controller, store, _ in
+            #expect(controller.recordsVideo)
+            controller.setRecordsVideo(false)
+            #expect(!controller.recordsVideo && !controller.settingsStore.load().recordSessionVideo)
+
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            let id = try #require(await store.listSessions().first?.id)
+            try await store.saveKeyframe(CapturedFrame(jpegData: Data([0xFF, 0xD8, 0xFF]), appName: "Arc"), sessionID: id)
+            controller.pinIssue()
+            await controller.captureTask?.value
+            await controller.prepareToQuit()
+
+            let session = try await store.loadSession(id: id)
+            let pin = try #require(session.pins.first)
+            #expect(session.endedAt != nil && session.videoPath == nil && starts.count == 0)
+            #expect(session.keyframes.map(\.relativePath) == ["keyframes/kf-001.jpg"] && pin.beforeKeyframePath == "keyframes/kf-001.jpg")
+            #expect(pin.annotatedImagePath == "pins/pin-001-annotated.jpg" && pin.croppedImagePath == "pins/pin-001-crop.jpg")
+            #expect(pin.note == "Nice empty state")
+            let files = try FileManager.default.subpathsOfDirectory(atPath: store.directory(for: id).path)
+            #expect(files.contains("pins/pin-001-annotated.jpg") && !files.contains { $0.contains(".mp4") })
+
+            // Settings turns it back on for both.
+            var settings = controller.settingsStore.load()
+            settings.recordSessionVideo = true
+            try controller.applySettings(settings)
+            #expect(controller.recordsVideo)
+        }
+    }
+
     /// Its recorder is still starting, so throwing it away takes a moment, in which the user starts a session or quits.
     @Test(arguments: [false, true])
     func aCancelledQuickPinNeverTouchesTheNextSession(quits: Bool) async throws {
@@ -758,13 +804,12 @@ extension LiveSessionTests {
     @Test(arguments: [0.0, 1.0])
     func strokesAndArrowsAreEmberOnLightAndDark(gray: Double) throws {
         let image = makeImage(width: 2880, height: 1800, gray: gray)
-        let assets = try ScreenCapturer().renderPinAssets(
+        let annotated = try ScreenCapturer.annotatedImage(
             from: image,
             selectionRects: [NormalizedRect(CGRect(x: 2000, y: 1200, width: 300, height: 200), in: size)!],
             sketchStrokes: [SketchStroke(points: [point(400, 300), point(600, 300), point(800, 300)])],
             arrows: [ArrowAnnotation(start: point(1000, 600), end: point(1000, 900))]
         )
-        let annotated = try decode(assets.annotatedPNG)
         #expect(annotated.width == 2880 && annotated.height == 1800)
         for (x, y) in [(402, 300), (600, 300), (798, 300)] { #expect(isEmber(try pixel(annotated, x, y))) }
         // The shaft, the head's full width near its base, and its tip.
@@ -781,7 +826,7 @@ extension LiveSessionTests {
             from: makeImage(width: 2880, height: 1800), selectionRects: [],
             sketchStrokes: [SketchStroke(points: [point(400, 300), point(500, 300)])], arrows: []
         )
-        #expect(try pixel(try decode(assets.annotatedPNG), 1500, 1500) == [255, 255, 255])
+        #expect(try pixel(try decode(assets.annotatedJPEG), 1500, 1500) == [255, 255, 255])
     }
 
     @Test func theCropCoversEveryAnnotation() throws {
@@ -791,7 +836,7 @@ extension LiveSessionTests {
             sketchStrokes: [SketchStroke(points: [point(400, 500), point(500, 400)])],
             arrows: [ArrowAnnotation(start: point(1000, 600), end: point(1300, 900))]
         )
-        let crop = try decode(assets.croppedPNG)
+        let crop = try decode(assets.croppedJPEG)
         // From the sketch's left and top to the arrow's tip, with room on every side.
         #expect(crop.width > 900 && crop.width < 1200)
         #expect(crop.height > 500 && crop.height < 800)
@@ -801,9 +846,9 @@ extension LiveSessionTests {
             from: makeImage(width: 2880, height: 1800), selectionRects: [],
             sketchStrokes: [SketchStroke(points: [point(400, 500), point(440, 500)])], arrows: []
         )
-        let smallCrop = try decode(small.croppedPNG)
+        let smallCrop = try decode(small.croppedJPEG)
         #expect(smallCrop.width > 80 && smallCrop.height > 40)
-        #expect(try ScreenCapturer().renderPinAssets(from: makeImage(), selectionRects: []).croppedPNG == nil)
+        #expect(try ScreenCapturer().renderPinAssets(from: makeImage(), selectionRects: []).croppedJPEG == nil)
     }
 }
 

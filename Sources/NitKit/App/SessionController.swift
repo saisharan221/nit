@@ -51,6 +51,8 @@ public final class SessionController: ObservableObject {
     @Published public private(set) var errorMessage: String?
     /// The user's shortcuts, for showing next to what they do.
     @Published public private(set) var shortcuts: HotKeyBindings
+    /// Whether the next session records the screen. The menubar and Settings both show and change it.
+    @Published public private(set) var recordsVideo: Bool
 
     public let permissions = PermissionsManager()
 
@@ -150,6 +152,7 @@ public final class SessionController: ObservableObject {
         agents = AgentConnections(connector: environment.agentConnector, settingsStore: settingsStore)
         let settings = settingsStore.load()
         shortcuts = settings.hotKeys
+        recordsVideo = settings.recordSessionVideo
         whisperModel = WhisperModelManager(
             variant: settings.whisperModel,
             baseURL: store.baseURL,
@@ -752,8 +755,8 @@ public final class SessionController: ObservableObject {
             do {
                 try await store.addPin(
                     pin,
-                    annotatedPNG: try? assets.get()?.annotatedPNG,
-                    croppedPNG: try? assets.get()?.croppedPNG,
+                    annotatedPNG: try? assets.get()?.annotatedJPEG,
+                    croppedPNG: try? assets.get()?.croppedJPEG,
                     sessionID: sessionID
                 )
             } catch {
@@ -1219,6 +1222,7 @@ public final class SessionController: ObservableObject {
             actions: SettingsActions(
                 keychain: keychain,
                 connections: agents,
+                recordsVideo: $recordsVideo.dropFirst().eraseToAnyPublisher(),
                 onSaveSettings: { [weak self] in try self?.applySettings($0) },
                 onRecordingShortcut: { [weak self] isRecording in
                     self?.isRecordingShortcut = isRecording
@@ -1279,6 +1283,18 @@ public final class SessionController: ObservableObject {
         do { try applySettings(settings) } catch { report(error) }
     }
 
+    /// From the menubar. An open Settings window follows, so its own copy never brings the old choice back.
+    func setRecordsVideo(_ isOn: Bool) {
+        var settings = settingsStore.load()
+        settings.recordSessionVideo = isOn
+        do {
+            try settingsStore.save(settings)
+            recordsVideo = isOn
+        } catch {
+            report(error)
+        }
+    }
+
     /// A shortcut macOS refuses is never saved: the previous ones stay, everything else is kept, and this throws.
     func applySettings(_ settings: NitSettings) throws {
         var settings = settings
@@ -1292,6 +1308,7 @@ public final class SessionController: ObservableObject {
         settings.disconnectedAgentApps = settingsStore.load().disconnectedAgentApps
         let isGitHubMoved = settings.githubRepo != settingsStore.load().githubRepo
         try settingsStore.save(settings)
+        recordsVideo = settings.recordSessionVideo
         if isGitHubMoved {
             if settings.githubRepo.allSatisfy(\.isWhitespace) { issueWork.cancel { $0.kind == .automaticUpdate } }
             refreshTrackers()

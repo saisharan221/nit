@@ -593,7 +593,7 @@ struct DockChrome: ViewModifier {
     }
 }
 
-/// A freehand stroke or an arrow, in the exported PNG's geometry. The halo is a few wider lines rather than a blur,
+/// A freehand stroke or an arrow, in the exported screenshot's geometry. The halo is a few wider lines rather than a blur,
 /// which would be re-rasterized across the whole screen on every mouse move.
 private struct PenMark: View {
     private static let lineWidth = AnnotationCanvas.lineWidth
@@ -687,7 +687,7 @@ enum ScreenRegion {
     }
 }
 
-/// Understated dark-glass `#1`, `#2`, … mono callout pills aligned with the exported PNG's layout.
+/// Understated dark-glass `#1`, `#2`, … mono callout pills aligned with the exported screenshot's layout.
 private struct Callouts: View {
     private static let height: CGFloat = 20
 

@@ -24,6 +24,7 @@ public struct MenuBarView: View {
     private let transcribingSessionIDs: Set<String>
     private let errorMessage: String?
     private let shortcuts: HotKeyBindings
+    @Binding private var recordsVideo: Bool
     private let onStartSession: () -> Void
     private let onEndSession: () -> Void
     private let onPinIssue: () -> Void
@@ -39,6 +40,7 @@ public struct MenuBarView: View {
     ///   - recentSessions: Finished sessions, newest first. Only the first five are shown.
     ///   - transcribingSessionIDs: Those that can't be copied yet.
     ///   - errorMessage: The last thing that went wrong, if it hasn't been resolved.
+    ///   - recordsVideo: Shown while idle, for the next session.
     ///   - onPinIssue: Also the idle "Quick Pin".
     ///   - onCopyBrief: The value is whether the brief reached the clipboard; only then is "Copied" shown.
     public init(
@@ -48,6 +50,7 @@ public struct MenuBarView: View {
         transcribingSessionIDs: Set<String> = [],
         errorMessage: String? = nil,
         shortcuts: HotKeyBindings = HotKeyBindings(),
+        recordsVideo: Binding<Bool>,
         onStartSession: @escaping () -> Void,
         onEndSession: @escaping () -> Void,
         onPinIssue: @escaping () -> Void,
@@ -64,6 +67,7 @@ public struct MenuBarView: View {
         self.transcribingSessionIDs = transcribingSessionIDs
         self.errorMessage = errorMessage
         self.shortcuts = shortcuts
+        _recordsVideo = recordsVideo
         self.onStartSession = onStartSession
         self.onEndSession = onEndSession
         self.onPinIssue = onPinIssue
@@ -103,7 +107,10 @@ public struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 header
-                primaryActions
+                VStack(alignment: .leading, spacing: 6) {
+                    primaryActions
+                    if liveSession == nil { videoToggle }
+                }
                 if let errorMessage {
                     InlineError(message: errorMessage)
                 }
@@ -167,6 +174,22 @@ public struct MenuBarView: View {
                 ActionButton("End & Review", shortcut: shortcuts.endSession.displayString, action: onEndSession)
             }
         }
+    }
+
+    private var videoToggle: some View {
+        Button { recordsVideo.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: recordsVideo ? "video" : "video.slash")
+                    .font(.system(size: 10, weight: .medium))
+                    .frame(width: 16)
+                Text(recordsVideo ? "Video on" : "Steps only · no video")
+            }
+        }
+        .buttonStyle(FooterButtonStyle())
+        .help("Clicks, screenshots, pins and voice are kept either way. Video adds about 3 MB a minute.")
+        .accessibilityLabel("Record video")
+        .accessibilityValue(recordsVideo ? "On" : "Off")
+        .accessibilityAddTraits(.isToggle)
     }
 
     private var recents: some View {

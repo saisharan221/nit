@@ -23,7 +23,7 @@ public protocol ScreenCapturing: Sendable {
     func captureFreezeFrame() async throws -> CGImage
     /// Downscaled JPEG, encoded off the main thread.
     func captureKeyframeData(maxWidth: Int, quality: Double) async throws -> Data
-    /// CPU-bound; call off the main actor. Boxes are numbered in order, then the note's marker. `croppedPNG` is nil when
+    /// CPU-bound; call off the main actor. Boxes are numbered in order, then the note's marker. `croppedJPEG` is nil when
     /// nothing was drawn.
     func renderPinAssets(
         from image: CGImage,
@@ -31,7 +31,7 @@ public protocol ScreenCapturing: Sendable {
         sketchStrokes: [SketchStroke],
         arrows: [ArrowAnnotation],
         noteAnchor: NormalizedPoint?
-    ) throws -> (annotatedPNG: Data, croppedPNG: Data?)
+    ) throws -> (annotatedJPEG: Data, croppedJPEG: Data?)
 }
 
 extension ScreenCapturing {
@@ -40,7 +40,7 @@ extension ScreenCapturing {
         selectionRects: [NormalizedRect],
         sketchStrokes: [SketchStroke],
         arrows: [ArrowAnnotation]
-    ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
+    ) throws -> (annotatedJPEG: Data, croppedJPEG: Data?) {
         try renderPinAssets(
             from: image, selectionRects: selectionRects, sketchStrokes: sketchStrokes, arrows: arrows, noteAnchor: nil
         )
@@ -49,14 +49,14 @@ extension ScreenCapturing {
     public func renderPinAssets(
         from image: CGImage,
         selectionRects: [NormalizedRect]
-    ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
+    ) throws -> (annotatedJPEG: Data, croppedJPEG: Data?) {
         try renderPinAssets(from: image, selectionRects: selectionRects, sketchStrokes: [], arrows: [])
     }
 
     public func renderPinAssets(
         from image: CGImage,
         selectionRect: NormalizedRect?
-    ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
+    ) throws -> (annotatedJPEG: Data, croppedJPEG: Data?) {
         try renderPinAssets(from: image, selectionRects: [selectionRect].compactMap(\.self))
     }
 }

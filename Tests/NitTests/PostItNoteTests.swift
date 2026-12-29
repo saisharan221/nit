@@ -373,7 +373,10 @@ private func makeNoteImage(width: Int, height: Int) -> CGImage {
             from: makeNoteImage(width: 2880, height: 1800), selectionRects: boxes, sketchStrokes: [], arrows: [],
             noteAnchor: NormalizedPoint(anchor, in: size)
         )
-        return (try decode(assets.annotatedPNG), try decode(assets.croppedPNG))
+        let annotated = try ScreenCapturer.annotatedImage(
+            from: makeNoteImage(width: 2880, height: 1800), selectionRects: boxes, noteAnchor: NormalizedPoint(anchor, in: size)
+        )
+        return (annotated, try decode(assets.croppedJPEG))
     }
 
     @Test func aNoteAloneIsMarkedAndCropped() throws {

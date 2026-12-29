@@ -11,7 +11,7 @@ enum NitTheme {
 
     /// Restrained warm vermilion/ember for tiny live dots, active mic waveforms, and crisp highlight frames.
     static let ember = Color(red: 0.96, green: 0.34, blue: 0.26)
-    /// Freehand strokes and arrows, here and in the exported PNG.
+    /// Freehand strokes and arrows, here and in the exported screenshot.
     static let pen = Color(nsColor: hex(0xFF5A47))
     static let emberWash = ember.opacity(0.14)
     static let emberBorder = ember.opacity(0.42)

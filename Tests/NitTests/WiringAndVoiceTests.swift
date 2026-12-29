@@ -171,7 +171,7 @@ private func anyOverlap(_ rects: [CGRect]) -> Bool {
         let image = try makeImage(width: 800, height: 600)
         let selections = try rects.map { try normalized($0, in: size) }
         let assets = try ScreenCapturer().renderPinAssets(from: image, selectionRects: selections)
-        return (try decode(assets.annotatedPNG), try decode(assets.croppedPNG))
+        return (try ScreenCapturer.annotatedImage(from: image, selectionRects: selections), try decode(assets.croppedJPEG))
     }
 
     @Test func drawsEveryBoxWithItsNumber() throws {

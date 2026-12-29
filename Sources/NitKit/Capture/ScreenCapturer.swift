@@ -142,17 +142,17 @@ public struct ScreenCapturer: ScreenCapturing {
         sketchStrokes: [SketchStroke],
         arrows: [ArrowAnnotation],
         noteAnchor: NormalizedPoint?
-    ) throws -> (annotatedPNG: Data, croppedPNG: Data?) {
+    ) throws -> (annotatedJPEG: Data, croppedJPEG: Data?) {
         let size = CGSize(width: image.width, height: image.height)
         let usable = selectionRects.filter { Self.pixelRect(for: $0, in: size) != nil }
         let strokes = sketchStrokes.filter { !$0.points.isEmpty }
         // Each bitmap is encoded and released before the next is made.
         let annotated = try autoreleasepool {
-            try Self.encode(
-                Self.annotatedImage(
+            try Self.pinJPEG(
+                from: Self.annotatedImage(
                     from: image, selectionRects: usable, sketchStrokes: strokes, arrows: arrows, noteAnchor: noteAnchor
                 ),
-                as: .png
+                quality: 0.85
             )
         }
         let cropped = try autoreleasepool {
@@ -160,7 +160,8 @@ public struct ScreenCapturer: ScreenCapturing {
                 + [noteAnchor.flatMap { Self.area(around: $0, in: size) }].compactMap(\.self)
             return try Self.cropSelection(for: usable + drawn)
                 .flatMap { Self.croppedImage(from: image, selectionRect: $0) }
-                .map { try Self.encode($0, as: .png) }
+                // Sharper, for the small text in it.
+                .map { try Self.pinJPEG(from: $0, quality: 0.88) }
         }
         return (annotated, cropped)
     }
@@ -419,16 +420,23 @@ public struct ScreenCapturer: ScreenCapturing {
     static func jpegData(from image: CGImage, maxWidth: Int, quality: Double) throws -> Data {
         let size = CGSize(width: image.width, height: image.height)
         let target = scaledSize(size, maxWidth: maxWidth)
-        var options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: min(max(quality, 0), 1)]
-        if target != size {
-            options[kCGImageDestinationImageMaxPixelSize] = Int(max(target.width, target.height))
-        }
-        return try autoreleasepool { try encode(image, as: .jpeg, options: options) }
+        let maxPixelSize = target == size ? nil : Int(max(target.width, target.height))
+        return try autoreleasepool { try encodeJPEG(image, quality: quality, maxPixelSize: maxPixelSize) }
     }
 
-    private static func encode(_ image: CGImage, as type: UTType, options: [CFString: Any] = [:]) throws -> Data {
+    /// The longest side of a pin's screenshots. Plenty to read them by, at a fraction of an ultrawide's size on disk.
+    static let maxPinPixelSize = 2560
+
+    static func pinJPEG(from image: CGImage, quality: Double) throws -> Data {
+        let isTooLarge = max(image.width, image.height) > maxPinPixelSize
+        return try encodeJPEG(image, quality: quality, maxPixelSize: isTooLarge ? maxPinPixelSize : nil)
+    }
+
+    private static func encodeJPEG(_ image: CGImage, quality: Double, maxPixelSize: Int?) throws -> Data {
+        var options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: min(max(quality, 0), 1)]
+        if let maxPixelSize { options[kCGImageDestinationImageMaxPixelSize] = maxPixelSize }
         let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else {
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw NitError.captureFailed("Couldn't create an image encoder.")
         }
         CGImageDestinationAddImage(destination, image, options as CFDictionary)
@@ -439,7 +447,7 @@ public struct ScreenCapturer: ScreenCapturing {
     }
 }
 
-/// Pen and arrow geometry, shared by the live overlay and the exported PNG.
+/// Pen and arrow geometry, shared by the live overlay and the exported screenshot.
 enum AnnotationPath {
     /// A smooth curve through a freehand stroke: each point bends a quadratic Bézier that joins the next one halfway.
     static func sketch(through points: [CGPoint]) -> CGPath {
@@ -490,7 +498,7 @@ enum AnnotationPath {
     }
 }
 
-/// Where the numbered badges go, shared by the live overlay and the exported PNG. Top-left origin.
+/// Where the numbered badges go, shared by the live overlay and the exported screenshot. Top-left origin.
 enum CalloutLayout {
     /// Each badge sits outside its box at the top-left, or the next free corner that covers no other box. A box that
     /// fills the screen gets its badge inside.

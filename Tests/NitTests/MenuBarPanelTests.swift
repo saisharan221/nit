@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import Testing
 @testable import NitKit
@@ -8,6 +9,7 @@ private final class MenuState: ObservableObject {
     @Published var live: LiveSessionStatus?
     @Published var recents: [SessionSummary] = []
     @Published var error: String?
+    @Published var recordsVideo = true
     var isTrusted = true
     lazy var permissions = PermissionsManager(hasScreenRecording: { [unowned self] in isTrusted }, hasAccessibility: { [unowned self] in isTrusted })
     /// Called by Start Session.
@@ -25,6 +27,7 @@ private final class MenuState: ObservableObject {
     var view: MenuBarView {
         MenuBarView(
             permissions: permissions, liveSession: live, recentSessions: recents, errorMessage: error,
+            recordsVideo: Binding { [unowned self] in recordsVideo } set: { [unowned self] in recordsVideo = $0 },
             onStartSession: { [weak self] in self?.dismiss() }, onEndSession: {}, onPinIssue: {}, onOpenReview: { _ in },
             onCopyBrief: { _ in Task { true } }, onDeleteSession: { _ in }, onOpenSettings: {}, onOpenWelcomeGuide: {}, onQuit: {}
         )
@@ -187,6 +190,64 @@ private struct Menu: View {
         let scale = image.pixelsHigh / Int(view.bounds.height)
         return (image.pixelsHigh - height * scale..<image.pixelsHigh).flatMap { y in
             stride(from: 20, to: image.pixelsWide - 20, by: 2).map { image.colorAt(x: $0, y: y) }
+        }
+    }
+
+    // MARK: Video
+
+    /// Just under Start Session, `y` points from the top.
+    private func click(_ panel: NSPanel, x: CGFloat = 60, y: CGFloat = 101) throws {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            panel.sendEvent(try #require(NSEvent.mouseEvent(
+                with: type, location: NSPoint(x: x, y: panel.frame.height - y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0
+            )))
+        }
+    }
+
+    @Test func theVideoSwitchIsOnlyThereWhileIdle() async throws {
+        let state = MenuState()
+        let controller = makePanel(state)
+        controller.open(below: Self.anchor, in: Self.visible)
+        defer { controller.close() }
+        let panel = try #require(controller.panel)
+        let idleHeight = panel.frame.height
+        for isOn in [false, true] {
+            try click(panel)
+            for _ in 0..<200 where state.recordsVideo != isOn { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(state.recordsVideo == isOn)
+            try await expectFit(controller, state, "video \(isOn)")
+        }
+        state.live = LiveSessionStatus(startedAt: Date())
+        try await expectFit(controller, state, "recording")
+        #expect(panel.frame.height < idleHeight)
+    }
+
+    /// Its next save would otherwise bring back what the menubar just changed.
+    @Test func anOpenSettingsWindowFollowsTheMenubar() async throws {
+        let changes = PassthroughSubject<Bool, Never>()
+        var saved: [Bool] = [], isFollowing = false
+        try await withController(SessionEnvironment()) { controller, _, _ in
+            let actions = SettingsActions(
+                connections: controller.agents,
+                recordsVideo: changes.handleEvents(receiveSubscription: { _ in isFollowing = true }).eraseToAnyPublisher(),
+                onSaveSettings: { saved.append($0.recordSessionVideo) }, onRecordingShortcut: { _ in }, onSaveLinearKey: { _ in },
+                onClearLinearKey: {}, onResolveKeyStatus: { APIKeyStatus(source: .none) }, onMeasureDiskUsage: { 0 },
+                onPruneSessions: { _ in 0 }, onOpenDataFolder: {}
+            )
+            let window = NSWindow(contentRect: NSRect(x: -30000, y: -21000, width: 640, height: 480), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: SettingsView(
+                settings: NitSettings(), permissions: controller.permissions, voiceModel: controller.whisperModel, actions: actions
+            ))
+            window.orderFrontRegardless()
+            defer { window.close() }
+            for _ in 0..<200 where !isFollowing { try await Task.sleep(for: .milliseconds(5)) }
+            for isOn in [false, true] {
+                changes.send(isOn)
+                for _ in 0..<200 where saved.last != isOn { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            #expect(saved == [false, true])
         }
     }
 

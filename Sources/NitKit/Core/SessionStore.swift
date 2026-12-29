@@ -100,7 +100,8 @@ public actor SessionStore {
         return keyframe
     }
 
-    /// Persists a pin and its PNGs, assigning `index` and asset paths. Keeps the caller's `beforeKeyframePath` if it
+    /// Persists a pin and its screenshots, assigning `index` and asset paths. Each is named for what it is, JPEG or PNG,
+    /// since uploads go by the extension. Keeps the caller's `beforeKeyframePath` if it
     /// still exists, else uses the last keyframe taken at or before `pin.createdAt`; either way it is exempt from eviction.
     @discardableResult
     public func addPin(
@@ -113,10 +114,11 @@ public actor SessionStore {
         var pin = pin.redacted()
         pin.index = (session.pins.map(\.index).max() ?? 0) + 1
 
-        func save(_ png: Data?, _ suffix: String) throws -> String? {
-            guard let png else { return nil }
-            let path = String(format: "pins/pin-%03d-%@.png", pin.index, suffix)
-            try write(png, to: path, inSession: sessionID)
+        func save(_ image: Data?, _ suffix: String) throws -> String? {
+            guard let image else { return nil }
+            let type = image.starts(with: [0xFF, 0xD8, 0xFF]) ? "jpg" : "png"
+            let path = String(format: "pins/pin-%03d-%@.%@", pin.index, suffix, type)
+            try write(image, to: path, inSession: sessionID)
             return path
         }
         pin.annotatedImagePath = try save(annotatedPNG, "annotated")
@@ -256,7 +258,7 @@ public actor SessionStore {
         }
     }
 
-    /// Removes a pin and its PNGs. Other pins keep their indexes. Its "before" keyframe loses its protection unless
+    /// Removes a pin and its screenshots. Other pins keep their indexes. Its "before" keyframe loses its protection unless
     /// another pin uses it, and the keyframe cap applies again. Whatever else may repeat what the pin said goes too: a
     /// generated session title and summary, and what a rewrite of the whole session wrote about the other pins.
     @discardableResult

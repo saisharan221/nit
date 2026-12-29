@@ -73,7 +73,7 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
 
     @Test func annotatesAroundTheSelection() throws {
         let assets = try ScreenCapturer().renderPinAssets(from: image, selectionRect: selection)
-        let annotated = try decode(assets.annotatedPNG)
+        let annotated = try decode(assets.annotatedJPEG)
         #expect(annotated.width == 400 && annotated.height == 300)
 
         let pixels = Pixels(annotated)
@@ -101,8 +101,7 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
     }
 
     @Test func cropsSelectionWithPadding() throws {
-        let assets = try ScreenCapturer().renderPinAssets(from: image, selectionRect: selection)
-        let crop = try decode(try #require(assets.croppedPNG))
+        let crop = try #require(ScreenCapturer.croppedImage(from: image, selectionRect: selection))
         #expect(crop.width == 80 + 48 && crop.height == 60 + 48)
 
         let pixels = Pixels(crop)
@@ -120,8 +119,58 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
     @Test(arguments: [nil, NormalizedRect(x: 0.5, y: 0.5, width: 0, height: 0)])
     func skipsAnnotationWithoutASelection(selection: NormalizedRect?) throws {
         let assets = try ScreenCapturer().renderPinAssets(from: image, selectionRect: selection)
-        #expect(assets.croppedPNG == nil)
-        #expect(close(Pixels(try decode(assets.annotatedPNG))[5, 5], gray))
+        #expect(assets.croppedJPEG == nil)
+        #expect(close(Pixels(try decode(assets.annotatedJPEG))[5, 5], gray))
+    }
+
+    /// Grain over a gradient, which PNG can't compress, like a photo or a video on screen.
+    private func makeBusyImage(width: Int, height: Int) throws -> CGImage {
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!, info = CGImageAlphaInfo.noneSkipLast.rawValue
+        var grain = Data(count: width * height * 4)
+        grain.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
+        let provider = try #require(CGDataProvider(data: grain as CFData))
+        let noise = try #require(CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: space,
+            bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        let context = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: info
+        ))
+        let colors = [CGColor(srgbRed: 0.1, green: 0.2, blue: 0.5, alpha: 1), CGColor(srgbRed: 0.9, green: 0.7, blue: 0.4, alpha: 1)]
+        let gradient = try #require(CGGradient(colorsSpace: space, colors: colors as CFArray, locations: nil))
+        context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: width, y: height), options: [])
+        context.setAlpha(0.05)
+        context.draw(noise, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return try #require(context.makeImage())
+    }
+
+    @Test func pinScreenshotsAreCompactJPEGs() throws {
+        let wide = try makeBusyImage(width: 4000, height: 2000)
+        let box = try #require(NormalizedRect(CGRect(x: 1000, y: 500, width: 600, height: 300), in: CGSize(width: 4000, height: 2000)))
+        let assets = try ScreenCapturer().renderPinAssets(from: wide, selectionRect: box)
+        let cropped = try #require(assets.croppedJPEG)
+        for data in [assets.annotatedJPEG, cropped] { #expect(data.starts(with: [0xFF, 0xD8, 0xFF])) }
+        let annotated = try decode(assets.annotatedJPEG), crop = try decode(cropped)
+        #expect(annotated.width == 2560 && annotated.height == 1280)
+        // Every pixel of the screen, so small text stays sharp.
+        #expect(crop.width == 600 + 48 && crop.height == 300 + 48)
+
+        let png = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try ScreenCapturer.annotatedImage(from: wide, selectionRects: [box]), nil)
+        #expect(CGImageDestinationFinalize(destination))
+        #expect(assets.annotatedJPEG.count * 10 < png.length)
+    }
+
+    @Test func onlyScreenshotsOverTheLimitAreScaledDown() throws {
+        let full = NormalizedRect(x: 0, y: 0, width: 1, height: 1)
+        for (width, height, expected) in [(2000, 4000, (1280, 2560)), (2560, 1440, (2560, 1440)), (300, 200, (300, 200))] {
+            let assets = try ScreenCapturer().renderPinAssets(from: makeImage(width: width, height: height, block: .zero), selectionRect: full)
+            for data in [assets.annotatedJPEG, try #require(assets.croppedJPEG)] {
+                let image = try decode(data)
+                #expect((image.width, image.height) == expected)
+            }
+        }
     }
 
     @Test func downscalesKeyframes() throws {

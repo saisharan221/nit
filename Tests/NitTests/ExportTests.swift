@@ -278,6 +278,33 @@ private func seedSession(in store: SessionStore, pngs: [Data]) async throws -> Q
         }
     }
 
+    /// Sessions from before pins were JPEGs keep their PNGs.
+    @Test func oldAndNewScreenshotsAreAttachedAndUploadedTogether() async throws {
+        try await withStore { store in
+            let png = try makePNG(width: 40, height: 20)
+            let source = try #require(CGImageSourceCreateWithData(png as CFData, nil))
+            let jpeg = try ScreenCapturer.pinJPEG(from: try #require(CGImageSourceCreateImageAtIndex(source, 0, nil)), quality: 0.85)
+            let session = try await seedSession(in: store, pngs: [png, jpeg])
+            #expect(session.pins.map(\.annotatedImagePath) == ["pins/pin-001-annotated.png", "pins/pin-002-annotated.jpg"])
+            let directory = store.directory(for: session.id)
+            #expect(session.pins.map { SessionStore.readAsset(relativePath: $0.annotatedImagePath!, in: directory) } == [png, jpeg])
+
+            let (content, isError) = try await callTool(store, "renn_get_session", ["sessionId": session.id])
+            #expect(!isError && content.count == 3)
+            for block in content.dropFirst() {
+                #expect(block["mimeType"] as? String == "image/jpeg")
+                #expect(try decodeJPEG(block).width == 40)
+            }
+
+            let (urlSession, calls) = LinearStub.session(LinearStub.happyPath)
+            _ = try await LinearClient(urlSession: urlSession).shipSession(
+                session, directory: directory, apiKey: "lin_api_abc", teamKey: "ACME", grouped: true
+            )
+            let uploads = calls().using("PUT").map { [$0.headers["Content-Type"]: $0.body] }
+            #expect(uploads.count == 2 && uploads.contains(["image/png": png]) && uploads.contains(["image/jpeg": jpeg]))
+        }
+    }
+
     @Test func capsImagesAndNeverUpscales() async throws {
         try await withStore { store in
             let png = try makePNG(width: 20, height: 60)

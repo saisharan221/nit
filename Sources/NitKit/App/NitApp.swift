@@ -111,6 +111,7 @@ private struct MenuBarContent: View {
             transcribingSessionIDs: controller.transcribingSessionIDs,
             errorMessage: controller.errorMessage,
             shortcuts: controller.shortcuts,
+            recordsVideo: Binding { controller.recordsVideo } set: { controller.setRecordsVideo($0) },
             onStartSession: closing(controller.startSession),
             onEndSession: closing(controller.endSession),
             onPinIssue: closing(controller.pinIssue),

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Everything Settings asks its host to do. Thrown errors are shown next to the control that caused them.
@@ -18,6 +19,8 @@ public struct SettingsActions {
     /// Outlives the window, so reopening it can't overtake a change still under way.
     let keychain: KeychainAccounts
     let connections: AgentConnections
+    /// Changes made in the menubar while the window is open.
+    let recordsVideo: AnyPublisher<Bool, Never>
     public var onMeasureDiskUsage: @MainActor () async -> Int
     public var onPruneSessions: @MainActor (_ cutoff: Date) async throws -> Int
     public var onOpenDataFolder: @MainActor () -> Void
@@ -31,6 +34,7 @@ public struct SettingsActions {
     init(
         keychain: KeychainAccounts = KeychainAccounts(),
         connections: AgentConnections,
+        recordsVideo: AnyPublisher<Bool, Never> = Empty().eraseToAnyPublisher(),
         onSaveSettings: @escaping @MainActor (NitSettings) throws -> Void,
         onRecordingShortcut: @escaping @MainActor (Bool) -> Void,
         onSaveLinearKey: @escaping @MainActor (String) async throws -> Void,
@@ -47,6 +51,7 @@ public struct SettingsActions {
     ) {
         self.keychain = keychain
         self.connections = connections
+        self.recordsVideo = recordsVideo
         self.onSaveSettings = onSaveSettings
         self.onRecordingShortcut = onRecordingShortcut
         self.onSaveLinearKey = onSaveLinearKey
@@ -248,6 +253,7 @@ public struct SettingsView: View {
                 settings.hotKeys = old.hotKeys
             }
         }
+        .onReceive(actions.recordsVideo) { settings.recordSessionVideo = $0 }
         .task {
             connections.refresh()
             keyStatus = await actions.keychain.status(of: KeychainHelper.linearAccount, actions.onResolveKeyStatus)

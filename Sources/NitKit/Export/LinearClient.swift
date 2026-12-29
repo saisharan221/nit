@@ -453,7 +453,7 @@ public struct LinearClient: LinearShipping {
         guard data.fileUpload.success, let target = data.fileUpload.uploadFile else {
             throw NitError.linearRequestFailed("No upload URL was returned for \(name).")
         }
-        // Streams from disk, so neither recordings nor full-resolution PNGs sit in memory.
+        // Streams from disk, so neither recordings nor screenshots sit in memory.
         let (_, response) = try await transport {
             try await urlSession.upload(for: Self.uploadRequest(for: target, contentType: contentType), fromFile: file)
         }

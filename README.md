@@ -137,7 +137,7 @@ renn --show <id>   # specific session as Markdown
 
 <br>
 
-- **Featherweight native Swift:** ~14 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3 MB/min for 10 fps hardware H.265 video (toggleable in Settings).
+- **Featherweight native Swift:** ~14 MB app, zero Electron. Keyframe sessions are ~1–3 MB, plus ~3 MB/min for 10 fps hardware H.265 video (turn it off in the menubar for a steps-only session).
 - **Offline speech by default:** [WhisperKit](https://github.com/argmaxinc/WhisperKit) runs on the Apple Neural Engine (~218 MB one-time model download), once per session, and leaves memory after 5 idle minutes.
 - **Optional cloud speech:** Choose Groq or OpenAI in **Settings → Voice & Capture** and add your own API key, kept in `~/.renn/credentials.json` (`0600`, like `~/.ssh`). Audio is then sent when you end a session. Switching later never uploads something you recorded before. If the service fails, a downloaded Whisper model takes over.
 - **Your voice isn't kept:** The recording is deleted as soon as it is transcribed, or if that fails, you quit, or the app crashes (at the next launch).
