@@ -96,7 +96,7 @@ public final class PinOverlayController<Voice: VoiceRecording> {
         // A notched display would otherwise inset the frozen image and shift it against the real screen.
         host.safeAreaRegions = []
         host.sizingOptions = []
-        panel.contentView = host
+        panel.show(host)
 
         self.frame = frame
         self.canvas = canvas
@@ -239,6 +239,8 @@ final class OverlayPanel: NSPanel {
     var onKey: ((OverlayKey) -> Void)?
     var isTyping: () -> Bool = { false }
     weak var noteView: NoteTextView?
+    /// Holds the note, clipped away, until SwiftUI takes it into its card.
+    private let noteWaitingArea = NSView()
     /// The key that ran the last command. Until it is pressed again, it only repeats: holding N types no "nnn".
     private var heldKey: UInt16?
 
@@ -263,6 +265,15 @@ final class OverlayPanel: NSPanel {
         isReleasedWhenClosed = false
         appearance = NSAppearance(named: .darkAqua)
         setAccessibilityLabel("Pin an issue")
+    }
+
+    func show(_ host: NSView) {
+        let container = NSView(frame: CGRect(origin: .zero, size: frame.size))
+        host.frame = container.bounds
+        host.autoresizingMask = [.width, .height]
+        noteWaitingArea.clipsToBounds = true
+        container.subviews = [noteWaitingArea, host]
+        contentView = container
     }
 
     /// The default pushes windows below the menu bar.
@@ -296,10 +307,11 @@ final class OverlayPanel: NSPanel {
         return noteView.tryToPerform(action, with: nil)
     }
 
-    /// The next key can come before SwiftUI has put the note on screen, and belongs in it all the same.
+    /// The next key can come before SwiftUI has put the note on screen, and belongs in it all the same. When SwiftUI does
+    /// that depends on the macOS version: forcing a layout is enough on 27 but not on 15.
     private func focusNote() {
         guard let noteView, firstResponder !== noteView else { return }
-        if noteView.window == nil { contentView?.layoutSubtreeIfNeeded() }
+        if noteView.window == nil { noteWaitingArea.addSubview(noteView) }
         makeFirstResponder(noteView)
     }
 }
@@ -825,6 +837,12 @@ final class NoteTextView: NSTextView {
         guard super.becomeFirstResponder() else { return false }
         canvas.editNote()
         return true
+    }
+
+    /// Moving into its card takes the keyboard away from it.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if canvas.isEditingNote { window?.makeFirstResponder(self) }
     }
 
     override func didChangeText() {

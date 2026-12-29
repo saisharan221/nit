@@ -78,6 +78,14 @@ import Testing
         #expect(SecretRedactor.redactLabelled([String]()) == [])
     }
 
+    /// Every hyphen looks like the start of a label, which took seconds when each was tried.
+    @Test func longHyphenatedTextIsQuickAndStillRedacted() {
+        let run = String(repeating: "a-", count: 3000)
+        let began = Date()
+        #expect(SecretRedactor.redactLabelled("\(run)token=hunter2 \(run)password: hunter3") == "\(run)token=[REDACTED] \(run)password: [REDACTED]")
+        #expect(Date().timeIntervalSince(began) < 3)
+    }
+
     @Test(arguments: [
         ("Open /cb?code=sample-code-123, then wait.", "Open /cb, then wait."), ("(app.test/cb?tab=1&code=abc#top)", "(app.test/cb?tab=1#top)"),
         ("See ?code=abc", "See "), ("/cb?next=%2Flogin%3Fcode%3Dabc", "/cb?next=%2Flogin"), ("Is it? a=b", "Is it? a=b"),

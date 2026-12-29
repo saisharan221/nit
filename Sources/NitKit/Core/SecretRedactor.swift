@@ -209,6 +209,10 @@ public enum SecretRedactor {
         text.count >= 20 || text.contains(where: \.isNumber) || text.contains(/[a-z][A-Z]/)
     }
 
+    /// Where a label with anything in front of it, like `my-api_key`, starts. `\b` would also try after every hyphen, which
+    /// takes seconds on a few thousand characters like `a-a-a-…`.
+    private static let labelStart = #"(?<![\w-])"#
+
     private static let word = try! NSRegularExpression(pattern: #"\S+"#)
     /// A parameter of an address, which may itself be inside another one's encoded value.
     private static let parameterName = #"(?i)(?:[?&#;]|%3F|%26|%23)([^\s=&?#;%]+)(?:=|%3D)"#
@@ -216,7 +220,7 @@ public enum SecretRedactor {
     /// A parameter whose value comes after a space or line break.
     private static let detachedValue = try! NSRegularExpression(pattern: parameterName + #"\s+(?!\[REDACTED\])(\S+)"#)
     private static let assignedSecret = try! NSRegularExpression(
-        pattern: #"(?i)\b([\w-]*(?:token|secret|password|passwd|api[_-]?key|signature)"?\s*=\s*"?)(?!\[REDACTED\])([^\s"&]+)"#
+        pattern: "(?i)\(labelStart)" + #"([\w-]*(?:token|secret|password|passwd|api[_-]?key|signature)"?\s*=\s*"?)(?!\[REDACTED\])([^\s"&]+)"#
     )
     private static let bearerToken = try! NSRegularExpression(
         pattern: #"(?i)\b(bearer\s+)((?=\S*\d|\S{20})[A-Za-z0-9._~+/=-]+)"#
@@ -228,7 +232,7 @@ public enum SecretRedactor {
 
     /// An apostrophe inside a word doesn't close a single quote.
     private static func labelledSecretPattern(quoteLength: String) -> String {
-        let label = #"(?i)\b([\w-]*(?:password|passwd|passcode|passphrase|secret|api[\s_-]?key|token)\s*:\s*)"#
+        let label = "(?i)\(labelStart)" + #"([\w-]*(?:password|passwd|passcode|passphrase|secret|api[\s_-]?key|token)\s*:\s*)"#
         let quotes = [#""[^"]"#, #"“[^”]"#, #"'(?:[^']|'(?=\w))"#, #"‘(?:[^’]|’(?=\w))"#]
         let quoted = zip(quotes, ["\"", "”", #"'(?!\w)"#, #"’(?!\w)"#]).map { $0 + quoteLength + $1 }
         return label + #"(?!\[REDACTED\])("# + (quoted + [#"\S+"#]).joined(separator: "|") + ")"
@@ -316,7 +320,7 @@ public enum SecretRedactor {
         ),
         // `password=…` and `"password": "…"`. A bare `Password: …` is left alone since testers write that in notes.
         Rule(
-            #"(?i)\b([\w-]*(?:token|secret|password|passwd|api[_-]?key|signature))("?\s*=\s*"?|"\s*:\s*")(?!\[REDACTED\])[^\s"&]+"#,
+            "(?i)\(labelStart)" + #"([\w-]*(?:token|secret|password|passwd|api[_-]?key|signature))("?\s*=\s*"?|"\s*:\s*")(?!\[REDACTED\])[^\s"&]+"#,
             template: "$1$2\(placeholder)"
         ),
     ]

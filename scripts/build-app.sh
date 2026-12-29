@@ -3,7 +3,8 @@
 # notarized. Otherwise signs with a "Nit Local Dev" certificate, or a "Pinpoint Local Dev" one from before the rename, if
 # the Keychain has it, so macOS keeps the app's permissions across rebuilds, and ad hoc if not. LOCAL_SIGN_IDENTITY picks
 # another certificate.
-# Optional: VERSION, BUILD_NUMBER, NIT_SCRATCH_PATH (SwiftPM build directory).
+# Optional: VERSION, BUILD_NUMBER, NIT_SCRATCH_PATH (SwiftPM build directory), CODESIGN_KEYCHAIN (keychain file that holds
+# DEVELOPER_ID, so CI never prompts or picks a certificate from another one).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -120,14 +121,15 @@ iconutil -c icns "$WORK/Nit.iconset" -o "$APP/Contents/Resources/Nit.icns"
 
 if [[ -n "${DEVELOPER_ID:-}" ]]; then
     echo "==> Signing as $DEVELOPER_ID"
+    SIGN=(codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID")
+    if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then SIGN+=(--keychain "$CODESIGN_KEYCHAIN"); fi
     for library in "$APP"/Contents/Frameworks/*.dylib; do
         if [[ -e "$library" ]]; then
-            codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$library"
+            "${SIGN[@]}" "$library"
         fi
     done
     # Without these, the hardened runtime blocks dictation and reading the browser URL.
-    codesign --force --options runtime --timestamp --entitlements scripts/Nit.entitlements \
-        --sign "$DEVELOPER_ID" "$APP"
+    "${SIGN[@]}" --entitlements scripts/Nit.entitlements "$APP"
 elif [[ -n "$LOCAL_SIGN_HASH" ]]; then
     echo "==> Signing as $LOCAL_SIGN_IDENTITY ($LOCAL_SIGN_HASH)"
     codesign --force --deep --sign "$LOCAL_SIGN_HASH" "$APP"

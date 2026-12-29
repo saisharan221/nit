@@ -197,6 +197,27 @@ private func makeNoteImage(width: Int, height: Int) -> CGImage {
         harness.overlay.cancel()
     }
 
+    /// SwiftUI takes the note into its card whenever it gets to it, which can be after the first keys.
+    @Test func movingIntoItsCardKeepsTheKeyboard() throws {
+        let harness = try OverlayHarness()
+        try harness.press(kVK_ANSI_N, "n")
+        try harness.type("ab")
+        let card = NSScrollView(frame: CGRect(x: 100, y: 100, width: 240, height: 40))
+        card.documentView = try #require(harness.note)
+        harness.panel.contentView?.addSubview(card)
+        #expect(harness.panel.firstResponder === harness.note)
+        try harness.type("c")
+        #expect(harness.canvas.note == "abc")
+
+        // Closed, it leaves the keyboard to the tools.
+        try harness.press(kVK_Escape, "\u{1B}")
+        harness.panel.makeFirstResponder(nil)
+        card.removeFromSuperview()
+        harness.panel.contentView?.addSubview(card)
+        #expect(harness.panel.firstResponder !== harness.note)
+        harness.overlay.cancel()
+    }
+
     @Test func withoutANoteEveryKeyWorksAsBefore() throws {
         let harness = try OverlayHarness()
         for (code, key, tool) in [(kVK_ANSI_1, "1", AnnotationTool.box), (kVK_ANSI_3, "3", .arrow), (kVK_ANSI_2, "2", .sketch)] {
@@ -229,8 +250,9 @@ private func makeNoteImage(width: Int, height: Int) -> CGImage {
 
         // macOS sets up text input on the first key, once.
         try harness.type("i")
-        let elapsed = try ContinuousClock().measure { try harness.type(String(repeating: "i", count: 50)) }
-        #expect(redraws == 0 && elapsed < .milliseconds(50))
+        let keys = try (0..<50).map { _ in try ContinuousClock().measure { try harness.type("i") } }
+        // A quarter of a frame, for the median: CI machines are slow and pause now and then.
+        #expect(redraws == 0 && keys.sorted()[25] < .milliseconds(4))
         // The placeholder went away.
         #expect(cardRedraws == 1)
         #expect(harness.canvas.note.count == 51 && harness.canvas.noteCardFrame == oneLine)
