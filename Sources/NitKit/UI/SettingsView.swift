@@ -228,11 +228,11 @@ public struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .id(section)
+            .background(NitTheme.canvas.ignoresSafeArea())
         }
         .font(.system(size: 13))
         .foregroundStyle(NitTheme.ink)
         .tint(NitTheme.control)
-        .background(NitTheme.canvas.ignoresSafeArea())
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let saveError {
                 VStack(alignment: .leading, spacing: 0) {
@@ -280,6 +280,7 @@ public struct SettingsView: View {
         }
         .padding(8)
         .frame(width: 165)
+        .background(SidebarBackground())
     }
 
     private func status(of section: SettingsSection) -> String {
@@ -354,10 +355,7 @@ private struct NavigationRow: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .background(
-                    isSelected ? NitTheme.selection : isHovered ? NitTheme.hover : .clear,
-                    in: .rect(cornerRadius: NitTheme.controlRadius, style: .continuous)
-                )
+                .background { SidebarRowBackground(isSelected: isSelected, isHovered: isHovered) }
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
@@ -395,12 +393,7 @@ private extension SettingsGroup where Accessory == EmptyView {
 
 struct CardChrome: ViewModifier {
     func body(content: Content) -> some View {
-        content
-            .background(NitTheme.card, in: .rect(cornerRadius: NitTheme.cardRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: NitTheme.cardRadius, style: .continuous)
-                    .strokeBorder(NitTheme.divider, lineWidth: 1)
-            }
+        content.background { Lifted(fill: NitTheme.card, cornerRadius: NitTheme.cardRadius) }
     }
 }
 
@@ -506,11 +499,7 @@ private struct FieldChrome: ViewModifier {
             .textFieldStyle(.plain)
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(NitTheme.canvas, in: .rect(cornerRadius: NitTheme.controlRadius, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: NitTheme.controlRadius, style: .continuous)
-                    .strokeBorder(isFocused ? NitTheme.emberBorder : NitTheme.divider, lineWidth: 1)
-            }
+            .background { Well(fill: NitTheme.canvas, isFocused: isFocused) }
     }
 }
 
@@ -932,10 +921,9 @@ private struct ShortcutSettings: View {
                     }
                 }
                 .frame(width: 128, height: 32)
-                .background(
-                    isHovered || isRecording ? NitTheme.hover : NitTheme.selection,
-                    in: .rect(cornerRadius: NitTheme.controlRadius, style: .continuous)
-                )
+                .background {
+                    Lifted(fill: isHovered || isRecording ? NitTheme.raisedHover : NitTheme.raised, cornerRadius: NitTheme.controlRadius, height: 2)
+                }
                 .overlay {
                     if isRecording {
                         RoundedRectangle(cornerRadius: NitTheme.controlRadius, style: .continuous)

@@ -1310,6 +1310,7 @@ public struct SessionReviewView: View {
         HStack(spacing: 0) {
             PinRail(model: model, onDelete: { pinPendingDeletion = $0 })
                 .frame(width: 260)
+                .background(SidebarBackground())
 
             RowDivider(isVertical: true).ignoresSafeArea()
 
@@ -1333,12 +1334,11 @@ public struct SessionReviewView: View {
                 ReviewActionBar(model: model)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(NitTheme.card.ignoresSafeArea())
+            .background(NitTheme.canvas.ignoresSafeArea())
         }
         .font(.system(size: 13))
         .foregroundStyle(NitTheme.ink)
         .tint(NitTheme.control)
-        .background(NitTheme.canvas.ignoresSafeArea())
         .confirmationDialog(
             "Delete “\(pinPendingDeletion?.displayTitle ?? "")”?",
             isPresented: Binding(get: { pinPendingDeletion != nil }, set: { if !$0 { pinPendingDeletion = nil } }),
@@ -1388,7 +1388,7 @@ private struct PinRail: View {
 
             ScrollViewReader { scroll in
                 ScrollView {
-                    VStack(spacing: 0) {
+                    VStack(spacing: 2) {
                         WalkthroughRow(
                             hasVideo: model.session.videoPath != nil,
                             isSelected: model.selectedPinID == nil,
@@ -1400,7 +1400,6 @@ private struct PinRail: View {
                             isFocused = true
                         }
                         .id(Self.walkthroughID)
-                        RowDivider()
                         ForEach(model.session.pins) { pin in
                             PinRow(
                                 pin: pin,
@@ -1415,9 +1414,9 @@ private struct PinRail: View {
                                 onDelete: { onDelete(pin) }
                             )
                             .id(pin.id)
-                            RowDivider()
                         }
                     }
+                    .padding(8)
                 }
                 .focusable()
                 .focusEffectDisabled()
@@ -1449,7 +1448,7 @@ private struct WalkthroughRow: View {
                         .font(.system(size: 12))
                         .foregroundStyle(NitTheme.inkSecondary)
                         .frame(width: 56, height: 40)
-                        .background(NitTheme.mat, in: .rect(cornerRadius: 6, style: .continuous))
+                        .background(NitTheme.selection, in: .rect(cornerRadius: 6, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Walkthrough").font(.system(size: 12.5, weight: .medium))
                         if let issue {
@@ -1458,9 +1457,8 @@ private struct WalkthroughRow: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(isSelected ? NitTheme.selection : isHovered ? NitTheme.hover : .clear)
+                .padding(8)
+                .background { SidebarRowBackground(isSelected: isSelected, isHovered: isHovered) }
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
@@ -1511,9 +1509,8 @@ private struct PinRow: View {
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(isSelected ? NitTheme.selection : isHovered ? NitTheme.hover : .clear)
+            .padding(8)
+            .background { SidebarRowBackground(isSelected: isSelected, isHovered: isHovered) }
         }
         .contextMenu { Button("Delete", role: .destructive, action: onDelete) }
     }
@@ -1829,11 +1826,7 @@ private struct PinDetail: View {
                 .lineLimit(3...12)
                 .focused($focusedField, equals: focusTag)
                 .padding(12)
-                .background(NitTheme.canvas, in: .rect(cornerRadius: NitTheme.controlRadius, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: NitTheme.controlRadius, style: .continuous)
-                        .strokeBorder(focusedField == focusTag ? NitTheme.emberBorder : NitTheme.divider, lineWidth: 1)
-                }
+                .background { Well(fill: NitTheme.card, isFocused: focusedField == focusTag) }
                 .accessibilityLabel(label)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1891,7 +1884,7 @@ private struct PinImage: Hashable {
     let url: URL
 }
 
-/// The screenshot on a neutral mat, with a tab for each view of it.
+/// The screenshot lying on a recessed stage, with a tab for each view of it.
 private struct PinImageViewer: View {
     let images: [PinImage]
     @State private var selected: PinImage?
@@ -1912,11 +1905,11 @@ private struct PinImageViewer: View {
                     .help("Open full size")
                 }
             }
-            DiskImage(url: current?.url, maxPixelSize: 1600, contentMode: .fit)
-                .padding(16)
+            DiskImage(url: current?.url, maxPixelSize: 1600, contentMode: .fit, isLifted: true)
+                .padding(20)
                 .frame(maxWidth: .infinity)
                 .containerRelativeFrame(.vertical) { height, _ in min(max(height * 0.5, 210), 500) }
-                .background(NitTheme.mat, in: .rect(cornerRadius: NitTheme.cardRadius, style: .continuous))
+                .background { Well(fill: NitTheme.mat, cornerRadius: NitTheme.cardRadius, depth: 3) }
                 .accessibilityLabel("\(current?.label ?? "Missing") screenshot")
         }
     }
@@ -1927,9 +1920,11 @@ private struct PinImageViewer: View {
                 Text(image.label)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(isActive || isHovered ? NitTheme.ink : NitTheme.inkSecondary)
-                    .frame(height: 28)
+                    .frame(height: 30)
                     .overlay(alignment: .bottom) {
-                        if isActive { Rectangle().fill(NitTheme.ink).frame(height: 1.5) }
+                        if isActive || isHovered {
+                            Capsule().fill(isActive ? NitTheme.ink : NitTheme.divider).frame(height: 2)
+                        }
                     }
                     .contentShape(.rect)
             }
@@ -2004,8 +1999,7 @@ private struct CapturedContext: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            VStack(alignment: .leading, spacing: 0) {
-                FieldLabel("Where").padding(.bottom, 8)
+            group("Where") {
                 if let url = pin.url {
                     row("Page") {
                         Group {
@@ -2035,8 +2029,7 @@ private struct CapturedContext: View {
             }
             // Exported with the pin, so shown before it is shared.
             if !pin.consoleErrors.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    FieldLabel("Console errors").padding(.bottom, 8)
+                group("Console errors") {
                     ForEach(Array(pin.consoleErrors.enumerated()), id: \.offset) { offset, message in
                         row("\(offset + 1)", onRemove: { model.removeConsoleError(at: offset, from: pin.id) }) {
                             Text(message).lineLimit(4).textSelection(.enabled).help(message)
@@ -2045,8 +2038,7 @@ private struct CapturedContext: View {
                 }
             }
             if !pin.failedRequests.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    FieldLabel("Failed requests").padding(.bottom, 8)
+                group("Failed requests") {
                     ForEach(Array(pin.failedRequests.enumerated()), id: \.offset) { offset, request in
                         row(
                             request.statusCode.map(String.init) ?? "Failed",
@@ -2064,8 +2056,7 @@ private struct CapturedContext: View {
                 }
             }
             if !pin.reproSteps.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    FieldLabel("Steps before this pin").padding(.bottom, 8)
+                group("Steps before this pin") {
                     ForEach(pin.reproSteps) { step in
                         row(step.timestamp.formatted(.dateTime.hour().minute().second())) {
                             Text(step.summary).textSelection(.enabled)
@@ -2073,6 +2064,17 @@ private struct CapturedContext: View {
                     }
                 }
             }
+        }
+    }
+
+    private func group<Rows: View>(_ title: String, @ViewBuilder rows: () -> Rows) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            FieldLabel(title)
+            VStack(spacing: 0) { rows() }
+                // Cuts off the divider above the first row.
+                .padding(.top, -1)
+                .clipped()
+                .modifier(CardChrome())
         }
     }
 
@@ -2099,8 +2101,9 @@ private struct CapturedContext: View {
                 }
             }
             .font(.system(size: 12.5))
+            .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .frame(minHeight: 32)
+            .frame(minHeight: 36)
         }
     }
 
@@ -2126,6 +2129,8 @@ private struct DiskImage: View {
     let url: URL?
     let maxPixelSize: Int
     let contentMode: ContentMode
+    /// Gives the picture itself an edge and a shadow, so it stands out on a page of its own color.
+    var isLifted = false
 
     @State private var image: NSImage?
     @State private var didFail = false
@@ -2133,10 +2138,19 @@ private struct DiskImage: View {
     var body: some View {
         ZStack {
             if let image {
-                Image(nsImage: image)
+                let picture = Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: contentMode)
+                if isLifted {
+                    let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    picture
+                        .clipShape(shape)
+                        .background { Lifted(fill: NitTheme.mat, cornerRadius: 5, height: 10) }
+                        .overlay { shape.strokeBorder(NitTheme.pictureEdge, lineWidth: 1) }
+                } else {
+                    picture
+                }
             } else if didFail {
                 Image(systemName: "photo.badge.exclamationmark").foregroundStyle(NitTheme.inkSecondary)
             }

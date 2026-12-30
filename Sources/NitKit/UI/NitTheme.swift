@@ -4,8 +4,8 @@ import SwiftUI
 /// Renn's visual tokens.
 ///
 /// Capture chrome (HUD, overlay) is always dark glass, because it floats over arbitrary screens. Windows and
-/// the menubar use soft neutrals: cards on a canvas, separated by dividers instead of borders. The one warm accent
-/// marks what is live, focused or highlighted, and red appears only on buttons that delete.
+/// the menubar use soft neutrals at three heights: wells pressed into a canvas, and cards lifted off it, all lit from
+/// above. The one warm accent marks what is live, focused or highlighted, and red appears only on buttons that delete.
 enum NitTheme {
     // MARK: - Accent (restrained warm ember — never chunky saturated buttons)
 
@@ -32,27 +32,45 @@ enum NitTheme {
 
     // MARK: - Windows & menubar
 
-    static let canvas = adaptive(light: hex(0xFAFAFA), dark: hex(0x161618))
-    static let card = adaptive(light: hex(0xFFFFFF), dark: hex(0x1F1F23))
-    /// Buttons that sit on the canvas, a step above a card.
-    static let raised = adaptive(light: hex(0xFFFFFF), dark: hex(0x27272B))
-    static let raisedHover = adaptive(light: hex(0xF4F4F5), dark: hex(0x2F2F34))
-    /// The edge of a raised surface, lit from above in the dark.
-    static let raisedEdge = LinearGradient(
-        colors: [
-            adaptive(light: hex(0xE4E4E7), dark: .white.withAlphaComponent(0.17)),
-            adaptive(light: hex(0xD4D4D8), dark: .white.withAlphaComponent(0.05)),
-        ],
-        startPoint: .top,
-        endPoint: .bottom
+    static let canvas = adaptive(light: hex(0xF4F5F7), dark: hex(0x141518))
+    static let card = adaptive(light: hex(0xFFFFFF), dark: hex(0x1D1F24))
+    /// Buttons and selected rows, a step above a card.
+    static let raised = adaptive(light: hex(0xFFFFFF), dark: hex(0x2E3037))
+    static let raisedHover = adaptive(light: hex(0xF4F5F7), dark: hex(0x373A42))
+    /// The edge of a raised surface: catching the light on top, in its own shade below.
+    static let raisedEdge = fromAbove(
+        adaptive(light: hex(0xE1E2E7), dark: .white.withAlphaComponent(0.17)),
+        adaptive(light: hex(0xCDCFD6), dark: .white.withAlphaComponent(0.05))
     )
+    /// The same for a surface pressed in, where the top edge is the shaded one.
+    static let wellEdge = fromAbove(
+        adaptive(light: hex(0xCFD1D8), dark: .black.withAlphaComponent(0.55)),
+        adaptive(light: hex(0xE4E5EA), dark: .white.withAlphaComponent(0.13))
+    )
+    /// The strong button's, whose fill is ink.
+    static let strongEdge = fromAbove(
+        adaptive(light: .white.withAlphaComponent(0.30), dark: .white),
+        adaptive(light: .white.withAlphaComponent(0.05), dark: .black.withAlphaComponent(0.30))
+    )
+    /// Over a button's fill, to round it.
+    static let bevel = fromAbove(
+        adaptive(light: .white.withAlphaComponent(0.15), dark: .white.withAlphaComponent(0.05)),
+        .clear,
+        adaptive(light: .black.withAlphaComponent(0.045), dark: .black.withAlphaComponent(0.11))
+    )
+    /// Over the sidebar's glass, so its small print stays readable whatever the desktop looks like.
+    static let sidebarTint = adaptive(light: hex(0xEDEEF2).withAlphaComponent(0.72), dark: hex(0x1B1C21).withAlphaComponent(0.55))
+    static let liftShade = adaptive(light: hex(0x1B1F2A).withAlphaComponent(0.10), dark: .black.withAlphaComponent(0.36))
+    static let wellShade = adaptive(light: hex(0x1B1F2A).withAlphaComponent(0.13), dark: .black.withAlphaComponent(0.55))
     static let markInk = adaptive(light: hex(0x121214), dark: hex(0xFFFFFF))
     static let guardsRed = adaptive(light: hex(0xD52B1E), dark: hex(0xEF4435))
     static let ink = adaptive(light: hex(0x171717), dark: hex(0xF4F4F5))
-    static let inkSecondary = adaptive(light: hex(0x71717A), dark: hex(0xA1A1AA))
-    static let divider = adaptive(light: hex(0xE4E4E7), dark: .white.withAlphaComponent(0.08))
+    static let inkSecondary = adaptive(light: hex(0x62626B), dark: hex(0xA1A1AA))
+    static let divider = adaptive(light: .black.withAlphaComponent(0.09), dark: .white.withAlphaComponent(0.08))
     /// Behind screenshots.
-    static let mat = adaptive(light: hex(0xF4F4F5), dark: hex(0x121214))
+    static let mat = adaptive(light: hex(0xE7E9ED), dark: hex(0x0D0E10))
+    /// Around a screenshot, whatever its colors are.
+    static let pictureEdge = adaptive(light: .black.withAlphaComponent(0.13), dark: .white.withAlphaComponent(0.15))
     static let hover = ink.opacity(0.045)
     static let selection = ink.opacity(0.075)
     /// Switches and checkboxes: dark enough that their white knob or check shows in both appearances.
@@ -75,6 +93,10 @@ enum NitTheme {
 
     private static func adaptive(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light })
+    }
+
+    private static func fromAbove(_ colors: Color...) -> LinearGradient {
+        LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
     }
 
     static func hex(_ value: Int) -> NSColor {
@@ -437,6 +459,106 @@ struct LiveAudioWaveform: View {
     }
 }
 
+// MARK: - Surfaces
+
+/// Lies on the surface behind it: cards, selected rows, and screenshots on their stage.
+struct Lifted: View {
+    let fill: Color
+    let cornerRadius: CGFloat
+    var height: CGFloat = 3
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        Stretched(look: [fill, cornerRadius, height], cornerRadius: cornerRadius, bleed: height * 2) {
+            shape
+                .fill(fill.shadow(.drop(color: NitTheme.liftShade, radius: height, y: height / 3)))
+                .overlay { shape.strokeBorder(NitTheme.raisedEdge, lineWidth: 1) }
+        }
+    }
+}
+
+/// Pressed into the surface around it: text fields, and the stage itself.
+struct Well: View {
+    let fill: Color
+    var cornerRadius = NitTheme.controlRadius
+    var depth: CGFloat = 1.5
+    var isFocused = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        Stretched(look: [fill, cornerRadius, depth, isFocused], cornerRadius: cornerRadius) {
+            shape
+                .fill(fill.shadow(.inner(color: NitTheme.wellShade, radius: depth, y: 1)))
+                .overlay { shape.strokeBorder(isFocused ? AnyShapeStyle(NitTheme.emberBorder) : AnyShapeStyle(NitTheme.wellEdge), lineWidth: 1) }
+        }
+    }
+}
+
+/// Draws a surface once, then only stretches its middle. A pin has seven, and blurring every one of them again made
+/// switching pins 50% slower.
+private struct Stretched<Surface: View>: View {
+    /// Everything `surface` depends on, besides the appearance.
+    let look: [AnyHashable]
+    let cornerRadius: CGFloat
+    /// How far its shadow reaches past its edge.
+    var bleed: CGFloat = 0
+    @ViewBuilder let surface: Surface
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        // A continuous corner starts curving well before its radius.
+        let corner = (cornerRadius * 1.6).rounded(.up)
+        if let image = image(side: corner * 2 + 1) {
+            let cap = bleed + corner
+            Image(decorative: image, scale: displayScale)
+                .resizable(capInsets: EdgeInsets(top: cap, leading: cap, bottom: cap, trailing: cap))
+                .padding(-bleed)
+        }
+    }
+
+    private func image(side: CGFloat) -> CGImage? {
+        let key = look + [colorScheme, displayScale]
+        if let image = SurfaceImages.drawn[key] { return image }
+        let renderer = ImageRenderer(
+            content: surface.frame(width: side, height: side).padding(bleed).environment(\.colorScheme, colorScheme)
+        )
+        renderer.scale = displayScale
+        let image = renderer.cgImage
+        SurfaceImages.drawn[key] = image
+        return image
+    }
+}
+
+@MainActor
+private enum SurfaceImages {
+    /// A few dozen at most, each about the size of an icon.
+    static var drawn: [[AnyHashable]: CGImage] = [:]
+}
+
+/// The system's own sidebar glass, in Renn's neutrals.
+struct SidebarBackground: View {
+    var body: some View {
+        GlassBackground(material: .sidebar)
+            .overlay(NitTheme.sidebarTint)
+            .ignoresSafeArea()
+    }
+}
+
+/// Behind a row in a sidebar: lifted when it is the current one.
+struct SidebarRowBackground: View {
+    let isSelected: Bool
+    let isHovered: Bool
+
+    var body: some View {
+        if isSelected {
+            Lifted(fill: NitTheme.raised, cornerRadius: NitTheme.controlRadius, height: 2)
+        } else if isHovered {
+            RoundedRectangle(cornerRadius: NitTheme.controlRadius, style: .continuous).fill(NitTheme.hover)
+        }
+    }
+}
+
 // MARK: - Buttons
 
 /// Instant pressed feedback and no dimming when the window isn't key (the floating HUD never is).
@@ -475,13 +597,12 @@ struct TactileButtonStyle: ButtonStyle {
                 .font(.system(size: fontSize, weight: prominence == .strong ? .semibold : .medium))
                 .foregroundStyle(foreground(isHovered: isHovered))
                 .background {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(fill(isHovered: isHovered, isPressed: configuration.isPressed))
-                }
-                .overlay {
-                    if let stroke = border(isHovered: isHovered) {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(stroke, lineWidth: 1)
+                    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    shape.fill(fill(isHovered: isHovered, isPressed: configuration.isPressed))
+                    // Gradients, not a shadow: the button shrinks when pressed, and a blur would be drawn for each frame.
+                    if let edge = edge(isHovered: isHovered) {
+                        if !onDarkSurface { shape.fill(NitTheme.bevel) }
+                        shape.strokeBorder(edge, lineWidth: 1)
                     }
                 }
                 .contentShape(.rect(cornerRadius: cornerRadius))
@@ -517,7 +638,7 @@ struct TactileButtonStyle: ButtonStyle {
             if onDarkSurface {
                 return .white.opacity(isPressed ? 0.14 : isHovered ? 0.11 : 0.065)
             }
-            return isPressed || isHovered ? NitTheme.selection : NitTheme.card
+            return isPressed || isHovered ? NitTheme.raisedHover : NitTheme.raised
         case .ghost:
             if onDarkSurface {
                 return .white.opacity(isPressed ? 0.12 : isHovered ? 0.085 : 0)
@@ -528,14 +649,14 @@ struct TactileButtonStyle: ButtonStyle {
         }
     }
 
-    private func border(isHovered: Bool) -> Color? {
+    private func edge(isHovered: Bool) -> AnyShapeStyle? {
         switch prominence {
-        case .strong, .ghost, .destructive:
+        case .ghost, .destructive:
             nil
+        case .strong:
+            onDarkSurface || !isEnabled ? nil : AnyShapeStyle(NitTheme.strongEdge)
         case .quiet:
-            onDarkSurface
-                ? .white.opacity(isHovered ? 0.14 : 0.08)
-                : NitTheme.divider
+            onDarkSurface ? AnyShapeStyle(.white.opacity(isHovered ? 0.14 : 0.08)) : AnyShapeStyle(NitTheme.raisedEdge)
         }
     }
 }
