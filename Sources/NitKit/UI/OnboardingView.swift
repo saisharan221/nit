@@ -310,7 +310,7 @@ private struct PermissionsStep: View {
             VStack(spacing: 0) {
                 row(
                     "Screen Recording", "Required", symbol: "rectangle.dashed.badge.record",
-                    detail: "Captures highlights and session video. macOS may ask you to reopen Renn.",
+                    detail: "Captures pins and session video. macOS may ask you to reopen Renn.",
                     status: permissions.screenRecording, prominence: .strong, grant: permissions.requestScreenRecording
                 )
                 RowDivider()

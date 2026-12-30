@@ -1224,6 +1224,6 @@ extension LiveSessionTests {
         let model = model(pins: [pin])
         #expect(model.canCopy && model.canShip && model.copySubject == "Walkthrough")
         model.binding(pin.id, \.isSelectedForExport, default: true).wrappedValue = false
-        #expect(!model.canCopy && !model.canShip && model.copySubject == "0 Highlights")
+        #expect(!model.canCopy && !model.canShip && model.copySubject == "0 Pins")
     }
 }

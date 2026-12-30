@@ -576,19 +576,19 @@ struct DockDoneLabel: View {
     }
 }
 
-/// The capsule of dark glass the drawing tools sit on.
+/// The capsule of dark glass the drawing tools sit on. Only the capsule casts the shadow: on the whole dock, it would be
+/// blurred again every time the waveform moves.
 struct DockChrome: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(4)
             .background {
-                Capsule().fill(NitTheme.obsidian.opacity(0.90))
+                Capsule().fill(NitTheme.obsidian.opacity(0.90)).shadow(color: NitTheme.darkShadow, radius: 14, y: 5)
                 Capsule().fill(NitTheme.darkSheen)
             }
             .overlay {
                 Capsule(style: .circular).strokeBorder(NitTheme.darkHairline, lineWidth: 1)
             }
-            .shadow(color: NitTheme.darkShadow, radius: 14, y: 5)
             .fixedSize()
     }
 }

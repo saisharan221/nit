@@ -64,18 +64,25 @@ public final class PermissionsManager: ObservableObject {
 
     /// Call when the menubar popover opens or the app becomes active. Poll only while the user is granting permissions.
     public func refresh() {
-        screenRecording = hasScreenRecording() ? .granted : .denied
-        accessibility = hasAccessibility() ? .granted : .denied
-        microphone = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        update(\.screenRecording, to: hasScreenRecording() ? .granted : .denied)
+        update(\.accessibility, to: hasAccessibility() ? .granted : .denied)
+        let microphone: PermissionStatus = switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: .granted
         case .notDetermined: .notDetermined
         default: .denied
         }
-        speechRecognition = switch SFSpeechRecognizer.authorizationStatus() {
+        update(\.microphone, to: microphone)
+        let speechRecognition: PermissionStatus = switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized: .granted
         case .notDetermined: .notDetermined
         default: .denied
         }
+        update(\.speechRecognition, to: speechRecognition)
+    }
+
+    /// Publishing a status that didn't change would still redraw every view that shows one.
+    private func update(_ status: ReferenceWritableKeyPath<PermissionsManager, PermissionStatus>, to new: PermissionStatus) {
+        if self[keyPath: status] != new { self[keyPath: status] = new }
     }
 
     public func requestScreenRecording() {

@@ -202,7 +202,7 @@ private struct HUDView: View {
 
             divider
 
-            Text(NitTheme.highlightCount(model.status.pinCount))
+            Text(NitTheme.pinCount(model.status.pinCount))
                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .contentTransition(reduceMotion ? .identity : .numericText(value: Double(model.status.pinCount)))
                 .animation(.snappy(duration: 0.22), value: model.status.pinCount)

@@ -204,7 +204,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
     @Test func listsAppsInOrderAndDetectsThem() throws {
         try withHome { home in
             #expect(AgentApp.allCases.map(\.name) == [
-                "Claude Desktop", "Claude Code", "Codex", "Cursor", "Antigravity", "VS Code",
+                "Claude Desktop", "Claude Code", "Codex", "Grok", "Antigravity", "VS Code",
             ])
             #expect(AgentApp.allCases.allSatisfy { home.connector().status(of: $0) == .notInstalled })
             try home.makeFolder(".claude")
@@ -501,7 +501,7 @@ private func connectError(_ home: Home, _ app: AgentApp) -> AgentConnectorError?
             #expect(connector.status(of: .cursor) == .connected)
             let replaced = #"{"mcpServers": {"renn": {"command": "npx", "args": ["--mcp"]}}}"#
             try home.write(replaced, to: .cursor)
-            #expect(throws: AgentConnectorError.conflict(app: "Cursor")) { try connector.disconnect(.cursor) }
+            #expect(throws: AgentConnectorError.conflict(app: "Grok")) { try connector.disconnect(.cursor) }
             #expect(try home.text(.cursor) == replaced)
         }
     }

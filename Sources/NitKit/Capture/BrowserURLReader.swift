@@ -61,6 +61,15 @@ public actor BrowserURLReader {
         return nil
     }
 
+    /// Runs each script at most once, and none after the browser quit: `tell application` would launch it again.
+    static func firstResult(of expressions: [String], isRunning: () -> Bool, evaluate: (String) -> String?) -> String? {
+        for expression in expressions {
+            guard isRunning() else { return nil }
+            if let result = evaluate(expression) { return result }
+        }
+        return nil
+    }
+
     static func sanitized(_ raw: String) -> String? {
         // `data:` URLs embed whole documents.
         guard !raw.isEmpty, !raw.lowercased().hasPrefix("data:") else { return nil }
@@ -100,11 +109,11 @@ private final class ScriptRunner: @unchecked Sendable {
         await withCheckedContinuation { continuation in
             queue.async {
                 continuation.resume(returning: autoreleasepool {
-                    // `tell application` would launch a browser that isn't running.
-                    guard !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty else {
-                        return nil
-                    }
-                    return expressions.lazy.compactMap { self.evaluate($0, bundleID: bundleID) }.first
+                    BrowserURLReader.firstResult(
+                        of: expressions,
+                        isRunning: { !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty },
+                        evaluate: { self.evaluate($0, bundleID: bundleID) }
+                    )
                 })
             }
         }

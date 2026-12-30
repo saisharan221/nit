@@ -401,12 +401,16 @@ public final class EventTracker: EventTracking {
         return CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[CFString: Any]] ?? []
     }
 
-    /// The app whose ordinary window is in front of all others, passing over the ones `TrackedApp` leaves out.
+    /// The app whose ordinary window is in front of all others, passing over the ones `TrackedApp` leaves out. Resolves
+    /// each window once, since the app may quit at any time.
     static func topVisibleApp(
         in windows: [[CFString: Any]],
         resolve: (pid_t) -> TrackedApp? = { NSRunningApplication(processIdentifier: $0).flatMap(TrackedApp.init) }
     ) -> TrackedApp? {
-        windows.lazy.filter(isVisible).compactMap { $0[kCGWindowOwnerPID] as? pid_t }.compactMap(resolve).first
+        for window in windows where isVisible(window) {
+            if let pid = window[kCGWindowOwnerPID] as? pid_t, let app = resolve(pid) { return app }
+        }
+        return nil
     }
 
     static func hasWindow(_ pid: pid_t, in windows: [[CFString: Any]]) -> Bool {

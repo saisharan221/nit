@@ -11,7 +11,8 @@ public enum AgentApp: String, CaseIterable, Identifiable, Sendable {
         case .claudeDesktop: "Claude Desktop"
         case .claudeCode: "Claude Code"
         case .codex: "Codex"
-        case .cursor: "Cursor"
+        // Its new name. The files are still Cursor's.
+        case .cursor: "Grok"
         case .antigravity: "Antigravity"
         case .vsCode: "VS Code"
         }

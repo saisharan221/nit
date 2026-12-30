@@ -110,7 +110,7 @@ struct GitHubClient: Sendable {
                 let issue: API.Issue = try await api.send("POST", "issues", fields)
                 try await finish(issue, group, context: content.context, key: key, isNew: true)
             } catch where !filed.isEmpty {
-                let failed = group.count == 1 ? "Highlight #\(group[0].index)" : "The rest"
+                let failed = group.count == 1 ? "Pin #\(group[0].index)" : "The rest"
                 try Self.report(uncommented, of: filed, failure: "\(failed) failed: \(try Self.reason(of: error))")
             }
         }

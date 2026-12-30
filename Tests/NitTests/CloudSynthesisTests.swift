@@ -1506,7 +1506,7 @@ extension ScreenshotTests {
             model.rewriteAll()
             await waitUntil { model.rewriteNotice != nil }
             #expect(model.session.pins.map(\.title) == ["Export", "By Apple"] && model.session.title == "Acme export and replies")
-            #expect(model.rewriteNotice == "Anthropic left out a highlight. Rewritten on this Mac instead.")
+            #expect(model.rewriteNotice == "Anthropic left out a pin. Rewritten on this Mac instead.")
         }
     }
 

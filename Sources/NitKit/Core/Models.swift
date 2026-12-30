@@ -507,11 +507,11 @@ public struct PinItem: Codable, Identifiable, Equatable, Sendable {
         return "\(type.label) \(index)"
     }
 
-    /// For example "Highlight 1 in Acme". Names the app or the site, never the browser.
+    /// For example "Pin 1 in Acme". Names the app or the site, never the browser.
     var placeTitle: String {
         let place = AppContextNaming.Place(appName: appName, windowTitle: windowTitle, url: url)
         let product = AppContextNaming.productNames(in: [place]).first
-        return "Highlight \(index)" + (product.map { " in \($0)" } ?? "")
+        return "Pin \(index)" + (product.map { " in \($0)" } ?? "")
     }
 
     /// Takes what the review window may change. Issue links and asset paths stay as stored. A raw transcript, a

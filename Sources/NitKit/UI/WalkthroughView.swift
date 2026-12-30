@@ -35,12 +35,12 @@ struct WalkthroughView: View {
                 }
                 if !model.session.exportsWalkthrough {
                     Text(model.session.pins.isEmpty
-                        ? "You left out a highlight before you deleted it. The walkthrough covers it too, so nothing is copied or shipped."
+                        ? "You left out a pin before you deleted it. The walkthrough covers it too, so nothing is copied or shipped."
                         : model.selectedCount == 0
-                        ? "Every highlight is unchecked, so nothing is copied or shipped."
+                        ? "Every pin is unchecked, so nothing is copied or shipped."
                         : model.session.pins.contains { $0.isSelectedForExport && $0.drawsOnWholeSession }
-                            ? "Only the checked highlights are copied and shipped, without the walkthrough. Their text goes back to what you said about each one."
-                            : "Only the checked highlights are copied and shipped, without the walkthrough.")
+                            ? "Only the checked pins are copied and shipped, without the walkthrough. Their text goes back to what you said about each one."
+                            : "Only the checked pins are copied and shipped, without the walkthrough.")
                         .font(.system(size: 12))
                         .foregroundStyle(NitTheme.inkSecondary)
                 }
@@ -86,11 +86,6 @@ private struct SummaryBlock: View {
             HStack(spacing: 16) {
                 FieldLabel("Summary")
                 Spacer(minLength: 0)
-                if model.canRewriteAll {
-                    Button("Rewrite", action: model.rewriteAll)
-                        .help("Rewrite the walkthrough with \(model.writerName)")
-                        .disabled(model.isRewriting)
-                }
                 Button("Remove", action: model.removeSummary).help("Remove the summary from this session")
             }
             .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
@@ -166,8 +161,8 @@ private struct TimelineRow: View {
                 .contentShape(.capsule)
             }
             .buttonStyle(.plain)
-            .help("Open highlight \(pin.index)")
-            .accessibilityLabel("Highlight \(pin.index), \(pin.displayTitle)")
+            .help("Open pin \(pin.index)")
+            .accessibilityLabel("Pin \(pin.index), \(pin.displayTitle)")
             Spacer(minLength: 0)
         }
     }

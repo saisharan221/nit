@@ -24,6 +24,7 @@ public struct SettingsActions {
     public var onMeasureDiskUsage: @MainActor () async -> Int
     public var onPruneSessions: @MainActor (_ cutoff: Date) async throws -> Int
     public var onOpenDataFolder: @MainActor () -> Void
+    var onOpenWelcomeGuide: @MainActor () -> Void
 
     /// - Parameters:
     ///   - onSaveSettings: Called on every change; also apply it to whatever is running, hotkeys included.
@@ -47,7 +48,8 @@ public struct SettingsActions {
         onResolveCloudKeyStatus: @escaping @MainActor (CloudAPI) async -> APIKeyStatus = { _ in APIKeyStatus(source: .none) },
         onMeasureDiskUsage: @escaping @MainActor () async -> Int,
         onPruneSessions: @escaping @MainActor (_ cutoff: Date) async throws -> Int,
-        onOpenDataFolder: @escaping @MainActor () -> Void
+        onOpenDataFolder: @escaping @MainActor () -> Void,
+        onOpenWelcomeGuide: @escaping @MainActor () -> Void = {}
     ) {
         self.keychain = keychain
         self.connections = connections
@@ -65,6 +67,7 @@ public struct SettingsActions {
         self.onMeasureDiskUsage = onMeasureDiskUsage
         self.onPruneSessions = onPruneSessions
         self.onOpenDataFolder = onOpenDataFolder
+        self.onOpenWelcomeGuide = onOpenWelcomeGuide
     }
 }
 
@@ -123,7 +126,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     ) {
         permissions.refresh()
         if window == nil {
-            let size = NSSize(width: 640, height: 480)
+            let size = NSSize(width: 640, height: 520)
             let window = EditableWindow.onCanvas(title: "Renn Settings", size: size, minSize: size)
             window.contentMaxSize = NSSize(width: size.width, height: 900)
             window.delegate = self
@@ -152,15 +155,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 }
 
 enum SettingsSection: CaseIterable {
-    case aiApps, shortcuts, voiceAndCapture, linear, github
+    case aiApps, capture, shortcuts, integrations
 
     var title: String {
         switch self {
         case .aiApps: "AI Apps"
+        case .capture: "Capture"
         case .shortcuts: "Shortcuts"
-        case .voiceAndCapture: "Voice & Capture"
-        case .linear: "Linear"
-        case .github: "GitHub"
+        case .integrations: "Integrations"
         }
     }
 }
@@ -273,9 +275,10 @@ public struct SettingsView: View {
                 NavigationRow(title: item.title, status: status(of: item), isSelected: item == section) { section = item }
             }
             Spacer()
+            Button(action: actions.onOpenWelcomeGuide) { Text("Welcome Guide").padding(.horizontal, 12).frame(height: 28) }
+                .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
         }
-        .padding(.horizontal, 8)
-        .padding(.top, 8)
+        .padding(8)
         .frame(width: 165)
     }
 
@@ -288,24 +291,21 @@ public struct SettingsView: View {
         case .shortcuts:
             let count = settings.hotKeys.customizedCount
             return count == 0 ? "Default" : "\(count) customized"
-        case .voiceAndCapture:
+        case .capture:
             if let api = settings.transcriptionProvider.cloudAPI { return api.name }
             return switch voiceModel.status {
-            case .notDownloaded: voiceModel.isRemovedByUser ? "Apple Speech" : "Whisper not downloaded"
+            case .notDownloaded: voiceModel.isRemovedByUser ? "Apple Speech" : "Whisper missing"
             case .downloading(let fraction): "Downloading \(Int(fraction * 100))%"
             case .loading: "Preparing Whisper"
             case .ready: "Whisper ready"
             case .failed: "Whisper failed"
             }
-        case .linear:
-            return switch keyStatus?.source {
-            case nil: "Checking"
-            case .saved: "Key saved"
-            case .environment: "Key from environment"
-            case .denied: "Key unreadable"
-            case .githubCLI, .some(.none): "No key"
-            }
-        case .github: return GitHubSettings.label(for: githubStatus)
+        case .integrations:
+            guard let keyStatus, let githubStatus else { return "Checking" }
+            let sources = [("Linear", keyStatus.source), ("GitHub", githubStatus.source)]
+            if let unreadable = sources.first(where: { $0.1 == .denied }) { return "\(unreadable.0) key unreadable" }
+            let connected = sources.filter { $0.1 != .none }.map(\.0)
+            return connected.isEmpty ? "None connected" : connected.joined(separator: ", ")
         }
     }
 
@@ -314,13 +314,18 @@ public struct SettingsView: View {
         switch section {
         case .aiApps: AIAppsSettings(connections: connections)
         case .shortcuts: ShortcutSettings(bindings: $settings.hotKeys, onRecording: actions.onRecordingShortcut)
-        case .voiceAndCapture:
-            VoiceSettings(settings: $settings, model: voiceModel, polishAvailability: polishAvailability, actions: actions)
-            WebBridgeSettings(settings: $settings)
+        case .capture:
+            CaptureSettings(settings: $settings)
+            WebPageSettings()
             PermissionSettings(permissions: permissions)
-            StorageSettings(settings: $settings, actions: actions)
-        case .linear: LinearSettings(settings: $settings, keyStatus: $keyStatus, actions: actions, keychain: actions.keychain)
-        case .github: GitHubSettings(settings: $settings, status: $githubStatus, actions: actions, keychain: actions.keychain)
+            Disclosure(title: "Advanced") {
+                VoiceSettings(settings: $settings, model: voiceModel, polishAvailability: polishAvailability, actions: actions)
+                WebBridgeSettings(settings: $settings)
+                StorageSettings(settings: $settings, actions: actions)
+            }
+        case .integrations:
+            LinearSettings(settings: $settings, keyStatus: $keyStatus, actions: actions, keychain: actions.keychain)
+            GitHubSettings(settings: $settings, status: $githubStatus, actions: actions, keychain: actions.keychain)
         }
     }
 }
@@ -408,6 +413,51 @@ private struct SettingsRow<Control: View>: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(minHeight: 48)
+    }
+}
+
+private struct ToggleRow: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    init(_ title: String, _ isOn: Binding<Bool>) {
+        self.title = title
+        _isOn = isOn
+    }
+
+    var body: some View {
+        SettingsRow(title: title) {
+            Toggle(title, isOn: $isOn)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+        }
+    }
+}
+
+/// What few people ever change. Built only once opened, so nothing in it costs anything until then.
+private struct Disclosure<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+    @State private var isOpen = false
+
+    var body: some View {
+        Button { isOpen.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    .frame(width: 10)
+                Text(title)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+        }
+        .buttonStyle(TactileButtonStyle(.ghost, fontSize: 13))
+        .accessibilityValue(isOpen ? "Open" : "Closed")
+        // Lines the chevron up with the headings.
+        .padding(.leading, -8)
+        if isOpen { content }
     }
 }
 
@@ -897,7 +947,41 @@ private struct ShortcutSettings: View {
     }
 }
 
-// MARK: - Voice
+// MARK: - Capture
+
+private struct CaptureSettings: View {
+    @Binding var settings: NitSettings
+
+    var body: some View {
+        SettingsGroup(title: "Capture") {
+            ToggleRow("Auto-record voice on start", $settings.autoNarrateOnStart)
+            if !settings.autoNarrateOnStart {
+                RowDivider()
+                ToggleRow("Listen while pinning", $settings.autoListenOnPin)
+                    .help("Only while you draw. Muting a session keeps it muted until you unmute it.")
+            }
+            RowDivider()
+            ToggleRow("Record video", $settings.recordSessionVideo)
+                .help("The active display, without sound, about 3 MB a minute. It pauses while you type a password.")
+        }
+    }
+}
+
+private struct WebPageSettings: View {
+    @State private var isAddingExtension = false
+
+    var body: some View {
+        SettingsGroup(title: "Web pages") {
+            SettingsRow(title: "Add page errors to pins") {
+                SettingsButton("Browser Extension…") { isAddingExtension = true }
+                    .help("For Chrome, Arc, Brave and Edge")
+            }
+        }
+        .sheet(isPresented: $isAddingExtension) { BrowserExtensionSheet() }
+    }
+}
+
+// MARK: - Voice and writing
 
 private struct VoiceSettings: View {
     @Binding var settings: NitSettings
@@ -910,14 +994,7 @@ private struct VoiceSettings: View {
     private var canPolish: Bool { settings.writingProvider != .appleOnDevice || polishAvailability.isAvailable }
 
     var body: some View {
-        SettingsGroup(title: "Voice & Capture") {
-            toggle("Auto-record voice on start", $settings.autoNarrateOnStart)
-            if !settings.autoNarrateOnStart {
-                toggle("Listen while pinning", $settings.autoListenOnPin)
-                    .help("Only while you draw. Muting a session keeps it muted until you unmute it.")
-            }
-            toggle("Record lightweight H.265 video", $settings.recordSessionVideo)
-                .help("The active display, without sound, about 3 MB a minute. It pauses while you type a password.")
+        SettingsGroup(title: "Voice") {
             SettingsRow(title: "Speech engine") {
                 Picker("Speech engine", selection: Binding { settings.transcriptionProvider } set: { settings.chooseTranscriptionProvider($0) }) {
                     ForEach(TranscriptionProvider.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -948,7 +1025,18 @@ private struct VoiceSettings: View {
             } else {
                 localRows
             }
-            RowDivider()
+        }
+        .onChange(of: settings.transcriptionProvider) { _, provider in
+            guard let api = provider.cloudAPI else { return }
+            Task {
+                let status = await actions.keychain.status(of: api.keyAccount) { await actions.onResolveCloudKeyStatus(api) }
+                guard status.source == .saved else { return }
+                // The window may be gone by now, and then only the first of these has an effect.
+                actions.onSpeechKeyReady(api.keyAccount)
+                settings.useSpeechServiceForWriting(keyAccount: api.keyAccount)
+            }
+        }
+        SettingsGroup(title: "Writing") {
             SettingsRow(title: "Ticket summaries") {
                 Picker("Ticket summaries", selection: Binding { settings.writingProvider } set: { settings.chooseWritingProvider($0) }) {
                     ForEach(WritingProvider.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -960,13 +1048,8 @@ private struct VoiceSettings: View {
             polishRow
             if settings.writingProvider.seesScreenshots {
                 RowDivider()
-                SettingsRow(title: "Include annotated screenshots") {
-                    Toggle("Include annotated screenshots", isOn: $settings.sendScreenshotsToCloudLLM)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                }
-                .help("Only those of highlights checked for export.")
+                ToggleRow("Include annotated screenshots", $settings.sendScreenshotsToCloudLLM)
+                    .help("Only those of pins checked for export.")
             }
             if let api = settings.writingProvider.cloudAPI {
                 RowDivider()
@@ -978,16 +1061,6 @@ private struct VoiceSettings: View {
                     revision: $keyRevision, actions: actions, keychain: actions.keychain
                 )
                 .id(api.keyAccount)
-            }
-        }
-        .onChange(of: settings.transcriptionProvider) { _, provider in
-            guard let api = provider.cloudAPI else { return }
-            Task {
-                let status = await actions.keychain.status(of: api.keyAccount) { await actions.onResolveCloudKeyStatus(api) }
-                guard status.source == .saved else { return }
-                // The window may be gone by now, and then only the first of these has an effect.
-                actions.onSpeechKeyReady(api.keyAccount)
-                settings.useSpeechServiceForWriting(keyAccount: api.keyAccount)
             }
         }
     }
@@ -1011,17 +1084,17 @@ private struct VoiceSettings: View {
         RowDivider()
         modelRow
         RowDivider()
-        CaptionRow("Transcribes once when you end a session — stays quiet while you work.")
+        CaptionRow("Transcribes once, when you end a session.")
     }
 
     private var polishRow: some View {
-        SettingsRow(title: "Rewrite highlights automatically") {
+        SettingsRow(title: "Rewrite pins automatically") {
             if settings.writingProvider == .appleOnDevice {
                 Note(polishAvailability.isAvailable
                     ? "Apple Intelligence ready"
                     : "Requires macOS 26 with Apple Intelligence enabled")
             }
-            Toggle("Rewrite highlights automatically", isOn: $settings.structureTicketsOnDevice)
+            Toggle("Rewrite pins automatically", isOn: $settings.structureTicketsOnDevice)
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .labelsHidden()
@@ -1032,23 +1105,11 @@ private struct VoiceSettings: View {
 
     private var polishHelp: String {
         if let api = settings.writingProvider.cloudAPI {
-            return "When a session ends, \(api.name) turns what you said into a summary and clear highlights."
+            return "When a session ends, \(api.name) turns what you said into a summary and clear pins."
         }
         return switch polishAvailability {
         case .available: "When a session ends, turns what you said into a clear title and note. Nothing leaves this Mac."
         case .unavailable(let reason): reason
-        }
-    }
-
-    private func toggle(_ title: String, _ isOn: Binding<Bool>) -> some View {
-        VStack(spacing: 0) {
-            SettingsRow(title: title) {
-                Toggle(title, isOn: isOn)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-            }
-            RowDivider()
         }
     }
 
@@ -1167,30 +1228,21 @@ private struct CloudKeySettings: View {
 private struct WebBridgeSettings: View {
     @Binding var settings: NitSettings
     @State private var didCopy = false
-    @State private var isAddingExtension = false
     @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SettingsGroup(title: "Web pages") {
-                SettingsRow(title: "Web Bridge (localhost:\(String(settings.webBridgePort)))") {
-                    Toggle("Web Bridge", isOn: $settings.webBridgeEnabled)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                        .help("Add console errors, failed requests and React component names to pins. Listens on this Mac, only during a session.")
-                }
+            SettingsGroup(title: "Web Bridge") {
+                ToggleRow("Listen on localhost:\(String(settings.webBridgePort))", $settings.webBridgeEnabled)
+                    .help("Add console errors, failed requests and React component names to pins. Listens on this Mac, only during a session.")
                 RowDivider()
-                SettingsRow(title: "Connect pages") {
-                    SettingsButton(didCopy ? "Copied" : "Copy Snippet", .ghost, action: copySnippet)
-                        .help("For Safari and Firefox: copy the script to add to your web app")
-                    SettingsButton("Browser Extension…") { isAddingExtension = true }
-                        .help("For Chrome, Arc, Brave and Edge")
+                SettingsRow(title: "Script for Safari and Firefox") {
+                    SettingsButton(didCopy ? "Copied" : "Copy Snippet", action: copySnippet)
+                        .help("Add it to your web app")
                 }
             }
             if let error { InlineError(message: error) }
         }
-        .sheet(isPresented: $isAddingExtension) { BrowserExtensionSheet() }
     }
 
     private func copySnippet() {
@@ -1301,25 +1353,39 @@ struct BrowserExtensionSheet: View {
 private struct PermissionSettings: View {
     @ObservedObject var permissions: PermissionsManager
 
+    private var statuses: [(permission: Permission, status: PermissionStatus)] {
+        [
+            (.screenRecording, permissions.screenRecording), (.accessibility, permissions.accessibility),
+            (.microphone, permissions.microphone), (.speechRecognition, permissions.speechRecognition),
+        ]
+    }
+
+    /// A row each for what is missing, and one for all the rest.
     var body: some View {
+        let missing = statuses.filter { $0.status != .granted }
+        let granted = statuses.filter { $0.status == .granted }.map(\.permission.label)
         SettingsGroup(title: "Permissions") {
-            row(.screenRecording, permissions.screenRecording, grant: permissions.requestScreenRecording)
-            RowDivider()
-            row(.accessibility, permissions.accessibility, grant: permissions.openAccessibilitySettings)
-            RowDivider()
-            row(.microphone, permissions.microphone) { permissions.openSettings(for: .microphone) }
-            RowDivider()
-            row(.speechRecognition, permissions.speechRecognition) { permissions.openSettings(for: .speechRecognition) }
+            ForEach(missing, id: \.permission) { permission, status in
+                SettingsRow(title: permission.label) {
+                    if status == .denied {
+                        SettingsButton("Grant") { grant(permission) }.accessibilityLabel("Grant \(permission.label)")
+                    } else {
+                        Note("Asked when first used")
+                    }
+                }
+                if permission != missing.last?.permission || !granted.isEmpty { RowDivider() }
+            }
+            if !granted.isEmpty {
+                SettingsRow(title: granted.formatted(.list(type: .and, width: .narrow))) { Note("Allowed") }
+            }
         }
     }
 
-    private func row(_ permission: Permission, _ status: PermissionStatus, grant: @escaping () -> Void) -> some View {
-        SettingsRow(title: permission.label) {
-            switch status {
-            case .granted: Note("Allowed")
-            case .denied: SettingsButton("Grant", action: grant).accessibilityLabel("Grant \(permission.label)")
-            case .notDetermined: Note("Asked when first used")
-            }
+    private func grant(_ permission: Permission) {
+        switch permission {
+        case .screenRecording: permissions.requestScreenRecording()
+        case .accessibility: permissions.openAccessibilitySettings()
+        case .microphone, .speechRecognition: permissions.openSettings(for: permission)
         }
     }
 }
@@ -1444,12 +1510,7 @@ private struct LinearSettings: View {
                 nameRow("Default label", prompt: "Optional (e.g. renn)", text: $settings.linearDefaultLabelName, field: .label)
                     .help("Added to every new issue. Ignored if Linear has no label with this name.")
                 RowDivider()
-                SettingsRow(title: "Group highlights into one issue") {
-                    Toggle("Group highlights into one issue", isOn: $settings.groupLinearIssues)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                }
+                ToggleRow("Group pins into one issue", $settings.groupLinearIssues)
             }
             if let message = error ?? deniedMessage { InlineError(message: message) }
         }

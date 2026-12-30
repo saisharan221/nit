@@ -178,10 +178,10 @@ private final class CopyHost {
 
     @Test(arguments: [
         (5, 5, "Walkthrough", true),
-        (5, 3, "3 Highlights", true),
-        (5, 1, "1 Highlight", true),
+        (5, 3, "3 Pins", true),
+        (5, 1, "1 Pin", true),
         (1, 1, "Walkthrough", true),
-        (5, 0, "0 Highlights", false),
+        (5, 0, "0 Pins", false),
         // Nothing was said or recorded either.
         (0, 0, "Walkthrough", false),
     ])
@@ -194,7 +194,7 @@ private final class CopyHost {
     @Test func labelFollowsTheCheckboxes() {
         let model = CopyHost().model(pins(3, selected: 3))
         model.binding(model.session.pins[1].id, \.isSelectedForExport, default: true).wrappedValue = false
-        #expect(model.copySubject == "2 Highlights")
+        #expect(model.copySubject == "2 Pins")
     }
 
     @Test func copyPinCopiesOnlyThatPinAfterSavingEdits() async {

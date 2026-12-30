@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 import Testing
 @testable import NitKit
 
@@ -361,18 +361,63 @@ import Testing
                 session: session, directory: store.directory(for: session.id), totalBytes: 0, groupIssues: false,
                 actions: controller.reviewActions(for: session.id)
             )
-            #expect(await model.memory(of: session.pins[0]) == HighlightMemory())
+            #expect(try await model.memory(of: session.pins[0]) == HighlightMemory())
             let id = try #require(await model.toggleRule(nil, from: session.pins[0]))
-            #expect(await model.memory(of: session.pins[0])?.ruleID == id)
+            #expect(try await model.memory(of: session.pins[0])?.ruleID == id)
             #expect(await model.toggleRule(id, from: session.pins[0]) == nil && model.errorMessage == nil)
             #expect(try store.memory.recall(.init()).notes.isEmpty)
-            #expect(await model.memory(of: session.pins[0]) == HighlightMemory())
+            #expect(try await model.memory(of: session.pins[0]) == HighlightMemory())
 
             for suffix in ["", "-wal", "-shm"] { try? files.removeItem(atPath: store.baseURL.path + "/" + MemoryStore.fileName + suffix) }
             try Data("damaged".utf8).write(to: store.baseURL.appending(path: MemoryStore.fileName))
-            #expect(await model.memory(of: session.pins[0]) == nil)
+            #expect(try await model.memory(of: session.pins[0]) == nil)
             #expect(await model.toggleRule(id, from: session.pins[0]) == id && model.errorMessage != nil)
         }
+    }
+
+    @MainActor @Test func typingLooksMemoryUpOncePerPause() async throws {
+        final class Lookups { var notes: [String] = [] }
+        let lookups = Lookups()
+        var actions = SessionReviewActions(
+            onUpdatePin: { _ in }, onDeletePin: { _ in }, onBeginCopy: { 0 }, onCopyBrief: { _, _ in true }, onCopyPin: { _, _, _ in true },
+            onShipToLinear: { session, _, _ in session }, onOpenFolder: {}, onReexportBundle: {}
+        )
+        actions.onRemember = { pin in
+            lookups.notes.append(pin.note)
+            return HighlightMemory()
+        }
+        let pins = [pin("Total", note: "T"), pin("Menu", note: "M")]
+        let model = SessionReviewModel(
+            session: QASession(id: "s", pins: pins), directory: URL(filePath: "/nowhere"), totalBytes: 0, groupIssues: false, actions: actions
+        )
+        model.selectedPinID = pins[0].id
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -21000, width: 1000, height: 700), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: SessionReviewView(model: model))
+        window.orderFrontRegardless()
+        defer { window.close() }
+        func waitForLookup(of note: String) async throws {
+            for _ in 0..<400 where lookups.notes.last != note { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(lookups.notes.last == note)
+        }
+
+        try await waitForLookup(of: "T")
+        let note = model.binding(pins[0].id, \.note, default: "")
+        for letter in "he total is wrong" {
+            note.wrappedValue.append(letter)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await waitForLookup(of: "The total is wrong")
+        // One each, unless this Mac was busy enough to make a pause of its own.
+        #expect(lookups.notes.count < 5)
+
+        // Another pin doesn't wait.
+        let clock = ContinuousClock(), start = clock.now
+        #expect(try await model.memory(of: pins[1]) == HighlightMemory())
+        #expect(clock.now - start < .milliseconds(350))
+        let typing = Task { try await model.memory(of: pins[1], after: .seconds(60)) }
+        typing.cancel()
+        await #expect(throws: CancellationError.self) { try await typing.value }
     }
 
     @Test func aRuleOutlivesItsSession() async throws {

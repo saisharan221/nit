@@ -24,10 +24,10 @@ private func names(_ places: (app: String, title: String?, url: String?)...) -> 
     }
 
     @Test(arguments: [
-        ("Strawberry", "Project | Acme", "http://localhost:3000/project", "Highlight 1 in Acme"),
-        ("Strawberry", "localhost:3000", "http://localhost:3000", "Highlight 1"),
-        ("Google Chrome", nil, nil, "Highlight 1"), ("Unknown", nil, nil, "Highlight 1"),
-        ("Acme", "main.swift", nil, "Highlight 1 in Acme"),
+        ("Strawberry", "Project | Acme", "http://localhost:3000/project", "Pin 1 in Acme"),
+        ("Strawberry", "localhost:3000", "http://localhost:3000", "Pin 1"),
+        ("Google Chrome", nil, nil, "Pin 1"), ("Unknown", nil, nil, "Pin 1"),
+        ("Acme", "main.swift", nil, "Pin 1 in Acme"),
     ] as [(String, String?, String?, String)])
     func aHighlightIsNamedAfterTheProduct(app: String, title: String?, url: String?, expected: String) {
         #expect(PinItem(index: 1, appName: app, windowTitle: title, url: url).placeTitle == expected)

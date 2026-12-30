@@ -278,7 +278,7 @@ public final class SessionReviewModel: ObservableObject {
     /// Exactly what the main button copies.
     var copySubject: String {
         if session.exportsWalkthrough { return "Walkthrough" }
-        return selectedCount == 1 ? "1 Highlight" : "\(selectedCount) Highlights"
+        return selectedCount == 1 ? "1 Pin" : "\(selectedCount) Pins"
     }
 
     var canCopy: Bool { !isTranscribing && session.hasExportableContent }
@@ -571,7 +571,7 @@ public final class SessionReviewModel: ObservableObject {
             let missing = pins.filter { written.highlights[$0.index] == nil }
             await finishOnDevice(
                 missing, of: synthesis, includesTitle: written.title == nil,
-                because: missing.isEmpty ? nil : "\(writer.api.name) left out \(missing.count == 1 ? "a highlight" : "some highlights")."
+                because: missing.isEmpty ? nil : "\(writer.api.name) left out \(missing.count == 1 ? "a pin" : "some pins")."
             )
         case .failure(let error):
             await finishOnDevice(pins, of: synthesis, includesTitle: true, because: error.localizedDescription)
@@ -772,7 +772,7 @@ public final class SessionReviewModel: ObservableObject {
                         isFromCloud = true
                         return written
                     }
-                    failure = "\(writer.api.name) left out this highlight."
+                    failure = "\(writer.api.name) left out this pin."
                 } catch { failure = error.localizedDescription }
                 guard !Task.isCancelled else { return nil }
             }
@@ -942,9 +942,14 @@ public final class SessionReviewModel: ObservableObject {
         copy([id]) { try await self.actions.onCopyPin($0, id, $1) }
     }
 
-    /// Copies `text` right away, outdating any copy still being prepared. Returns the same as `copyBrief()`.
-    /// Nil when it can't be read, which is not the same as nothing to remember.
-    func memory(of pin: PinItem) async -> HighlightMemory? { try? await actions.onRemember(pin) }
+    /// Nil when it can't be read, which is not the same as nothing to remember. Throws only when cancelled.
+    /// - Parameter pause: Waits this long first, so whoever cancels on every edit looks up once per pause.
+    func memory(of pin: PinItem, after pause: Duration = .zero) async throws -> HighlightMemory? {
+        if pause > .zero { try await Task.sleep(for: pause) }
+        let memory = try? await actions.onRemember(pin)
+        try Task.checkCancellation()
+        return memory
+    }
 
     /// Saves what the highlight says as a rule or, given the ID of the rule it is, removes that. Returns the ID it has now.
     func toggleRule(_ ruleID: String?, from pin: PinItem) async -> String? {
@@ -958,6 +963,7 @@ public final class SessionReviewModel: ObservableObject {
         }
     }
 
+    /// Copies `text` right away, outdating any copy still being prepared. Returns the same as `copyBrief()`.
     func copyText(_ text: String) -> Bool {
         do {
             return try actions.onCopyText(text, actions.onBeginCopy())
@@ -1281,6 +1287,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
         window?.delegate = nil
         window = nil
         model = nil
+        DiskImage.cache.removeAllObjects()
         onClose?()
     }
 }
@@ -1306,19 +1313,17 @@ public struct SessionReviewView: View {
 
             VStack(spacing: 0) {
                 if let pin = model.selectedPin {
-                    PinHeader(
-                        model: model,
-                        pin: pin,
-                        onCopy: { model.copyPin(pin.id) },
-                        onOpenFolder: model.openFolder,
-                        onDelete: { pinPendingDeletion = pin }
-                    )
-                    .id(pin.id)
-                    PinDetail(model: model, pin: pin).id(pin.id)
+                    PinDetail(model: model, pin: pin, onDelete: { pinPendingDeletion = pin }).id(pin.id)
                 } else {
                     DetailHeader(title: "Walkthrough", help: "") {
-                        if model.canRewriteAll, model.session.summary == nil { RewriteAllButton(model: model) }
-                        OpenFolderButton(action: model.openFolder)
+                        MoreMenu {
+                            if model.canRewriteAll {
+                                Button("Rewrite All", action: model.rewriteAll)
+                                    .disabled(model.isRewriting)
+                                    .help("Rewrite the title and every dictated pin with \(model.writerName). What you wrote yourself stays.")
+                            }
+                            Button("Open Folder", action: model.openFolder)
+                        }
                     }
                     WalkthroughView(model: model, pinShortcut: pinShortcut)
                 }
@@ -1368,7 +1373,7 @@ private struct PinRail: View {
                         Text(model.isTranscribing ? "Transcribing…" : "Rewriting…").font(.system(size: 12)).foregroundStyle(NitTheme.inkSecondary)
                     }
                 }
-                Text("\(NitTheme.highlightCount(model.session.pins.count)) in \(NitTheme.clock(model.session.durationSeconds))")
+                Text("\(NitTheme.pinCount(model.session.pins.count)) in \(NitTheme.clock(model.session.durationSeconds))")
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(NitTheme.inkSecondary)
                     .help(NitTheme.byteCount(model.totalBytes))
@@ -1517,8 +1522,8 @@ private struct PinRow: View {
 private struct PinHeader: View {
     @ObservedObject var model: SessionReviewModel
     let pin: PinItem
-    let onCopy: () -> Task<Bool, Never>
-    let onOpenFolder: () -> Void
+    /// Nil when it is already there.
+    let onAddExpected: (() -> Void)?
     let onDelete: () -> Void
     @State private var didCopy = false
 
@@ -1527,42 +1532,45 @@ private struct PinHeader: View {
             title: pin.placeTitle,
             help: pin.createdAt.formatted(date: .abbreviated, time: .standard)
         ) {
-            if model.canPolish, !(pin.spokenText ?? pin.note).isEmpty { polishButton }
+            if let rewriteStatus {
+                Text(rewriteStatus)
+                    .font(.system(size: 12))
+                    .foregroundStyle(NitTheme.inkSecondary)
+                    .padding(.trailing, 6)
+                    .help(model.rewriteNotice ?? "")
+            }
             Button(action: copy) {
                 // Both labels take up the space, so the button keeps its width.
                 ZStack {
-                    HeaderLabel("Copy Highlight").opacity(didCopy ? 0 : 1)
+                    HeaderLabel("Copy").opacity(didCopy ? 0 : 1)
                     HeaderLabel("Copied").opacity(didCopy ? 1 : 0)
                 }
             }
             .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
-            .accessibilityLabel(didCopy ? "Copied" : "Copy Highlight")
-            .help(model.isTranscribing ? "Ready once what you said is transcribed" : "Copy only this highlight")
+            .accessibilityLabel(didCopy ? "Copied" : "Copy")
+            .help(model.isTranscribing ? "Ready once what you said is transcribed" : "Copy only this pin")
             .disabled(model.isTranscribing)
-            OpenFolderButton(action: onOpenFolder)
             Button(action: onDelete) { HeaderLabel("Delete") }
                 .buttonStyle(TactileButtonStyle(.destructive, fontSize: 12))
-                .help("Delete this highlight")
+                .help("Delete this pin")
+            MoreMenu {
+                if model.canPolish, !(pin.spokenText ?? pin.note).isEmpty {
+                    Button("Rewrite") { model.polish(pin.id) }
+                        .disabled(model.isPolishing(pin.id))
+                        .help("Rewrite this pin with \(model.writerName)")
+                }
+                if let onAddExpected { Button("Add Expected Behavior", action: onAddExpected) }
+                Button("Open Folder", action: model.openFolder)
+            }
         }
     }
 
-    @ViewBuilder
-    private var polishButton: some View {
-        if model.isPolishing(pin.id) {
-            HeaderLabel("Rewriting…").font(.system(size: 12)).foregroundStyle(NitTheme.inkSecondary)
-        } else {
-            if model.failedPolishID == pin.id {
-                Text("Couldn’t rewrite").font(.system(size: 12)).foregroundStyle(NitTheme.inkSecondary)
-                    .help(model.rewriteNotice ?? "")
-            }
-            Button { model.polish(pin.id) } label: { HeaderLabel("Rewrite") }
-                .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
-                .help("Rewrite this highlight with \(model.writerName)")
-        }
+    private var rewriteStatus: String? {
+        model.isPolishing(pin.id) ? "Rewriting…" : model.failedPolishID == pin.id ? "Couldn’t rewrite" : nil
     }
 
     private func copy() {
-        let copying = onCopy()
+        let copying = model.copyPin(pin.id)
         Task {
             guard await copying.value else { return }
             didCopy = true
@@ -1593,26 +1601,17 @@ private struct DetailHeader<Buttons: View>: View {
     }
 }
 
-private struct RewriteAllButton: View {
-    @ObservedObject var model: SessionReviewModel
+/// What is only needed now and then.
+private struct MoreMenu<Items: View>: View {
+    @ViewBuilder let items: Items
 
     var body: some View {
-        if model.isRewriting {
-            HeaderLabel("Rewriting…").font(.system(size: 12)).foregroundStyle(NitTheme.inkSecondary)
-        } else {
-            Button(action: model.rewriteAll) { HeaderLabel("Rewrite All") }
-                .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
-                .help("Rewrite the title and every dictated highlight with \(model.writerName). What you wrote yourself stays.")
-        }
-    }
-}
-
-private struct OpenFolderButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) { HeaderLabel("Open Folder") }
-            .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
+        Menu { items } label: { Image(systemName: "ellipsis").accessibilityLabel("More") }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .buttonStyle(IconButtonStyle(size: 28))
+            .fixedSize()
+            .help("More")
     }
 }
 
@@ -1627,6 +1626,7 @@ private struct HeaderLabel: View {
 private struct PinDetail: View {
     @ObservedObject var model: SessionReviewModel
     let pin: PinItem
+    let onDelete: () -> Void
 
     private enum Field { case note, expected }
     @FocusState private var focusedField: Field?
@@ -1634,43 +1634,54 @@ private struct PinDetail: View {
     @State private var showsExpected: Bool
     /// Nil when it can't be read.
     @State private var memory: HighlightMemory? = HighlightMemory()
+    @State private var hasLookedUpMemory = false
     @State private var isChangingRule = false
 
-    init(model: SessionReviewModel, pin: PinItem) {
+    init(model: SessionReviewModel, pin: PinItem, onDelete: @escaping () -> Void) {
         self.model = model
         self.pin = pin
+        self.onDelete = onDelete
         _showsExpected = State(initialValue: !pin.expectedBehavior.isEmpty)
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            PinHeader(model: model, pin: pin, onAddExpected: showsExpected ? nil : { addExpected() }, onDelete: onDelete)
+            details
+        }
+    }
+
+    private var details: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 12) {
                     titleField
-                    typePicker
-                    if let memory {
-                        if memory.count > 0 { SeenBefore(memory: memory) }
-                    } else {
-                        Text("Memory unavailable")
-                            .font(.system(size: 12))
-                            .foregroundStyle(NitTheme.inkSecondary)
-                            .help("Renn couldn’t look up earlier pins and rules")
+                    HStack(spacing: 8) {
+                        typePicker
+                        if let memory {
+                            if memory.count > 0 { SeenBefore(memory: memory) }
+                        } else {
+                            Text("Memory unavailable")
+                                .font(.system(size: 12))
+                                .foregroundStyle(NitTheme.inkSecondary)
+                                .help("Renn couldn’t look up earlier pins and rules")
+                        }
+                        if isInBoth {
+                            Spacer(minLength: 4)
+                            HStack(spacing: 12) { issueLinks }
+                        }
                     }
                 }
                 if let notice = model.rewriteNotice, model.noticePinID == pin.id { Note(notice) }
                 PinImageViewer(images: images)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 16) {
-                        field("What’s wrong", prompt: "What happened?", \.note, equals: .note)
+                        field("Note", prompt: "What should change?", \.note, equals: .note)
                         if showsExpected {
                             field("Expected", prompt: "What should happen?", \.expectedBehavior, equals: .expected)
                         }
                     }
-                    HStack(spacing: 0) {
-                        if !showsExpected { addExpectedButton }
-                        Spacer(minLength: 8)
-                        if !pin.ruleText.isEmpty { saveRuleButton }
-                    }
+                    if !pin.ruleText.isEmpty { saveRuleButton.frame(maxWidth: .infinity, alignment: .trailing) }
                 }
                 if let transcript = MarkdownExporter.exportedRawVoice(of: pin) { rawVoice(transcript) }
                 CapturedContext(model: model, pin: pin)
@@ -1679,10 +1690,14 @@ private struct PinDetail: View {
             .padding(.top, 8)
             .padding(.bottom, 24)
         }
+        // Right away when the pin opens, and from then on only once typing pauses.
         .task(id: pin.ruleText) {
-            let memory = await model.memory(of: pin)
-            if !Task.isCancelled { self.memory = memory }
+            let pause: Duration = hasLookedUpMemory ? .milliseconds(350) : .zero
+            hasLookedUpMemory = true
+            do { memory = try await model.memory(of: pin, after: pause) } catch {}
         }
+        // Until then, other words are not that rule.
+        .onChange(of: pin.ruleText) { _, _ in memory?.ruleID = nil }
         // Polishing can fill it in while the pin is open.
         .onChange(of: pin.expectedBehavior) { _, expected in if !expected.isEmpty { showsExpected = true } }
     }
@@ -1727,33 +1742,29 @@ private struct PinDetail: View {
     }
 
     private var typePicker: some View {
-        HStack(spacing: 4) {
+        Menu {
             ForEach(PinType.allCases, id: \.self) { type in
-                TypeChip(type: type, isSelected: pin.type == type) {
-                    model.chooseType(type, for: pin.id)
-                }
+                Toggle(type.label, isOn: Binding { pin.type == type } set: { _ in model.chooseType(type, for: pin.id) })
             }
-            if isInBoth {
-                Spacer(minLength: 12)
-                HStack(spacing: 12) { issueLinks }
+        } label: {
+            HStack(spacing: 5) {
+                Text(pin.type.shortLabel)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(NitTheme.inkSecondary)
             }
+            .padding(.horizontal, 10)
+            .frame(height: 24)
         }
-        // Lines the first label up with the title when it isn't selected.
-        .padding(.leading, pin.type == PinType.allCases.first ? 0 : -10)
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(TactileButtonStyle(.quiet, fontSize: 12))
+        .fixedSize()
+        .accessibilityLabel("Type, \(pin.type.label)")
     }
 
-    private var addExpectedButton: some View {
-        Button {
-            showsExpected = true
-            // The field exists only after this update.
-            Task { focusedField = .expected }
-        } label: {
-            Text("+ Add expected").padding(.horizontal, 10).frame(height: 24)
-        }
-        .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
-        .accessibilityLabel("Add expected behavior")
-        // Lines the label up with the field above.
-        .padding(.leading, -10)
+    private func addExpected() {
+        showsExpected = true
+        // The field exists only after this update.
+        Task { focusedField = .expected }
     }
 
     private var isRule: Bool { memory?.ruleID != nil }
@@ -1783,7 +1794,7 @@ private struct PinDetail: View {
     private func rawVoice(_ transcript: String) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                FieldLabel("Raw voice, exported with this highlight")
+                FieldLabel("Raw voice, exported with this pin")
                 Spacer(minLength: 8)
                 Button { model.removeRawVoice(pin.id) } label: {
                     Text("Remove").padding(.horizontal, 10).frame(height: 24)
@@ -1827,22 +1838,20 @@ private struct PinDetail: View {
     }
 }
 
-/// One quiet line, with the earlier highlights a click away.
+/// One quiet line, with the earlier pins a click away.
 private struct SeenBefore: View {
     let memory: HighlightMemory
     @State private var showsEarlier = false
 
     var body: some View {
         Button { showsEarlier = true } label: {
-            Text("Seen before · \(memory.count) earlier \(memory.count == 1 ? "pin" : "pins") \(memory.place)")
+            Text("\(memory.count) earlier \(memory.count == 1 ? "pin" : "pins") \(memory.place)")
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .padding(.horizontal, 10)
                 .frame(height: 24)
         }
         .buttonStyle(TactileButtonStyle(.ghost, fontSize: 12))
-        // Lines the label up with the title.
-        .padding(.leading, -10)
         .popover(isPresented: $showsEarlier, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(Array(memory.earlier.enumerated()), id: \.offset) { _, pin in
@@ -2054,7 +2063,7 @@ private struct CapturedContext: View {
             }
             if !pin.reproSteps.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
-                    FieldLabel("Steps before this highlight").padding(.bottom, 8)
+                    FieldLabel("Steps before this pin").padding(.bottom, 8)
                     ForEach(pin.reproSteps) { step in
                         row(step.timestamp.formatted(.dateTime.hour().minute().second())) {
                             Text(step.summary).textSelection(.enabled)
@@ -2081,10 +2090,10 @@ private struct CapturedContext: View {
                 content()
                 Spacer(minLength: 0)
                 if let onRemove {
-                    Button("Remove from this highlight", systemImage: "xmark", action: onRemove)
+                    Button("Remove from this pin", systemImage: "xmark", action: onRemove)
                         .labelStyle(.iconOnly)
                         .buttonStyle(IconButtonStyle(size: 22))
-                        .help("Remove from this highlight")
+                        .help("Remove from this pin")
                 }
             }
             .font(.system(size: 12.5))
@@ -2104,9 +2113,9 @@ private struct CapturedContext: View {
 }
 
 /// Decodes off the main thread at display size into a small shared cache, so the window never holds more than a
-/// few downscaled bitmaps. Leaving the view or changing its image cancels the decode.
+/// few downscaled bitmaps, and none once it closes. Leaving the view or changing its image cancels the decode.
 private struct DiskImage: View {
-    @MainActor private static let cache: NSCache<NSString, NSImage> = {
+    @MainActor static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
         cache.totalCostLimit = 24 * 1024 * 1024
         return cache
@@ -2199,8 +2208,8 @@ private struct ReviewActionBar: View {
                         .font(.system(size: 12.5))
                         .disabled(model.isShipping || model.isUpdatingLinear)
                         .help(model.session.exportsWalkthrough
-                            ? "Ship the walkthrough and every highlight as a single issue"
-                            : "Ship the checked highlights as a single issue")
+                            ? "Ship the walkthrough and every pin as a single issue"
+                            : "Ship the checked pins as a single issue")
                 }
                 Spacer(minLength: 12)
                 shipButton
@@ -2262,7 +2271,7 @@ private struct ReviewActionBar: View {
         if model.canShip(to: tracker) { return "Create \(tracker.name) issues" }
         if model.canUpdate(in: tracker) { return "Rewrite what is already in \(tracker.name) with what you see here" }
         if model.isTranscribing { return "Ready once what you said is transcribed" }
-        return model.session.pins.isEmpty ? "There is nothing to ship" : "Check a highlight to ship it"
+        return model.session.pins.isEmpty ? "There is nothing to ship" : "Check a pin to ship it"
     }
 
     private var copyTitle: String { model.isTranscribing ? "Transcribing…" : "Copy \(model.copySubject)" }
@@ -2302,6 +2311,6 @@ private struct ReviewActionBar: View {
         .accessibilityLabel(copied ?? copyTitle)
         .help(model.session.exportsWalkthrough
             ? "Copy the whole session for your AI agent"
-            : "Copy only the checked highlights for your AI agent")
+            : "Copy only the checked pins for your AI agent")
     }
 }

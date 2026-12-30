@@ -638,11 +638,11 @@ public final class SessionController: ObservableObject {
     /// Best effort: a failed background capture only costs a pin its "before" image. Never while Secure Input is on,
     /// since a password or one-time code may be on screen.
     private func captureKeyframe(appName: String?, url: String? = nil) {
-        let settings = settingsStore.load()
         // Nothing is learned from the frozen screen, and overlapping captures would only queue up.
-        guard let id = liveSessionID, captureEnd == nil, keyframeTask == nil, !overlay.isPresented, !IsSecureEventInputEnabled(),
-              Date().timeIntervalSince(lastKeyframeAt) >= settings.keyframeMinIntervalSeconds
+        guard let id = liveSessionID, captureEnd == nil, keyframeTask == nil, !overlay.isPresented, !IsSecureEventInputEnabled()
         else { return }
+        let settings = settingsStore.load()
+        guard Date().timeIntervalSince(lastKeyframeAt) >= settings.keyframeMinIntervalSeconds else { return }
         lastKeyframeAt = Date()
         keyframeTask = Task { [capturer, store] in
             defer { keyframeTask = nil }
@@ -1032,7 +1032,7 @@ public final class SessionController: ObservableObject {
         let stored = try await store.loadSession(id: id)
         let session = reviewed.map(stored.asReviewed) ?? stored
         guard session.hasExportableContent || (session.pins.isEmpty && session.exportsWalkthrough) else {
-            throw NitError.nothingToExport("You left out every highlight, so there is nothing to copy.")
+            throw NitError.nothingToExport("You left out every pin, so there is nothing to copy.")
         }
         let directory = store.directory(for: id)
         let markdown = await Task.detached { [render = environment.renderBrief] in await render(session, directory) }.value
@@ -1265,7 +1265,8 @@ public final class SessionController: ObservableObject {
                     // Missing until the first session is recorded.
                     try? FileManager.default.createDirectory(at: store.baseURL, withIntermediateDirectories: true)
                     NSWorkspace.shared.open(store.baseURL)
-                }
+                },
+                onOpenWelcomeGuide: { [weak self] in self?.openOnboarding() }
             )
         )
     }

@@ -121,8 +121,6 @@ enum NitTheme {
 
     static func pinCount(_ count: Int) -> String { count == 1 ? "1 pin" : "\(count) pins" }
 
-    static func highlightCount(_ count: Int) -> String { count == 1 ? "1 highlight" : "\(count) highlights" }
-
     static func byteCount(_ bytes: Int) -> String { Int64(bytes).formatted(.byteCount(style: .file)) }
 
     /// `MM:SS`, or `H:MM:SS` from one hour.
@@ -136,7 +134,7 @@ enum NitTheme {
 }
 
 extension PinType {
-    /// For chips and rows, where the full label is too long.
+    /// Where the full label is too long.
     var shortLabel: String {
         switch self {
         case .bug: "Bug"
@@ -436,35 +434,6 @@ struct LiveAudioWaveform: View {
 
     var body: some View {
         AudioWaveform(isActive: true, level: meter.level, color: color, width: width, height: height)
-    }
-}
-
-// MARK: - Pin type
-
-/// One choice of pin type in the review window.
-struct TypeChip: View {
-    let type: PinType
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        HoverReader { isHovered in
-            Button(action: action) {
-                Text(type.shortLabel)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isSelected || isHovered ? NitTheme.ink : NitTheme.inkSecondary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(
-                        isSelected ? NitTheme.selection : isHovered ? NitTheme.hover : .clear,
-                        in: .rect(cornerRadius: 7, style: .continuous)
-                    )
-                    .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-        }
-        .accessibilityLabel(type.label)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

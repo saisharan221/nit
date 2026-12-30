@@ -125,6 +125,25 @@ private struct Menu: View {
         try await expectFit(controller, state, "reopened")
     }
 
+    @Test func readsPermissionsOnceWhenItOpensAndRedrawsOnlyForChanges() async throws {
+        var reads = 0, isTrusted = true, redraws = 0
+        let permissions = PermissionsManager(hasScreenRecording: { reads += 1; return isTrusted }, hasAccessibility: { true })
+        let observer = permissions.objectWillChange.sink { redraws += 1 }
+        defer { observer.cancel() }
+        let state = MenuState()
+        state.permissions = permissions
+        reads = 0
+        let controller = makePanel(state)
+        controller.open(below: Self.anchor, in: Self.visible)
+        defer { controller.close() }
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: NSWindow())
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(reads == 1 && redraws == 0)
+        isTrusted = false
+        permissions.refresh()
+        #expect(redraws == 1 && permissions.screenRecording == .denied)
+    }
+
     @Test func actionsAndEscapeTakeItOffTheScreenAtOnce() throws {
         let state = MenuState()
         let controller = makePanel(state)

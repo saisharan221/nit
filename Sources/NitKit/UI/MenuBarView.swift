@@ -97,10 +97,6 @@ public struct MenuBarView: View {
         .fixedSize(horizontal: false, vertical: true)
         .foregroundStyle(NitTheme.ink)
         .background(NitTheme.canvas)
-        .onAppear { permissions.refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            permissions.refresh()
-        }
     }
 
     private var main: some View {
@@ -146,7 +142,7 @@ public struct MenuBarView: View {
                 }
                 .font(.system(size: 12, weight: .medium))
                 .accessibilityElement(children: .combine)
-            } else {
+            } else if recentSessions.isEmpty {
                 Button("Welcome Guide…", systemImage: "questionmark.circle", action: onOpenWelcomeGuide)
                     .labelStyle(.iconOnly)
                     .buttonStyle(IconButtonStyle())
@@ -200,7 +196,7 @@ public struct MenuBarView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                 } else {
-                    Text("Press \(shortcuts.pinIssue.displayString) to highlight and pin anything.")
+                    Text("Press \(shortcuts.pinIssue.displayString) to pin anything you see.")
                         .font(.system(size: 12))
                         .foregroundStyle(NitTheme.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -264,7 +260,7 @@ private struct FirstUseSteps: View {
                 }
                 GridRow {
                     KeycapPill(shortcuts.pinIssue.displayString)
-                    Text("Highlight anything to pin it")
+                    Text("Pin anything you see")
                 }
             }
             .font(.system(size: 12.5))

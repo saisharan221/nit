@@ -234,6 +234,14 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
         let windows = covering + [Self.window(pid: -5), Self.window(pid: -6)]
         #expect(EventTracker.topVisibleApp(in: windows, resolve: resolve)?.pid == -5)
         #expect(EventTracker.topVisibleApp(in: covering, resolve: resolve) == nil)
+
+        // Resolved once, because the app may be gone the second time.
+        var asked: [pid_t] = []
+        let app = EventTracker.topVisibleApp(in: windows) { pid in
+            defer { asked.append(pid) }
+            return asked.contains(pid) ? nil : resolve(pid)
+        }
+        #expect(app?.pid == -5 && asked == [own, -2, -5])
     }
 
     /// The session was started from the menubar popover, so Renn is the active app.
@@ -362,6 +370,22 @@ private func close(_ a: RGB, _ b: RGB, tolerance: Int = 3) -> Bool {
 // MARK: - BrowserURLReader
 
 @Suite struct BrowserURLReaderTests {
+    @Test func runsEachScriptOnceAndNoneAfterTheBrowserQuit() {
+        var ran: [String] = [], isRunning = true
+        func read(quittingAfter last: String? = nil, answers: [String: String]) -> String? {
+            (ran, isRunning) = ([], true)
+            return BrowserURLReader.firstResult(of: ["first", "second"], isRunning: { isRunning }) { script in
+                // A second run would find the browser gone.
+                defer { ran.append(script); isRunning = script != last }
+                return ran.contains(script) ? nil : answers[script]
+            }
+        }
+        #expect(read(quittingAfter: "first", answers: ["first": "https://a.com"]) == "https://a.com" && ran == ["first"])
+        #expect(read(answers: ["second": "https://b.com"]) == "https://b.com" && ran == ["first", "second"])
+        #expect(read(quittingAfter: "first", answers: ["second": "https://b.com"]) == nil && ran == ["first"])
+        #expect(BrowserURLReader.firstResult(of: ["first"], isRunning: { false }, evaluate: { $0 }) == nil)
+    }
+
     @Test func sanitizesURLs() {
         #expect(BrowserURLReader.sanitized("https://a.com/p?token=x&id=2") == "https://a.com/p?id=2")
         #expect(BrowserURLReader.sanitized("data:text/html,secret") == nil)
