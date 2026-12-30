@@ -403,15 +403,12 @@ private enum SpokenSecret {
             return isSecret(words) ? quoted : nil
         }
         var words: [Word] = []
-        // `Now!` is the secret only if nothing after it is.
+        // `Now!` may be the secret, or `swordfish` in `now! swordfish`, so both are hidden.
         var exclaimed: Word?
         word.enumerateMatches(in: joined, range: rest) { found, _, stop in
-            guard let found, let next = Word(found.range, in: text) else {
-                if let found, text.substring(with: found.range).contains("REDACTED") { exclaimed = nil }
-                return stop.pointee = true
-            }
+            guard let found, let next = Word(found.range, in: text) else { return stop.pointee = true }
             if words.isEmpty, next.leadsUp {
-                if next.text.contains("!") { exclaimed = next }
+                if exclaimed == nil, next.text.contains("!") { exclaimed = next }
                 return
             }
             words.append(next)
@@ -419,17 +416,18 @@ private enum SpokenSecret {
         }
         let fallback = exclaimed.flatMap { !isPin && isSecret([$0]) ? $0.range : nil }
         guard let first = words.first else { return fallback }
+        let start = exclaimed?.range ?? first.range
 
         let spelled = words.prefix { $0.characters > 0 }
         let isAmount = words.dropFirst(spelled.count).first.map { units.contains($0.plain) } ?? false
         if !isAmount, spelled.reduce(0, { $0 + $1.characters }) >= (isPassword ? 3 : 4) {
-            return NSUnionRange(first.range, spelled.last!.range)
+            return NSUnionRange(start, spelled.last!.range)
         }
         let secret = isPhrase ? words.prefix { !joining.contains($0.plain) } : words.prefix(1)
         guard !isPin, spelled.isEmpty || first.text.contains("!"), isSecret(secret) else { return fallback }
         // `Hunter 2`
         let more = words.dropFirst(secret.count).prefix { $0.characters > 0 || $0.isRandom }
-        return NSUnionRange(first.range, (more.last ?? secret.last!).range)
+        return NSUnionRange(start, (more.last ?? secret.last!).range)
     }
 
     private struct Word {

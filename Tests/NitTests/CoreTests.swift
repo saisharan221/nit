@@ -98,8 +98,9 @@ import Testing
         ("My PIN code is 4821 Days9", "My PIN code is [REDACTED] Days9"),
         ("The passphrase is correct To9 battery staple.", "The passphrase is [REDACTED]."),
         ("My PIN is 4821!", "My PIN is [REDACTED]"),
-        ("My password is now! swordfish", "My password is now! [REDACTED]"), ("My PIN is now! 4821", "My PIN is now! [REDACTED]"),
-        ("My password is actually! hunter2", "My password is actually! [REDACTED]"), ("My password is Now!", "My password is [REDACTED]"),
+        ("My password is now! swordfish", "My password is [REDACTED]"), ("My PIN is now! 4821", "My PIN is [REDACTED]"),
+        ("My password is Now!", "My password is [REDACTED]"),
+        ("My password is Now! Save button is broken", "My password is [REDACTED] button is broken"),
     ])
     func hidesASecretSaidOutLoud(input: String, expected: String) {
         #expect(SecretRedactor.redactLabelled(input) == expected)

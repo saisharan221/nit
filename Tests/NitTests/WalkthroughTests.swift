@@ -150,13 +150,13 @@ extension LiveSessionTests {
     func aCancelledQuickPinNeverTouchesTheNextSession(quits: Bool) async throws {
         let display = CGMainDisplayID()
         let discarded = FakeRecording(), next = FakeRecording()
-        let starts = StartCounter()
+        let starts = StartCounter(), recorder = RenderGate()
         var environment = SessionEnvironment(
             hasScreenRecording: true,
             captureDisplay: { _ in FreezeFrame(image: makeImage(), displayID: display) },
             startVideo: { _, _ in
                 guard starts.next() == 1 else { return next }
-                await Task.detached { try? await Task.sleep(for: .milliseconds(300)) }.value
+                await recorder.pass()
                 return discarded
             }
         )
@@ -166,9 +166,13 @@ extension LiveSessionTests {
         }
         try await withController(environment, recordsVideo: true) { controller, store, _ in
             controller.pinIssue()
-            await waitUntil { controller.liveSession != nil }
+            await recorder.waitUntilStarted()
             await waitUntil { controller.liveSession == nil }
             #expect(controller.captureTask != nil)
+            let opening = Task {
+                try? await Task.sleep(for: .milliseconds(100))
+                await recorder.open()
+            }
             if quits {
                 await controller.prepareToQuit()
                 #expect(await store.listSessions().isEmpty && discarded.history == ["discard"])
@@ -179,8 +183,9 @@ extension LiveSessionTests {
                 if controller.liveSession == nil { controller.startSession() }
                 return controller.recording != nil
             }
+            await opening.value
             await controller.captureTask?.value
-            try await Task.sleep(for: .milliseconds(400))
+            try await Task.sleep(for: .milliseconds(100))
             #expect(controller.liveSession != nil && controller.recording != nil && next.history.isEmpty)
             #expect(discarded.history == ["discard"])
             #expect(await store.listSessions().count == 1)
