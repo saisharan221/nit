@@ -92,6 +92,12 @@ import Testing
         ("The API key is abc123def456 here", "The API key is [REDACTED] here"), ("password is left-foot-forward", "password is [REDACTED]"),
         ("The password for admin@acme.test is hunter2-red!", "The password for admin@acme.test is [REDACTED]"),
         ("The password I use is swordfish", "The password I use is [REDACTED]"),
+        // Numbers, fillers and other small words with something added are none of those.
+        ("My password is One12345!", "My password is [REDACTED]"), ("My password is Now84921!", "My password is [REDACTED]"),
+        ("My password is, um, Umm2024 today", "My password is, um, [REDACTED] today"),
+        ("My PIN code is 4821 Days9", "My PIN code is [REDACTED] Days9"),
+        ("The passphrase is correct To9 battery staple.", "The passphrase is [REDACTED]."),
+        ("My PIN is 4821!", "My PIN is [REDACTED]"),
     ])
     func hidesASecretSaidOutLoud(input: String, expected: String) {
         #expect(SecretRedactor.redactLabelled(input) == expected)

@@ -405,19 +405,19 @@ private enum SpokenSecret {
         var words: [Word] = []
         word.enumerateMatches(in: joined, range: rest) { found, _, stop in
             guard let found, let next = Word(found.range, in: text) else { return stop.pointee = true }
-            if words.isEmpty, leadingUp.contains(next.letters) || SentenceEnd.isFiller(Substring(next.text)) { return }
+            if words.isEmpty, next.leadsUp { return }
             words.append(next)
             if next.endsPhrase || words.count == 12 { stop.pointee = true }
         }
         guard let first = words.first else { return nil }
 
         let spelled = words.prefix { $0.characters > 0 }
-        let isAmount = words.dropFirst(spelled.count).first.map { units.contains($0.letters) } ?? false
+        let isAmount = words.dropFirst(spelled.count).first.map { units.contains($0.plain) } ?? false
         if !isAmount, spelled.reduce(0, { $0 + $1.characters }) >= (isPassword ? 3 : 4) {
             return NSUnionRange(first.range, spelled.last!.range)
         }
-        let secret = isPhrase ? words.prefix { !joining.contains($0.letters) } : words.prefix(1)
-        guard !isPin, spelled.isEmpty, isSecret(secret) else { return nil }
+        let secret = isPhrase ? words.prefix { !joining.contains($0.plain) } : words.prefix(1)
+        guard !isPin, spelled.isEmpty || first.text.contains("!"), isSecret(secret) else { return nil }
         // `Hunter 2`
         let more = words.dropFirst(secret.count).prefix { $0.characters > 0 || $0.isRandom }
         return NSUnionRange(first.range, (more.last ?? secret.last!).range)
@@ -444,11 +444,18 @@ private enum SpokenSecret {
             guard text.contains(where: { $0.isLetter || $0.isNumber }), !text.contains("REDACTED") else { return nil }
         }
 
-        var letters: String { text.lowercased().filter(\.isLetter) }
+        /// Without the dashes and `!` of a transcript. The rest stays, so `One12345!` is never taken for `one`.
+        var plain: String { text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "!-–—")) }
+        /// `um` or `now`, with the secret still to come. `Now!` may be the secret.
+        var leadsUp: Bool {
+            guard !text.contains("!"), plain.allSatisfy({ $0.isLetter || $0 == "-" }) else { return false }
+            return leadingUp.contains(plain) || SentenceEnd.isFiller(Substring(plain))
+        }
         /// How many are spelled out by `four`, `4`, `48-21` or `x`. None for an ordinary word.
         var characters: Int {
-            if text.allSatisfy({ $0.isNumber || ",.:-".contains($0) }) { return text.count(where: \.isNumber) }
-            return numbers.contains(letters) || text.count == 1 && text != "I" && text != "a" ? 1 : 0
+            let plain = plain
+            if plain.allSatisfy({ $0.isNumber || ",.:-".contains($0) }) { return plain.count(where: \.isNumber) }
+            return numbers.contains(plain) || plain.count == 1 && text != "I" && text != "a" ? 1 : 0
         }
         /// Not in `8`, `12px` or `H1`.
         var isRandom: Bool {
@@ -491,12 +498,12 @@ private enum SpokenSecret {
         like just now still actually literally currently always sometimes often basically simply probably maybe set to called
         """)
     private static let joining = list("""
-        to a an the this that these those it its i my your our their his her we you they and or but nor so if when while where
-        which who what why how because then than as at by for from in into of off on onto out over under up down with within
-        without above across after against around before behind below beneath beside between beyond during inside near next
-        outside past through until not no never also only even too very quite rather really pretty super way more most less
-        least much many almost nearly about both all every some any each same such there here again already yet ever is was are
-        were be been being has have had do does did can could will would should must may might
+        to a an the this that these those it its it's it’s i my your our their his her we you they and or but nor so if when
+        while where which who what why how because then than as at by for from in into of off on onto out over under up down
+        with within without above across after against around before behind below beneath beside between beyond during
+        inside near next outside past through until not no never also only even too very quite rather really pretty super
+        way more most less least much many almost nearly about both all every some any each same such there here again
+        already yet ever is was are were be been being has have had do does did can could will would should must may might
         """)
     /// How people describe a field, apart from words that end like one of `endings`.
     private static let describing = list("""

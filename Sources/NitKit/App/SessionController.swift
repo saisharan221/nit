@@ -349,6 +349,8 @@ public final class SessionController: ObservableObject {
         guard !isTransitioning, !isQuitting, ensureScreenRecording() else { return false }
         isTransitioning = true
         defer { isTransitioning = false }
+        // Before waiting for the disk, or an earlier session could still reach the clipboard meanwhile.
+        stopCopying()
         do {
             let settings = settingsStore.load()
             let session = try await store.createSession(isRecording: true)
@@ -370,7 +372,6 @@ public final class SessionController: ObservableObject {
             userMutedInSession = false
             lastKeyframeAt = .distantPast
             tracker.start()
-            stopCopying()
             if !isQuickPin { hud.show(status) }
             errorMessage = nil
             applyWebBridge(settings)

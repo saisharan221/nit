@@ -31,7 +31,18 @@ private final class GatedWhisper: WhisperTranscribing, @unchecked Sendable {
     }
 }
 
-@MainActor private final class Drawing { var onDraw: () async throws -> Void = {} }
+@MainActor private final class Drawing {
+    var onDraw: () async throws -> Void = {}
+    var isCancelled = false
+}
+
+extension SessionStore {
+    /// Keeps every other request waiting until `end` is signaled, like a disk that is slow to wake up.
+    fileprivate func stall(until end: DispatchSemaphore, onStart: @Sendable () -> Void) {
+        onStart()
+        _ = end.wait(timeout: .now() + 10)
+    }
+}
 
 extension LiveSessionTests {
 @MainActor
@@ -64,7 +75,7 @@ extension LiveSessionTests {
         environment.cloudKey = { _ in .missing }
         environment.annotate = { [drawing] _ in
             do { try await drawing.onDraw() } catch { Issue.record(error) }
-            return PinDraft(note: note, noteAnchor: note.isEmpty ? nil : NormalizedPoint(x: 0.5, y: 0.5))
+            return drawing.isCancelled ? nil : PinDraft(note: note, noteAnchor: note.isEmpty ? nil : NormalizedPoint(x: 0.5, y: 0.5))
         }
         try await withController(environment, configure: { $0.autoCopyWalkthroughOnEnd = copiesOnEnd }) { controller, store, pasteboard in
             controller.quitPatience = .milliseconds(50)
@@ -213,6 +224,34 @@ extension LiveSessionTests {
             }
             await rendering.open()
             try await Task.sleep(for: .milliseconds(100))
+            #expect(pasteboard.string(forType: .string) == nil && controller.copyToast.state == nil)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func startingAnotherCallsOffACopyEvenBeforeItsFolderExists(isQuickPin: Bool) async throws {
+        let rendering = RenderGate()
+        try await withSession(note: "Header is cramped", rendering: rendering) { controller, store, pasteboard in
+            controller.pinIssue()
+            await rendering.waitUntilStarted()
+            await waitUntil { controller.captureTask == nil }
+
+            let end = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { started in
+                Task.detached { await store.stall(until: end) { started.resume() } }
+            }
+            drawing.isCancelled = true
+            if isQuickPin { controller.pinIssue() } else { controller.startSession() }
+            try await Task.sleep(for: .milliseconds(20))
+            await rendering.open()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(controller.liveSession == nil)
+            #expect(pasteboard.string(forType: .string) == nil && controller.copyToast.state == nil)
+
+            end.signal()
+            await waitUntil { isQuickPin ? controller.captureTask == nil : controller.liveSession != nil }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect((controller.liveSession == nil) == isQuickPin)
             #expect(pasteboard.string(forType: .string) == nil && controller.copyToast.state == nil)
         }
     }
