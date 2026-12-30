@@ -121,6 +121,7 @@ final class AudioClipWriter: @unchecked Sendable {
     /// Where the samples written so far end. Counted, so callbacks that arrive late or in bursts don't shift anything.
     private var writtenUntil = Date.distantPast
     private var clips: [AudioClip] = []
+    private var hasLostAudio = false
 
     /// - Parameter onFailure: Something heard since `open()` returned `generation` couldn't be saved.
     init(url: @escaping @Sendable (_ number: Int) -> URL, onFailure: @escaping @Sendable (_ generation: Int) -> Void = { _ in }) {
@@ -163,6 +164,7 @@ final class AudioClipWriter: @unchecked Sendable {
                     try write(samples, startingAt: start, generation: current)
                 } catch {
                     file = nil
+                    hasLostAudio = true
                     onFailure(current)
                 }
             }
@@ -174,6 +176,13 @@ final class AudioClipWriter: @unchecked Sendable {
         close()
         return await withCheckedContinuation { continuation in
             queue.async { [self] in continuation.resume(returning: clips) }
+        }
+    }
+
+    /// Whether anything heard couldn't be saved. Complete once `finish()` has returned.
+    func lostAudio() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in continuation.resume(returning: hasLostAudio) }
         }
     }
 

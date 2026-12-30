@@ -31,7 +31,7 @@ private final class GatedWhisper: WhisperTranscribing, @unchecked Sendable {
     }
 }
 
-@MainActor private final class Drawing { var onDraw: () throws -> Void = {} }
+@MainActor private final class Drawing { var onDraw: () async throws -> Void = {} }
 
 extension LiveSessionTests {
 @MainActor
@@ -43,6 +43,7 @@ extension LiveSessionTests {
         note: String = "",
         whisper: GatedWhisper = GatedWhisper(.success([])),
         copiesOnEnd: Bool = false,
+        rendering: RenderGate? = nil,
         _ body: @MainActor (SessionController, SessionStore, NSPasteboard) async throws -> Void
     ) async throws {
         let display = CGMainDisplayID()
@@ -54,9 +55,15 @@ extension LiveSessionTests {
             return FreezeFrame(image: context.makeImage()!, displayID: display)
         })
         environment.whisper = whisper.backend
+        if let rendering {
+            environment.renderBrief = { session, _ in
+                await rendering.pass()
+                return "Brief of \(session.pins.map(\.note))"
+            }
+        }
         environment.cloudKey = { _ in .missing }
         environment.annotate = { [drawing] _ in
-            do { try drawing.onDraw() } catch { Issue.record(error) }
+            do { try await drawing.onDraw() } catch { Issue.record(error) }
             return PinDraft(note: note, noteAnchor: note.isEmpty ? nil : NormalizedPoint(x: 0.5, y: 0.5))
         }
         try await withController(environment, configure: { $0.autoCopyWalkthroughOnEnd = copiesOnEnd }) { controller, store, pasteboard in
@@ -75,6 +82,15 @@ extension LiveSessionTests {
         buffer.frameLength = 16_000
         for index in 0..<16_000 { buffer.floatChannelData![0][index] = 0.2 * sin(Float(index) * 0.09) }
         controller.voice.append(buffer, startingAt: Date() - 1)
+    }
+
+    private func waitForFailure(in controller: SessionController) async -> (title: String, reason: String)? {
+        await waitUntil { if case .failed = controller.copyToast.state { true } else { controller.copyToast.state == .copied } }
+        guard case .failed(let title, let reason) = controller.copyToast.state else {
+            Issue.record("Shows \(String(describing: controller.copyToast.state))")
+            return nil
+        }
+        return (title, reason)
     }
 
     private func onlySession(_ store: SessionStore) async throws -> SessionSummary {
@@ -134,13 +150,9 @@ extension LiveSessionTests {
                 }
             }
             controller.pinIssue()
-            await waitUntil { if case .failed = controller.copyToast.state { true } else { false } }
-            guard case .failed(let title, let reason) = controller.copyToast.state else {
-                Issue.record("Shows \(String(describing: controller.copyToast.state))")
-                return
-            }
-            #expect(title == "Pin not copied" && !reason.isEmpty)
-            if cause == "speech" { #expect(reason.contains("The model stopped.")) }
+            let failure = try #require(await waitForFailure(in: controller))
+            #expect(failure.title == "Pin not copied" && !failure.reason.isEmpty)
+            if cause == "speech" { #expect(failure.reason.contains("The model stopped.")) }
             #expect(pasteboard.string(forType: .string) == nil && controller.review.model == nil)
         }
     }
@@ -174,6 +186,166 @@ extension LiveSessionTests {
             await whisper.gate.open()
             await waitUntil { controller.copyToast.state == nil }
             #expect(pasteboard.string(forType: .string)?.contains("Other") == true && controller.copyToast.state == nil)
+        }
+    }
+
+    @Test(arguments: ["delete", "review", "session", "quit"])
+    func aCopyCalledOffWhileItIsRenderedNeverArrives(by cause: String) async throws {
+        let rendering = RenderGate()
+        try await withSession(note: "Header is cramped", rendering: rendering) { controller, store, pasteboard in
+            controller.pinIssue()
+            await rendering.waitUntilStarted()
+            let id = try await onlySession(store).id
+            switch cause {
+            case "delete":
+                controller.deleteSession(id)
+                while await !store.listSessions().isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            case "review":
+                controller.openReview(id)
+                await waitUntil { controller.review.model != nil }
+                let model = try #require(controller.review.model)
+                model.binding(model.session.pins[0].id, \.isSelectedForExport, default: true).wrappedValue = false
+                await model.saveEdits()
+            case "session":
+                controller.startSession()
+                await waitUntil { controller.liveSession != nil }
+            default: #expect(await controller.prepareToQuit())
+            }
+            await rendering.open()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(pasteboard.string(forType: .string) == nil && controller.copyToast.state == nil)
+        }
+    }
+
+    @Test func openingReviewKeepsACopyTheUserAskedFor() async throws {
+        let rendering = RenderGate()
+        try await withSession(note: "Header is cramped", rendering: rendering) { controller, store, pasteboard in
+            controller.pinIssue()
+            await rendering.waitUntilStarted()
+            let id = try await onlySession(store).id
+            let copy = controller.copyBrief(id)
+            controller.openReview(id)
+            await waitUntil { controller.review.model != nil }
+            await rendering.open()
+            #expect(await copy.value)
+            #expect(pasteboard.string(forType: .string)?.contains("Header is cramped") == true)
+        }
+    }
+
+    @Test func aSecondQuickPinCallsOffTheCopyOfTheFirst() async throws {
+        let whisper = GatedWhisper(.success([TimedSpeech(start: 0, end: 1, text: "The logo is blurry.")]))
+        try await withSession(note: "Header is cramped", whisper: whisper) { controller, _, pasteboard in
+            drawing.onDraw = { try speak(into: controller) }
+            controller.pinIssue()
+            await whisper.gate.waitUntilStarted()
+            await waitUntil { controller.copyToast.state != nil && controller.captureTask == nil }
+
+            drawing.onDraw = {
+                #expect(controller.copyToast.state == nil)
+                await whisper.gate.open()
+                await waitUntil { controller.transcribingSessionIDs.isEmpty }
+                try await Task.sleep(for: .milliseconds(100))
+                #expect(pasteboard.string(forType: .string) == nil && controller.copyToast.state == nil)
+            }
+            controller.pinIssue()
+            await waitUntil { controller.copyToast.state == .copied }
+            let copied = try #require(pasteboard.string(forType: .string))
+            #expect(copied.contains("Header is cramped") && !copied.contains("The logo is blurry."))
+        }
+    }
+
+    @Test func aPasswordSaidOutLoudIsNeverCopied() async throws {
+        let whisper = GatedWhisper(.success([
+            TimedSpeech(start: 0, end: 0.4, text: "The logo is blurry. My password is"),
+            TimedSpeech(start: 0.4, end: 0.9, text: "Hunter2, and the password is hidden."),
+        ]))
+        await whisper.gate.open()
+        try await withSession(whisper: whisper) { controller, _, pasteboard in
+            drawing.onDraw = { try speak(into: controller) }
+            controller.pinIssue()
+            await waitUntil { controller.copyToast.state == .copied }
+            let copied = try #require(pasteboard.string(forType: .string))
+            #expect(!copied.localizedCaseInsensitiveContains("hunter") && copied.contains("the password is hidden"))
+            #expect(copied.contains("The logo is blurry"))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func wordsThatWereNeverSavedAreNotCalledCopied(afterSome: Bool) async throws {
+        let whisper = GatedWhisper(.success([TimedSpeech(start: 0, end: 1, text: "The logo is blurry.")]))
+        await whisper.gate.open()
+        try await withSession(note: "Typed too", whisper: whisper) { controller, store, pasteboard in
+            drawing.onDraw = {
+                if afterSome {
+                    try speak(into: controller)
+                    controller.voice.stop()
+                }
+                let id = try await onlySession(store).id
+                // Nothing can be written where a folder is.
+                try FileManager.default.createDirectory(
+                    at: store.audioClipURL(afterSome ? 2 : 1, sessionID: id), withIntermediateDirectories: false
+                )
+                try speak(into: controller)
+            }
+            controller.pinIssue()
+            let failure = try #require(await waitForFailure(in: controller))
+            #expect(failure.title == "Pin not copied" && failure.reason.contains("couldn’t be saved"))
+            #expect(pasteboard.string(forType: .string) == nil)
+            #expect(try await onlySession(store).transcriptionStatus == (afterSome ? .partial : .failed))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aSessionThatCouldNotBeFinishedIsNotCalledCopied(afterTranscribing: Bool) async throws {
+        let whisper = GatedWhisper(.success([TimedSpeech(start: 0, end: 1, text: "The logo is blurry.")]))
+        try await withSession(note: "Header is cramped", whisper: whisper) { controller, store, pasteboard in
+            func blockBundle() async throws {
+                let bundle = store.directory(for: try await onlySession(store).id).appending(path: "bundle.md")
+                try? FileManager.default.removeItem(at: bundle)
+                try FileManager.default.createDirectory(at: bundle.appending(path: "taken"), withIntermediateDirectories: true)
+            }
+            drawing.onDraw = { if afterTranscribing { try speak(into: controller) } else { try await blockBundle() } }
+            controller.pinIssue()
+            if afterTranscribing {
+                await whisper.gate.waitUntilStarted()
+                try await blockBundle()
+                await whisper.gate.open()
+            }
+            let failure = try #require(await waitForFailure(in: controller))
+            #expect(failure.title == "Pin not copied" && !failure.reason.isEmpty)
+            #expect(pasteboard.string(forType: .string) == nil)
+        }
+    }
+
+    @Test func whatTheUserCopiedElsewhereMeanwhileStays() async throws {
+        let whisper = GatedWhisper(.success([TimedSpeech(start: 0, end: 1, text: "The logo is blurry.")]))
+        try await withSession(whisper: whisper) { controller, _, pasteboard in
+            drawing.onDraw = { try speak(into: controller) }
+            controller.pinIssue()
+            await waitUntil { controller.copyToast.state != nil }
+            pasteboard.clearContents()
+            pasteboard.setString("From another app", forType: .string)
+            await whisper.gate.open()
+            let failure = try #require(await waitForFailure(in: controller))
+            #expect(failure.title == "Pin not copied" && failure.reason == "You copied something else while transcribing.")
+            #expect(pasteboard.string(forType: .string) == "From another app")
+            controller.copyToast.review()
+            await waitUntil { controller.review.model != nil }
+            #expect(controller.review.model != nil)
+        }
+    }
+
+    @Test func anEmptyWalkthroughLeavesTheClipboardAlone() async throws {
+        try await withSession(copiesOnEnd: true) { controller, store, pasteboard in
+            pasteboard.setString("From another app", forType: .string)
+            controller.startSession()
+            await waitUntil { controller.liveSession != nil }
+            controller.endSession()
+            await waitUntil { controller.liveSession == nil }
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(try await onlySession(store).endedAt != nil)
+            #expect(pasteboard.string(forType: .string) == "From another app")
+            #expect(controller.copyToast.state == nil && controller.review.model == nil)
         }
     }
 

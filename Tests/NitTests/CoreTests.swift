@@ -78,6 +78,57 @@ import Testing
         #expect(SecretRedactor.redactLabelled([String]()) == [])
     }
 
+    @Test(arguments: [
+        ("My password is hunter2 and the save button broke", "My password is [REDACTED] and the save button broke"),
+        ("The password is swordfish.", "The password is [REDACTED]."), ("the Password is Tr0ub4dor&3!", "the Password is [REDACTED]"),
+        ("My passcode is 4821, it fails", "My passcode is [REDACTED], it fails"), ("pin code is 48-21", "pin code is [REDACTED]"),
+        ("My PIN is 4 8 2 1 today", "My PIN is [REDACTED] today"), ("the PIN number is four eight two one", "the PIN number is [REDACTED]"),
+        ("My password is, um, hunter two.", "My password is, um, [REDACTED]."), ("password’s hunter2", "password’s [REDACTED]"),
+        ("The password for staging was hunter2", "The password for staging was [REDACTED]"), ("password is set to Sterling", "password is set to [REDACTED]"),
+        ("The passphrase is \"correct horse battery staple\" now", "The passphrase is [REDACTED] now"),
+        ("The passphrase is purple monkey dishwasher and it fails", "The passphrase is [REDACTED] and it fails"),
+        ("The passphrase is correct, horse, battery, staple.", "The passphrase is [REDACTED]."),
+        ("My password is... hunter2.", "My password is... [REDACTED]."), ("The verification code is 482913.", "The verification code is [REDACTED]."),
+        ("The API key is abc123def456 here", "The API key is [REDACTED] here"), ("password is left-foot-forward", "password is [REDACTED]"),
+        ("The password for admin@acme.test is hunter2-red!", "The password for admin@acme.test is [REDACTED]"),
+        ("The password I use is swordfish", "The password I use is [REDACTED]"),
+    ])
+    func hidesASecretSaidOutLoud(input: String, expected: String) {
+        #expect(SecretRedactor.redactLabelled(input) == expected)
+        #expect(SecretRedactor.redactLabelled(expected) == expected)
+        // The same words, wherever a transcript is cut between them.
+        let words = input.split(separator: " ").map(String.init)
+        for cut in 1..<words.count {
+            let texts = [words[..<cut], words[cut...]].map { $0.joined(separator: " ") }
+            let hidden = SecretRedactor.redactLabelled(texts)
+            #expect(SecretRedactor.redactLabelled(hidden) == hidden)
+            for word in words where !expected.contains(word.trimmingCharacters(in: .punctuationCharacters)) {
+                #expect(!hidden.joined(separator: " ").contains(word), "\(texts) became \(hidden)")
+            }
+        }
+    }
+
+    @Test(arguments: [
+        "The password is hidden", "password is not aligned", "Password is required", "the password is still showing in plain text",
+        "The password is too short.", "My password is wrong every time", "The password is 8 characters long", "password is 12px too low",
+        "Password isn't aligned", "the password is left-aligned, the email is centered", "The password is the same as the email",
+        "The password field is hidden and the label is 2px off", "The password is ••••••", "The password is \"too short\"", "the password is.",
+        "The passcode is invalid", "the pin code is cut off", "Pin 3 is 1200 pixels wide", "The pin is 3 pixels off", "The pin is blue",
+        "The token is expired", "The secret is consistency", "The API key is missing", "The password for staging is outdated",
+        "Password should be optional", "The password is unreadable, jagged and overlapping", "I forgot what my password is",
+        "The password is now visible", "Passwords are shown as dots", "The password is base64 encoded", "The error code is 500123",
+        "Password is Required", "The password is wrong!", "The password is \"Must be 8 characters\"", "password is case-sensitive",
+        "The password’s label is cut off", "The password’s “Show” button is gone", "password is upside down",
+    ])
+    func leavesTalkAboutAPasswordAlone(text: String) {
+        #expect(SecretRedactor.redactLabelled(text) == text)
+        let words = text.split(separator: " ").map(String.init)
+        for cut in 1..<words.count {
+            let texts = [words[..<cut], words[cut...]].map { $0.joined(separator: " ") }
+            #expect(SecretRedactor.redactLabelled(texts) == texts)
+        }
+    }
+
     /// Every hyphen looks like the start of a label, which took seconds when each was tried.
     @Test func longHyphenatedTextIsQuickAndStillRedacted() {
         let run = String(repeating: "a-", count: 3000)

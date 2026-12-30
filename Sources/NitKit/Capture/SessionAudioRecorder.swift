@@ -31,13 +31,13 @@ public final class SessionAudioRecorder: VoiceRecording {
         })
     }
 
-    /// Stops recording at once, and hands over everything the session recorded as soon as it is on disk.
-    func endSession() async -> [AudioClip] {
+    /// Stops recording at once, and hands over everything the session recorded as soon as it is on disk, and whether
+    /// some of it never got there.
+    func endSession() async -> (clips: [AudioClip], isMissingAudio: Bool) {
         stop()
-        let ended = writer
         // The next session may start before this one is on disk.
-        writer = nil
-        return await ended?.finish() ?? []
+        guard let ended = writer.take() else { return ([], false) }
+        return (await ended.finish(), await ended.lostAudio())
     }
 
     /// Asks for the microphone on first use. On failure, sets `errorMessage` and throws the same error.

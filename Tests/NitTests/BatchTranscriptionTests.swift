@@ -224,7 +224,7 @@ private func installModel(_ variant: WhisperModelVariant = .accurate, in base: U
             voice.beginClip(continuous: true)
             try voice.append(sound(1), startingAt: start)
             voice.stop()
-            #expect(await voice.endSession().count == 1)
+            #expect(await voice.endSession().clips.count == 1)
         }
     }
 

@@ -53,6 +53,12 @@ struct SessionTranscriber: Sendable {
             guard isMissingWords else { return .completed }
             return passages.isEmpty ? .failed : .partial
         }
+
+        /// Some of what was said never reached the disk.
+        mutating func addLostAudio(_ reason: String) {
+            isMissingWords = true
+            notice = [reason, notice].compactMap(\.self).joined(separator: " ")
+        }
     }
 
     let provider: TranscriptionProvider

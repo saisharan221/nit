@@ -87,11 +87,17 @@ public enum SecretRedactor {
         return redactTokens(sanitizingEmbeddedURLs(in: texts[0]))
     }
 
-    /// Also cleans addresses without a scheme, like `/cb?code=…`, and hides what follows a label like `Password: …`, which `redact` leaves alone since testers write that in notes.
+    /// Also cleans addresses without a scheme, like `/cb?code=…`, and hides what follows a label like `Password: …` or
+    /// `My password is …`, which `redact` leaves alone since testers write that in notes.
     /// For titles, speech, what other apps call their windows, and everything that is exported: there a wrong guess costs
     /// one word and a missed one shows a password.
     static func redactLabelled(_ text: String) -> String {
-        sanitizingRelativeURLs(in: redact(text)).replacingOccurrences(of: labelledSecret, with: "$1\(placeholder)", options: .regularExpression)
+        var texts = [
+            sanitizingRelativeURLs(in: redact(text))
+                .replacingOccurrences(of: labelledSecret, with: "$1\(placeholder)", options: .regularExpression),
+        ]
+        hideSpokenSecrets(in: &texts)
+        return texts[0]
     }
 
     /// For texts that follow each other, like the segments of a transcript: also hides a secret whose label or first
@@ -103,26 +109,44 @@ public enum SecretRedactor {
         hideBrokenSecrets(in: &texts)
         texts = texts.map(redact)
         hide(secretAcrossTexts, in: &texts)
+        hideSpokenSecrets(in: &texts)
         return texts.map(redactLabelled)
     }
 
     /// Hides the second group of every match, which may run from one text into the next.
     private static func hide(_ pattern: NSRegularExpression, in texts: inout [String], onlyAcrossTexts: Bool = true) {
-        var ranges: [NSRange] = []
-        for text in texts {
-            ranges.append(NSRange(location: ranges.last.map { $0.upperBound + 1 } ?? 0, length: text.utf16.count))
-        }
-        let joined = texts.joined(separator: "\n")
+        let (joined, ranges) = joined(texts)
         for match in pattern.matches(in: joined, range: NSRange(joined.startIndex..., in: joined)).reversed() {
             // One within a single text is found again there, however long its quote is.
             if onlyAcrossTexts, ranges.contains(where: { NSIntersectionRange($0, match.range) == match.range }) { continue }
             if pattern === detachedValue, !isSensitiveParameter((joined as NSString).substring(with: match.range(at: 1))) { continue }
-            for index in texts.indices {
-                let part = NSIntersectionRange(ranges[index], match.range(at: 2))
-                guard part.length > 0 else { continue }
-                let local = NSRange(location: part.location - ranges[index].location, length: part.length)
-                texts[index] = (texts[index] as NSString).replacingCharacters(in: local, with: placeholder)
-            }
+            replace(match.range(at: 2), in: &texts, at: ranges)
+        }
+    }
+
+    /// The texts one after the other, and where each of them is.
+    private static func joined(_ texts: [String]) -> (text: String, ranges: [NSRange]) {
+        var ranges: [NSRange] = []
+        for text in texts {
+            ranges.append(NSRange(location: ranges.last.map { $0.upperBound + 1 } ?? 0, length: text.utf16.count))
+        }
+        return (texts.joined(separator: "\n"), ranges)
+    }
+
+    private static func replace(_ secret: NSRange, in texts: inout [String], at ranges: [NSRange]) {
+        for index in texts.indices {
+            let part = NSIntersectionRange(ranges[index], secret)
+            guard part.length > 0 else { continue }
+            let local = NSRange(location: part.location - ranges[index].location, length: part.length)
+            texts[index] = (texts[index] as NSString).replacingCharacters(in: local, with: placeholder)
+        }
+    }
+
+    /// Hides what is said after `my password is`, unless that is about the password, like `hidden` or `8 characters long`.
+    private static func hideSpokenSecrets(in texts: inout [String]) {
+        let (joined, ranges) = joined(texts)
+        for match in SpokenSecret.label.matches(in: joined, range: NSRange(joined.startIndex..., in: joined)).reversed() {
+            if let secret = SpokenSecret.range(after: match, in: joined) { replace(secret, in: &texts, at: ranges) }
         }
     }
 
@@ -205,13 +229,13 @@ public enum SecretRedactor {
         return secrets
     }
 
-    private static func looksRandom(_ text: String) -> Bool {
+    fileprivate static func looksRandom(_ text: String) -> Bool {
         text.count >= 20 || text.contains(where: \.isNumber) || text.contains(/[a-z][A-Z]/)
     }
 
     /// Where a label with anything in front of it, like `my-api_key`, starts. `\b` would also try after every hyphen, which
     /// takes seconds on a few thousand characters like `a-a-a-…`.
-    private static let labelStart = #"(?<![\w-])"#
+    fileprivate static let labelStart = #"(?<![\w-])"#
 
     private static let word = try! NSRegularExpression(pattern: #"\S+"#)
     /// A parameter of an address, which may itself be inside another one's encoded value.
@@ -233,9 +257,12 @@ public enum SecretRedactor {
     /// An apostrophe inside a word doesn't close a single quote.
     private static func labelledSecretPattern(quoteLength: String) -> String {
         let label = "(?i)\(labelStart)" + #"([\w-]*(?:password|passwd|passcode|passphrase|secret|api[\s_-]?key|token)\s*:\s*)"#
+        return label + #"(?!\[REDACTED\])("# + quoted(length: quoteLength) + #"|\S+)"#
+    }
+
+    fileprivate static func quoted(length: String) -> String {
         let quotes = [#""[^"]"#, #"“[^”]"#, #"'(?:[^']|'(?=\w))"#, #"‘(?:[^’]|’(?=\w))"#]
-        let quoted = zip(quotes, ["\"", "”", #"'(?!\w)"#, #"’(?!\w)"#]).map { $0 + quoteLength + $1 }
-        return label + #"(?!\[REDACTED\])("# + (quoted + [#"\S+"#]).joined(separator: "|") + ")"
+        return zip(quotes, ["\"", "”", #"'(?!\w)"#, #"’(?!\w)"#]).map { $0 + length + $1 }.joined(separator: "|")
     }
 
     /// `[REDACTED]` is the only bracketed run allowed, so an earlier pass's output is matched whole.
@@ -338,6 +365,157 @@ public enum SecretRedactor {
     private static let textInputRoles: Set = ["AXTextField", "AXTextArea", "AXComboBox"]
     private static let sensitiveTitlePattern =
         #"(?i)passw(?:or)?d|passcode|passphrase|secret|token|(?:api|private|access)[ _-]?key|card number|credit card|(?:security|verification|recovery|auth\w*)[ -]code|one[ -]time|social security|\b(?:otp|cvv|cvc|ssn)\b"#
+}
+
+// MARK: - Said out loud
+
+/// Tells `the password is hunter2` from `the password is hidden`. After such a label comes either the secret or one of
+/// the words people describe a field with, so any other word is taken for the secret.
+private enum SpokenSecret {
+    /// 1: a password or code. 2: `pin` alone, which in Renn is mostly something else. Neither for a key or token.
+    /// 3: `’s`. 4: what is between the verb and the next word.
+    static let label = try! NSRegularExpression(
+        pattern: "(?i)\(SecretRedactor.labelStart)" + #"(?:([\w-]*(?:pass[\s-]?(?:words?|codes?|phrases?)|passwd)"#
+            + #"|(?:pin|security|verification|access|login|recovery|one[\s-]time)[\s-](?:code|number)|pincode|otp)|(pin)"#
+            + #"|[\w-]*(?:(?:api|secret|private|access)[\s_-]?key|token|secret))"#
+            + #"(?:\s+here|\s+(?:for|to|of|on|I|we|you)(?:\s+[\w'’@.-]*[\w'’]){1,4}?)?(?:,?\s+(?:it|which))?"#
+            + #"(?:(['’]s)|\s+(?:is|was|are|were|equals|(?:will|would|should|must|has\s+to)\s+be))([\s,:;.…–—-]+)"#
+    )
+    private static let word = try! NSRegularExpression(pattern: #"\S+"#)
+    private static let quote = try! NSRegularExpression(pattern: SecretRedactor.quoted(length: "{0,200}"))
+
+    /// Which part of the text after a label is the secret, if any.
+    static func range(after match: NSTextCheckingResult, in joined: String) -> NSRange? {
+        let text = joined as NSString
+        let isPassword = match.range(at: 1).length > 0
+        let isPin = match.range(at: 2).length > 0
+        let isPhrase = text.substring(with: match.range).lowercased().contains("phrase")
+        // Less so in `the password’s label` and `That’s what the password is. Next, …`
+        let isCertain = isPassword && match.range(at: 3).length == 0
+            && text.substring(with: match.range(at: 4)).count(where: { $0 == "." }) != 1
+        func isSecret(_ words: some Collection<Word>) -> Bool {
+            words.contains { !$0.isTalk } && (isCertain || words.contains { $0.isRandom && (isPassword || $0.text.count >= 8) })
+        }
+
+        let rest = NSRange(location: match.range.upperBound, length: text.length - match.range.upperBound)
+        if !isPin, let quoted = quote.firstMatch(in: joined, options: .anchored, range: rest)?.range {
+            let words = word.matches(in: joined, range: quoted).compactMap { Word($0.range, in: text) }
+            return isSecret(words) ? quoted : nil
+        }
+        var words: [Word] = []
+        word.enumerateMatches(in: joined, range: rest) { found, _, stop in
+            guard let found, let next = Word(found.range, in: text) else { return stop.pointee = true }
+            if words.isEmpty, leadingUp.contains(next.letters) || SentenceEnd.isFiller(Substring(next.text)) { return }
+            words.append(next)
+            if next.endsPhrase || words.count == 12 { stop.pointee = true }
+        }
+        guard let first = words.first else { return nil }
+
+        let spelled = words.prefix { $0.characters > 0 }
+        let isAmount = words.dropFirst(spelled.count).first.map { units.contains($0.letters) } ?? false
+        if !isAmount, spelled.reduce(0, { $0 + $1.characters }) >= (isPassword ? 3 : 4) {
+            return NSUnionRange(first.range, spelled.last!.range)
+        }
+        let secret = isPhrase ? words.prefix { !joining.contains($0.letters) } : words.prefix(1)
+        guard !isPin, spelled.isEmpty, isSecret(secret) else { return nil }
+        // `Hunter 2`
+        let more = words.dropFirst(secret.count).prefix { $0.characters > 0 || $0.isRandom }
+        return NSUnionRange(first.range, (more.last ?? secret.last!).range)
+    }
+
+    private struct Word {
+        private static let opening = CharacterSet(charactersIn: "([{\"'“‘")
+        private static let closing = CharacterSet(charactersIn: ".,;:?)]}\"'”’…")
+
+        let text: String
+        let range: NSRange
+        /// What follows is about something else.
+        let endsPhrase: Bool
+
+        /// Nil for what isn't a word, or is hidden already.
+        init?(_ range: NSRange, in joined: NSString) {
+            let raw = joined.substring(with: range) as NSString
+            let start = raw.rangeOfCharacter(from: Self.opening.inverted).location
+            let end = raw.rangeOfCharacter(from: Self.closing.inverted, options: .backwards)
+            guard start != NSNotFound, end.location != NSNotFound, start < end.upperBound else { return nil }
+            text = raw.substring(with: NSRange(location: start, length: end.upperBound - start))
+            self.range = NSRange(location: range.location + start, length: end.upperBound - start)
+            endsPhrase = raw.substring(from: end.upperBound).contains { ".;:?…".contains($0) }
+            guard text.contains(where: { $0.isLetter || $0.isNumber }), !text.contains("REDACTED") else { return nil }
+        }
+
+        var letters: String { text.lowercased().filter(\.isLetter) }
+        /// How many are spelled out by `four`, `4`, `48-21` or `x`. None for an ordinary word.
+        var characters: Int {
+            if text.allSatisfy({ $0.isNumber || ",.:-".contains($0) }) { return text.count(where: \.isNumber) }
+            return numbers.contains(letters) || text.count == 1 && text != "I" && text != "a" ? 1 : 0
+        }
+        /// Not in `8`, `12px` or `H1`.
+        var isRandom: Bool {
+            SecretRedactor.looksRandom(text) && text.range(
+                of: #"^(?:\d{1,2}|\d+(?:[.,]\d+)?(?:px|pt|r?em|%|x|m?s|st|nd|rd|th|k|dp|[vd]?[hw]|cm|mm|min)|h[1-6])$"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) == nil
+        }
+        /// Says something about the password.
+        var isTalk: Bool {
+            if text.contains(where: \.isNumber), !isRandom { return true }
+            let plain = text.replacingOccurrences(of: #"(?:['’](?:s|t|re|ll|ve|d)|!+)$"#, with: "", options: .regularExpression)
+            let parts = plain.split { "-/.".contains($0) }
+            // `case-sensitive`, but not `hunter2-red` or `horse-battery-red`
+            let isCompound = parts.count == 2 && parts.allSatisfy { $0.allSatisfy(\.isLetter) }
+            return !parts.isEmpty && (isCompound ? parts.suffix(1) : parts).allSatisfy(describes)
+        }
+
+        private func describes(_ part: Substring) -> Bool {
+            let lowercased = part.lowercased()
+            if [joining, describing, units].contains(where: { $0.contains(lowercased) }) { return true }
+            // Not a name, like `Sterling`.
+            return part.count > 4 && part.allSatisfy(\.isLetter) && text.first?.isLowercase == true
+                && endings.contains { lowercased.hasSuffix($0) }
+        }
+    }
+
+    // MARK: Words
+
+    private static func list(_ words: String) -> Set<String> { Set(words.split(whereSeparator: \.isWhitespace).map(String.init)) }
+
+    private static let numbers = list("zero oh one two three four five six seven eight nine ten")
+    private static let units = list("""
+        character characters char chars digit digits letter letters word words symbol symbols number numbers px pixel pixels
+        point points pt percent time times line lines row rows column columns step steps second seconds minute minutes hour
+        hours day days week weeks month months year years
+        """)
+    /// Said before either.
+    private static let leadingUp = list("""
+        like just now still actually literally currently always sometimes often basically simply probably maybe set to called
+        """)
+    private static let joining = list("""
+        to a an the this that these those it its i my your our their his her we you they and or but nor so if when while where
+        which who what why how because then than as at by for from in into of off on onto out over under up down with within
+        without above across after against around before behind below beneath beside between beyond during inside near next
+        outside past through until not no never also only even too very quite rather really pretty super way more most less
+        least much many almost nearly about both all every some any each same such there here again already yet ever is was are
+        were be been being has have had do does did can could will would should must may might
+        """)
+    /// How people describe a field, apart from words that end like one of `endings`.
+    private static let describing = list("""
+        hidden shown show hide broken gone cut stuck written overwritten frozen chosen given taken wrong right correct incorrect invalid
+        valid empty blank missing visible invisible plain text plaintext clear required masked encrypted expired dots stars
+        asterisks bullets short long small big large tiny huge tall wide narrow thin thick bold italic light dark bright dim
+        faint crisp sharp gray grey red green blue black white orange yellow purple pink teal weak strong bad good great fine
+        ok okay okey weird odd strange ugly nice confusing optional mandatory old new outdated stale unknown unclear illegible
+        different similar identical equal consistent inconsistent redundant irrelevant persistent apparent transparent opaque
+        separate available unavailable present absent active inactive disabled enabled live readonly sensitive insensitive
+        secure insecure safe unsafe unique random normal temporary permanent public private exposed left center centre top
+        bottom middle high low higher lower bigger smaller larger longer shorter wider close far back forth first second third
+        last apart together everywhere anywhere nowhere somewhere vertical horizontal diagonal square round flat uneven offset
+        upside null nil undefined nan none true false default json base64 md5 sha1 sha256 sha512 utf8 bcrypt scrypt argon2
+        argon2id oauth2 fuzzy blurry jagged choppy laggy slow fast quick jumpy glitchy flaky buggy messy sloppy heavy easy hard
+        tricky important crucial necessary common simple complex fun easier harder better worse best worst supposed meant reset
+        sent kept lost found seen known read put hit lit split spread due ready done free full half double single
+        """)
+    private static let endings = ["ed", "ing", "ly", "able", "ible", "less", "ful", "ous", "ive"]
 }
 
 // MARK: - Stored models

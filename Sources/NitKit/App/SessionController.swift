@@ -101,8 +101,17 @@ public final class SessionController: ObservableObject {
     private(set) var captureEnd: Date?
     /// The session finalized last, for opening its review.
     private var finalizedSessionID: String?
-    /// The ended session that is on its way to the clipboard, or just got there. Whatever takes its place clears it.
-    private var copyingSessionID: String?
+    /// An ended session on its way to the clipboard by itself, or just there.
+    private struct AutoCopy: Equatable {
+        let sessionID: String
+        let copyGeneration: Int
+        /// The clipboard's when the user pressed Done. Another one means they have copied something since.
+        let changeCount: Int
+    }
+    /// Whatever takes its place clears it.
+    private var autoCopy: AutoCopy?
+    /// Sessions that couldn't be saved in full, and why.
+    private var saveFailures: [String: String] = [:]
     /// The user turned the microphone off, which holds for the whole session until they turn it on again.
     private(set) var userMutedInSession = false
     /// True while a session is starting or ending, so a second key press can't start or end it twice.
@@ -361,10 +370,8 @@ public final class SessionController: ObservableObject {
             userMutedInSession = false
             lastKeyframeAt = .distantPast
             tracker.start()
-            if !isQuickPin {
-                stopCopying()
-                hud.show(status)
-            }
+            stopCopying()
+            if !isQuickPin { hud.show(status) }
             errorMessage = nil
             applyWebBridge(settings)
             registerHotKeys(Set(HotKeyAction.allCases))
@@ -383,7 +390,9 @@ public final class SessionController: ObservableObject {
     /// Capture stops before this returns. A pin still being drawn is saved as it is.
     public func endSession() {
         guard let id = liveSessionID, let status = liveSession, captureEnd == nil else { return }
-        let copyGeneration = status.copiesOnEnd ? beginCopy() : nil
+        let copy = status.copiesOnEnd
+            ? AutoCopy(sessionID: id, copyGeneration: beginCopy(), changeCount: environment.pasteboard.changeCount) : nil
+        autoCopy = copy
         cutOffCapture()
         let drawing = overlay.isPresented ? captureTask : nil
         if drawing == nil { invalidatePinFlows() }
@@ -392,7 +401,7 @@ public final class SessionController: ObservableObject {
             await drawing?.value
             await finishSession()
             guard !isQuitting else { return }
-            if let copyGeneration { return await copyEnded(id, as: status, copyGeneration: copyGeneration) }
+            if let copy { return await finish(copy, as: status) }
             // Outside the finalization, which Quit waits for: this may ask about unsaved edits of another session.
             if finalizedSessionID == id { await reviewEnded(id) }
         }
@@ -404,38 +413,46 @@ public final class SessionController: ObservableObject {
     }
 
     /// Copies a session that just ended, once every word said in it is there. Anything less is never copied: the toast
-    /// says why, and offers Review.
-    private func copyEnded(_ id: String, as status: LiveSessionStatus, copyGeneration: Int) async {
+    /// says why, and offers Review. An empty walkthrough isn't worth what is on the clipboard now.
+    private func finish(_ copy: AutoCopy, as status: LiveSessionStatus) async {
+        let id = copy.sessionID
         let subject = status.isQuickPin ? "Pin" : "Walkthrough"
         let showToast = { [weak self] (state: CopyToastState) in
             self?.copyToast.show(state) { Task { await self?.reviewEnded(id) } }
         }
-        copyingSessionID = id
+        guard autoCopy == copy else { return }
         if let transcription = transcriptions[id] {
             showToast(.transcribing("Transcribing \(subject.lowercased())…"))
             await transcription.value
         }
-        guard copyingSessionID == id else { return }
+        guard autoCopy == copy else { return }
         do {
+            if let failure = saveFailures[id] { throw NitError.nothingToExport(failure) }
             let session = try await store.loadSession(id: id)
+            guard session.endedAt != nil else { throw NitError.nothingToExport("The session couldn’t be finished.") }
             if let explanation = session.transcriptionStatus.explanation {
                 throw NitError.nothingToExport(transcriptionNotices[id] ?? explanation)
             }
-            if status.isQuickPin, session.pins.isEmpty { throw NitError.nothingToExport(errorMessage ?? "No pin was saved.") }
-            let isCopied = try await writeBrief(of: id, copyGeneration: copyGeneration)
-            guard copyingSessionID == id else { return }
-            if isCopied { showToast(.copied) } else { stopCopying() }
+            if session.pins.isEmpty, status.isQuickPin || status.pinCount > 0 {
+                throw NitError.nothingToExport(errorMessage ?? "No pin was saved.")
+            }
+            guard session.hasExportableContent else { return stopCopying(id) }
+            let isCopied = try await writeBrief(of: id, copyGeneration: copy.copyGeneration, ifUnchangedSince: copy.changeCount)
+            guard autoCopy == copy else { return }
+            if isCopied { showToast(.copied) } else { stopCopying(id) }
         } catch {
-            guard copyingSessionID == id else { return }
+            guard autoCopy == copy else { return }
             report(error)
             showToast(.failed("\(subject) not copied", reason: error.localizedDescription))
         }
     }
 
+    /// Nothing of it reaches the clipboard from here on. A copy the user asked for since goes on.
     /// - Parameter id: Only if it is this session. Nil stops whichever it is.
     private func stopCopying(_ id: String? = nil) {
-        guard id == nil || id == copyingSessionID else { return }
-        copyingSessionID = nil
+        guard let copy = autoCopy, id == nil || id == copy.sessionID else { return }
+        if copy.copyGeneration == copyGeneration { copyGeneration += 1 }
+        autoCopy = nil
         copyToast.hide()
     }
 
@@ -451,12 +468,14 @@ public final class SessionController: ObservableObject {
         // A pin still being captured is dropped; a finished one is waited for.
         invalidatePinFlows()
         async let hasVideo = finishVideo()
-        let clips = await voice.endSession()
+        let (clips, isMissingAudio) = await voice.endSession()
         await pinSaves?.value
         let isRecorded = await hasVideo
         let windows = narrationWindows
         stopCapturing()
         let events = tracker.sessionEvents().filter { $0.timestamp <= endedAt }
+        let audioNotice = isMissingAudio ? "Some of what you said couldn’t be saved. Check that your disk has space." : nil
+        transcriptionNotices[id] = audioNotice
         do {
             if isRecorded {
                 try await store.attachVideo(sessionID: id)
@@ -465,7 +484,7 @@ public final class SessionController: ObservableObject {
             }
             try await store.updateSession(id) {
                 $0.recentEvents = events
-                $0.transcriptionStatus = clips.isEmpty ? .none : .pending
+                $0.transcriptionStatus = !clips.isEmpty ? .pending : isMissingAudio ? .failed : .none
             }
             let session = try await store.finalizeSession(id: id, endedAt: endedAt, markdown: Self.markdown)
             finalizedSessionID = id
@@ -473,13 +492,14 @@ public final class SessionController: ObservableObject {
                 discardAudio(of: id)
                 await store.release(id)
             } else {
-                startTranscribing(clips, of: session, windows: windows, provider: sessionProvider)
+                startTranscribing(clips, audioNotice: audioNotice, of: session, windows: windows, provider: sessionProvider)
             }
             await refreshRecentSessions()
         } catch {
+            saveFailures[id] = error.localizedDescription
             report(error)
             discardAudio(of: id)
-            if !clips.isEmpty { await giveUpTranscript(of: id) }
+            if !clips.isEmpty || isMissingAudio { await giveUpTranscript(of: id) }
             await store.release(id)
         }
     }
@@ -527,14 +547,16 @@ public final class SessionController: ObservableObject {
 
     // MARK: Transcription
 
+    /// - Parameter audioNotice: Set if `clips` isn't everything that was said.
     private func startTranscribing(
-        _ clips: [AudioClip], of session: QASession, windows: [PinItem.ID: NarrationWindow], provider: TranscriptionProvider
+        _ clips: [AudioClip], audioNotice: String?, of session: QASession, windows: [PinItem.ID: NarrationWindow],
+        provider: TranscriptionProvider
     ) {
         let id = session.id
         transcribingSessionIDs.insert(id)
         let task = Task { [previous = lastTranscription] in
             await previous?.value
-            await transcribe(clips, of: session, windows: windows, provider: provider)
+            await transcribe(clips, audioNotice: audioNotice, of: session, windows: windows, provider: provider)
             await store.release(id)
             transcriptions[id] = nil
             editedWhileTranscribing[id] = nil
@@ -551,10 +573,12 @@ public final class SessionController: ObservableObject {
 
     /// The recordings are gone before the bundle is written, however this ends.
     private func transcribe(
-        _ clips: [AudioClip], of session: QASession, windows: [PinItem.ID: NarrationWindow], provider: TranscriptionProvider
+        _ clips: [AudioClip], audioNotice: String?, of session: QASession, windows: [PinItem.ID: NarrationWindow],
+        provider: TranscriptionProvider
     ) async {
         do {
-            if let outcome = try? await hear(clips, sessionID: session.id, provider: provider) {
+            if var outcome = try? await hear(clips, sessionID: session.id, provider: provider) {
+                if let audioNotice { outcome.addLostAudio(audioNotice) }
                 transcriptionNotices[session.id] = outcome.notice
                 let transcript = SessionTranscript(
                     outcome.passages, startedAt: session.startedAt, windows: windows, status: outcome.status
@@ -567,7 +591,9 @@ public final class SessionController: ObservableObject {
             try await store.finalizeSession(id: session.id, markdown: Self.markdown)
             await refreshRecentSessions()
         } catch {
-            transcriptionNotices[session.id] = "What you said couldn’t be saved. \(error.localizedDescription)"
+            let failure = "What you said couldn’t be saved. \(error.localizedDescription)"
+            transcriptionNotices[session.id] = failure
+            saveFailures[session.id] = failure
             await giveUpTranscript(of: session.id)
         }
     }
@@ -1081,7 +1107,7 @@ public final class SessionController: ObservableObject {
 
     /// - Parameter reviewed: What the user saw when they asked. Nil copies the session as stored.
     private func writeBrief(
-        of id: String, reviewed: QASession? = nil, copyGeneration: Int
+        of id: String, reviewed: QASession? = nil, copyGeneration: Int, ifUnchangedSince changeCount: Int? = nil
     ) async throws -> Bool {
         try await requireTranscript(of: id)
         let stored = try await store.loadSession(id: id)
@@ -1091,7 +1117,7 @@ public final class SessionController: ObservableObject {
         }
         let directory = store.directory(for: id)
         let markdown = await Task.detached { [render = environment.renderBrief] in await render(session, directory) }.value
-        return try copyToClipboard(markdown, copyGeneration: copyGeneration)
+        return try copyToClipboard(markdown, copyGeneration: copyGeneration, ifUnchangedSince: changeCount)
     }
 
     private func writePin(
@@ -1122,8 +1148,12 @@ public final class SessionController: ObservableObject {
     }
 
     /// Returns false, leaving the clipboard alone, when a newer copy was requested meanwhile.
-    private func copyToClipboard(_ text: String, copyGeneration: Int) throws -> Bool {
+    /// - Parameter changeCount: Only onto what was on the clipboard then. Throws if another app put something there since.
+    private func copyToClipboard(_ text: String, copyGeneration: Int, ifUnchangedSince changeCount: Int? = nil) throws -> Bool {
         guard copyGeneration == self.copyGeneration else { return false }
+        if let changeCount, changeCount != environment.pasteboard.changeCount {
+            throw NitError.nothingToExport("You copied something else while transcribing.")
+        }
         environment.pasteboard.clearContents()
         guard environment.pasteboard.setString(text, forType: .string) else {
             throw NitError.storageFailed("the clipboard didn't accept the copy.")
