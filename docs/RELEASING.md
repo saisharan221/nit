@@ -1,10 +1,10 @@
 # Releasing Renn
 
-A release is a signed, notarized DMG in the public repo [`saisharan221/renn-releases`](https://github.com/saisharan221/renn-releases/releases). The source lives in `saisharan221/renn`.
+A release is a signed, notarized DMG published directly on [`saisharan221/renn` Releases](https://github.com/saisharan221/renn/releases).
 
 This link always downloads the newest full release:
 
-**https://github.com/saisharan221/renn-releases/releases/latest/download/Renn.dmg**
+**https://github.com/saisharan221/renn/releases/latest/download/Renn.dmg**
 
 ## Ship a release
 
@@ -16,21 +16,15 @@ git tag v0.1.0 && git push origin v0.1.0
 
 Or go to [Actions → Release macOS DMG](https://github.com/saisharan221/renn/actions/workflows/release.yml) → **Run workflow** and enter the version without the `v`.
 
-GitHub runs the tests, then builds, signs, notarizes and publishes. If a test fails, nothing ships.
+GitHub runs the tests, then builds, signs, notarizes and publishes using GitHub's built-in `GITHUB_TOKEN` (no extra publishing token needed). If a test fails, nothing ships.
 
 - A version with a hyphen, such as `v0.2.0-beta.1`, is published as a prerelease. Prereleases and drafts never change the download link above.
-- A version can be published only once. To try again, delete the old release and its tag in `renn-releases`, or use the next number.
+- A version can be published only once. To try again, delete the old release and its tag in `saisharan221/renn`, or use the next number.
 - Every run also keeps its DMG for 14 days under **Artifacts** on the run's page.
 
-## Sai's setup (1 minute)
+## Sai's setup (15 seconds)
 
-This token lets the workflow publish to `renn-releases`, and nothing else.
-
-1. Open [New fine-grained token](https://github.com/settings/personal-access-tokens/new). Name it `renn-releases` and choose an expiry date. Publishing stops working on that date until you replace the token.
-2. **Repository access** → **Only select repositories** → `saisharan221/renn-releases`.
-3. **Permissions** → **Repository permissions** → **Contents** → **Read and write**. Generate the token and copy it.
-4. Open [New secret](https://github.com/saisharan221/renn/settings/secrets/actions/new) in `renn`. Name it `RELEASES_REPO_TOKEN`, paste the token and save.
-5. Invite your friend as a collaborator: on [`renn`](https://github.com/saisharan221/renn/settings/access) for Option A, or on both `renn` and [`renn-releases`](https://github.com/saisharan221/renn-releases/settings/access) for Option B.
+1. Invite your friend as a collaborator on [`saisharan221/renn`](https://github.com/saisharan221/renn/settings/access). That's it — no personal access token is needed.
 
 ## Friend's setup
 
@@ -102,12 +96,12 @@ export VERSION=0.1.0
 
 swift test &&
 DEVELOPER_ID="Developer ID Application: Your Name (TEAMID1234)" NOTARY_PROFILE=renn ./scripts/notarize-dmg.sh &&
-gh release create "v$VERSION" --repo saisharan221/renn-releases --title "Renn $VERSION" \
+gh release create "v$VERSION" --repo saisharan221/renn --title "Renn $VERSION" \
   --notes "Signed and notarized by Apple. Requires macOS 14 or later on Apple silicon." \
   "dist/Renn-$VERSION.dmg" dist/Renn.dmg dist/SHA256SUMS.txt
 ```
 
-Add `--prerelease` for a beta. Don't push a `v…` tag to `renn` as well: that starts the GitHub Actions release.
+Add `--prerelease` for a beta. Notice `gh release create` pushes tag `v$VERSION` to `renn`, which would also trigger the tag workflow unless you publish to a draft or use Option A.
 
 ## If something fails
 
@@ -121,11 +115,9 @@ Add `--prerelease` for a beta. Don't push a `v…` tag to `renn` as well: that s
   xcrun notarytool log <id> --keychain-profile renn
   ```
 
-- **Publishing fails with 401 or 403:** `RELEASES_REPO_TOKEN` has expired or lacks access. Create a new one.
-
 ## Switch to Sai's own Apple Developer account
 
-1. Follow Option A with Sai's account and replace all five `APPLE_*` secrets. `RELEASES_REPO_TOKEN` stays.
+1. Follow Option A with Sai's account and replace all five `APPLE_*` secrets.
 2. Do a dry run, then tag the next release.
 3. Tell users in the release notes: macOS ties permissions to the signing team, so after this one update they must allow Renn again under **System Settings → Privacy & Security** for **Screen Recording** and **Accessibility**. If Renn is already listed but doesn't work, remove it with **−** and add it again. Later updates keep the permissions.
 

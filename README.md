@@ -28,7 +28,7 @@ git clone https://github.com/saisharan221/renn.git && cd renn && ./scripts/insta
 Builds locally, installs to `/Applications/Renn.app`, and opens in your menu bar.<br>
 Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xcode-select --install`).
 
-<sub>Signed <code>.dmg</code> downloads will live on <a href="https://github.com/saisharan221/renn-releases/releases">Releases</a> once Apple Developer notarization is set up (<a href="docs/RELEASING.md">how releases work</a>).</sub>
+<sub>Signed <code>.dmg</code> downloads will live on <a href="https://github.com/saisharan221/renn/releases">Releases</a> once Apple Developer notarization is set up (<a href="docs/RELEASING.md">how releases work</a>).</sub>
 
 <br>
 

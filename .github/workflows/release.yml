@@ -18,12 +18,12 @@ on:
         type: boolean
         default: false
       dry_run:
-        description: Build, sign, and notarize without publishing to saisharan221/renn-releases
+        description: Build, sign, and notarize without publishing a GitHub Release
         type: boolean
         default: false
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -68,10 +68,8 @@ jobs:
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
         run: |
           REQUIRED=(APPLE_CERT_P12_BASE64 APPLE_CERT_PASSWORD APPLE_API_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID)
-          if [[ "$DRY_RUN" != "true" ]]; then REQUIRED+=(RELEASES_REPO_TOKEN); fi
           MISSING=""
           for name in "${REQUIRED[@]}"; do
               if [[ -z "${!name}" ]]; then MISSING+=" $name"; fi
@@ -167,10 +165,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish to saisharan221/renn-releases
+      - name: Publish GitHub Release
         if: env.DRY_RUN != 'true'
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           DRAFT: ${{ inputs.draft }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
@@ -187,7 +185,7 @@ jobs:
               echo '```'
           } > "$NOTES"
 
-          RELEASE=(gh release create "v$VERSION" --repo saisharan221/renn-releases --title "Renn $VERSION" --notes-file "$NOTES")
+          RELEASE=(gh release create "v$VERSION" --repo "${{ github.repository }}" --title "Renn $VERSION" --notes-file "$NOTES")
           if [[ "$DRAFT" == "true" ]]; then RELEASE+=(--draft); fi
           # A pushed tag can't tick the box, and a beta must never take over the permanent download link.
           if [[ "$PRERELEASE" == "true" || "$VERSION" == *-* ]]; then RELEASE+=(--prerelease); fi
