@@ -403,13 +403,22 @@ private enum SpokenSecret {
             return isSecret(words) ? quoted : nil
         }
         var words: [Word] = []
+        // `Now!` is the secret only if nothing after it is.
+        var exclaimed: Word?
         word.enumerateMatches(in: joined, range: rest) { found, _, stop in
-            guard let found, let next = Word(found.range, in: text) else { return stop.pointee = true }
-            if words.isEmpty, next.leadsUp { return }
+            guard let found, let next = Word(found.range, in: text) else {
+                if let found, text.substring(with: found.range).contains("REDACTED") { exclaimed = nil }
+                return stop.pointee = true
+            }
+            if words.isEmpty, next.leadsUp {
+                if next.text.contains("!") { exclaimed = next }
+                return
+            }
             words.append(next)
             if next.endsPhrase || words.count == 12 { stop.pointee = true }
         }
-        guard let first = words.first else { return nil }
+        let fallback = exclaimed.flatMap { !isPin && isSecret([$0]) ? $0.range : nil }
+        guard let first = words.first else { return fallback }
 
         let spelled = words.prefix { $0.characters > 0 }
         let isAmount = words.dropFirst(spelled.count).first.map { units.contains($0.plain) } ?? false
@@ -417,7 +426,7 @@ private enum SpokenSecret {
             return NSUnionRange(first.range, spelled.last!.range)
         }
         let secret = isPhrase ? words.prefix { !joining.contains($0.plain) } : words.prefix(1)
-        guard !isPin, spelled.isEmpty || first.text.contains("!"), isSecret(secret) else { return nil }
+        guard !isPin, spelled.isEmpty || first.text.contains("!"), isSecret(secret) else { return fallback }
         // `Hunter 2`
         let more = words.dropFirst(secret.count).prefix { $0.characters > 0 || $0.isRandom }
         return NSUnionRange(first.range, (more.last ?? secret.last!).range)
@@ -446,9 +455,10 @@ private enum SpokenSecret {
 
         /// Without the dashes and `!` of a transcript. The rest stays, so `One12345!` is never taken for `one`.
         var plain: String { text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "!-–—")) }
-        /// `um` or `now`, with the secret still to come. `Now!` may be the secret.
+        /// `um` or `now`, with the secret still to come.
         var leadsUp: Bool {
-            guard !text.contains("!"), plain.allSatisfy({ $0.isLetter || $0 == "-" }) else { return false }
+            let plain = plain
+            guard plain.allSatisfy({ $0.isLetter || $0 == "-" }) else { return false }
             return leadingUp.contains(plain) || SentenceEnd.isFiller(Substring(plain))
         }
         /// How many are spelled out by `four`, `4`, `48-21` or `x`. None for an ordinary word.

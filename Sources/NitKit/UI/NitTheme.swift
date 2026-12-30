@@ -518,7 +518,7 @@ private struct Stretched<Surface: View>: View {
     }
 
     private func image(side: CGFloat) -> CGImage? {
-        let key = look + [colorScheme, displayScale]
+        let key = look + [AnyHashable(colorScheme), AnyHashable(displayScale)]
         if let image = SurfaceImages.drawn[key] { return image }
         let renderer = ImageRenderer(
             content: surface.frame(width: side, height: side).padding(bleed).environment(\.colorScheme, colorScheme)
