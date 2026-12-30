@@ -6,8 +6,6 @@ import SwiftUI
 /// stays frontmost while you browse and pin.
 @MainActor
 public final class FloatingHUDController {
-    private static let gapAboveDock: CGFloat = 14
-
     private let onPinIssue: () -> Void
     private let onEndSession: () -> Void
     private let onToggleVoice: () -> Void
@@ -51,29 +49,15 @@ public final class FloatingHUDController {
         model.status = status
         guard panel == nil else { return }
 
-        let panel = HUDPanel()
-        let host = FirstMouseHostingView(rootView: HUDView(
+        let panel = HUDPanel(label: "Renn session")
+        self.panel = panel
+        panel.showAboveDock(FirstMouseHostingView(rootView: HUDView(
             model: model,
             onPinIssue: onPinIssue,
             onEndSession: onEndSession,
             onToggleVoice: onToggleVoice,
-            onResize: { [weak self] in self?.resize(to: $0) }
-        ))
-        panel.contentView = host
-        self.panel = panel
-
-        let size = host.fittingSize
-        let area = NSScreen.underPointer?.visibleFrame ?? .zero
-        panel.setFrame(
-            NSRect(
-                x: (area.midX - size.width / 2).rounded(),
-                y: (area.minY + Self.gapAboveDock).rounded(),
-                width: size.width,
-                height: size.height
-            ),
-            display: true
-        )
-        panel.orderFrontRegardless()
+            onResize: { [weak panel] in panel?.resize(to: $0) }
+        )))
     }
 
     public func updatePinCount(_ count: Int) {
@@ -98,16 +82,6 @@ public final class FloatingHUDController {
         panel?.contentView = nil
         panel = nil
     }
-
-    private func resize(to size: CGSize) {
-        guard let panel, size.width > 0, panel.frame.size != size else { return }
-        var frame = panel.frame
-        // Keep horizontally centered and bottom-anchored so notices floating above never shift the pill.
-        frame.origin.x = (frame.midX - size.width / 2).rounded()
-        frame.size = size
-        panel.setFrame(frame, display: true)
-        panel.invalidateShadow()
-    }
 }
 
 extension NSScreen {
@@ -117,11 +91,14 @@ extension NSScreen {
     }
 }
 
-private final class HUDPanel: NSPanel {
+/// Floats over every app without ever taking focus from it.
+final class HUDPanel: NSPanel {
+    private static let gapAboveDock: CGFloat = 14
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    init() {
+    init(label: String) {
         super.init(
             contentRect: .zero,
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
@@ -137,7 +114,52 @@ private final class HUDPanel: NSPanel {
         hasShadow = true
         isReleasedWhenClosed = false
         appearance = NSAppearance(named: .darkAqua)
-        setAccessibilityLabel("Renn session")
+        setAccessibilityLabel(label)
+    }
+
+    /// Bottom-center on the screen under the pointer.
+    func showAboveDock(_ host: NSView) {
+        contentView = host
+        let size = host.fittingSize
+        let area = NSScreen.underPointer?.visibleFrame ?? .zero
+        setFrame(
+            NSRect(
+                x: (area.midX - size.width / 2).rounded(),
+                y: (area.minY + Self.gapAboveDock).rounded(),
+                width: size.width,
+                height: size.height
+            ),
+            display: true
+        )
+        orderFrontRegardless()
+    }
+
+    /// Keeps it horizontally centered and bottom-anchored, so notices floating above never shift the pill.
+    func resize(to size: CGSize) {
+        guard size.width > 0, frame.size != size else { return }
+        var frame = frame
+        frame.origin.x = (frame.midX - size.width / 2).rounded()
+        frame.size = size
+        setFrame(frame, display: true)
+        invalidateShadow()
+    }
+}
+
+/// The dark glass of the session pill, for content at least twice as high as its corner radius.
+struct GlassPill: ViewModifier {
+    private static let radius: CGFloat = 17
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Self.radius, style: .circular)
+        content
+            .background {
+                GlassBackground(material: .hudWindow, cornerRadius: Self.radius)
+                shape.fill(NitTheme.obsidian.opacity(0.84))
+                shape.fill(NitTheme.darkSheen)
+            }
+            .overlay {
+                shape.strokeBorder(NitTheme.darkHairline, lineWidth: 1)
+            }
     }
 }
 
@@ -235,20 +257,13 @@ private struct HUDView: View {
                         .frame(height: 24)
                 }
                 .buttonStyle(TactileButtonStyle(.ghost, cornerRadius: 12, fontSize: 11.5, onDarkSurface: true))
-                .help("End the session and review (\(model.shortcuts.endSession.displayString))")
+                .help("End the session and \(model.status.copiesOnEnd ? "copy it" : "review") (\(model.shortcuts.endSession.displayString))")
             }
         }
         .padding(.leading, 12)
         .padding(.trailing, 5)
         .frame(height: 34)
-        .background {
-            GlassBackground(material: .hudWindow, cornerRadius: 17)
-            Capsule().fill(NitTheme.obsidian.opacity(0.84))
-            Capsule().fill(NitTheme.darkSheen)
-        }
-        .overlay {
-            Capsule(style: .circular).strokeBorder(NitTheme.darkHairline, lineWidth: 1)
-        }
+        .modifier(GlassPill())
     }
 
     private var divider: some View {

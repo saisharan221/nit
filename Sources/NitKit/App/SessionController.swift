@@ -69,6 +69,7 @@ public final class SessionController: ObservableObject {
     let voice = SessionAudioRecorder()
     private let overlay: PinOverlayController<SessionAudioRecorder>
     let review = SessionReviewWindowController()
+    let copyToast = CopyToastController()
     let agents: AgentConnections
     private let settingsWindow = SettingsWindowController()
     private let onboardingWindow = OnboardingWindowController()
@@ -100,6 +101,8 @@ public final class SessionController: ObservableObject {
     private(set) var captureEnd: Date?
     /// The session finalized last, for opening its review.
     private var finalizedSessionID: String?
+    /// The ended session that is on its way to the clipboard, or just got there. Whatever takes its place clears it.
+    private var copyingSessionID: String?
     /// The user turned the microphone off, which holds for the whole session until they turn it on again.
     private(set) var userMutedInSession = false
     /// True while a session is starting or ending, so a second key press can't start or end it twice.
@@ -243,6 +246,7 @@ public final class SessionController: ObservableObject {
         cutOffCapture()
         invalidatePinFlows()
         overlay.cancel()
+        stopCopying()
         await finishSession()
         guard await review.finishEditing() else {
             isQuitting = false
@@ -326,12 +330,12 @@ public final class SessionController: ObservableObject {
     }
 
     public func startSession() {
-        Task { await beginSession(capturingWarmup: true) }
+        Task { await beginSession() }
     }
 
     /// Returns whether a session is live afterwards.
     @discardableResult
-    private func beginSession(capturingWarmup: Bool) async -> Bool {
+    private func beginSession(asQuickPin isQuickPin: Bool = false) async -> Bool {
         guard liveSession == nil else { return true }
         guard !isTransitioning, !isQuitting, ensureScreenRecording() else { return false }
         isTransitioning = true
@@ -343,7 +347,9 @@ public final class SessionController: ObservableObject {
                 try await store.deleteSession(id: session.id)
                 return false
             }
-            let status = LiveSessionStatus(startedAt: session.startedAt)
+            var status = LiveSessionStatus(startedAt: session.startedAt)
+            status.isQuickPin = isQuickPin
+            status.copiesOnEnd = isQuickPin || settings.autoCopyWalkthroughOnEnd
             liveSessionID = session.id
             sessionProvider = settings.transcriptionProvider
             writingConsents[session.id] = WritingConsent(
@@ -355,7 +361,10 @@ public final class SessionController: ObservableObject {
             userMutedInSession = false
             lastKeyframeAt = .distantPast
             tracker.start()
-            hud.show(status)
+            if !isQuickPin {
+                stopCopying()
+                hud.show(status)
+            }
             errorMessage = nil
             applyWebBridge(settings)
             registerHotKeys(Set(HotKeyAction.allCases))
@@ -363,7 +372,7 @@ public final class SessionController: ObservableObject {
             if settings.autoNarrateOnStart { startNarration() }
             if settings.recordSessionVideo { startVideo(sessionID: session.id, startedAt: session.startedAt) }
             // The first capture is several times slower than the rest, so get it over with before the first pin.
-            if capturingWarmup { captureKeyframe(appName: NSWorkspace.shared.frontmostApplication?.localizedName) }
+            if !isQuickPin { captureKeyframe(appName: NSWorkspace.shared.frontmostApplication?.localizedName) }
             return true
         } catch {
             report(error)
@@ -373,7 +382,8 @@ public final class SessionController: ObservableObject {
 
     /// Capture stops before this returns. A pin still being drawn is saved as it is.
     public func endSession() {
-        guard let id = liveSessionID, captureEnd == nil else { return }
+        guard let id = liveSessionID, let status = liveSession, captureEnd == nil else { return }
+        let copyGeneration = status.copiesOnEnd ? beginCopy() : nil
         cutOffCapture()
         let drawing = overlay.isPresented ? captureTask : nil
         if drawing == nil { invalidatePinFlows() }
@@ -381,11 +391,52 @@ public final class SessionController: ObservableObject {
         Task {
             await drawing?.value
             await finishSession()
+            guard !isQuitting else { return }
+            if let copyGeneration { return await copyEnded(id, as: status, copyGeneration: copyGeneration) }
             // Outside the finalization, which Quit waits for: this may ask about unsaved edits of another session.
-            guard finalizedSessionID == id, !isQuitting else { return }
-            do { try await showReview(of: id) } catch { return report(error) }
-            polishReview(of: id)
+            if finalizedSessionID == id { await reviewEnded(id) }
         }
+    }
+
+    private func reviewEnded(_ id: String) async {
+        do { try await showReview(of: id) } catch { return report(error) }
+        polishReview(of: id)
+    }
+
+    /// Copies a session that just ended, once every word said in it is there. Anything less is never copied: the toast
+    /// says why, and offers Review.
+    private func copyEnded(_ id: String, as status: LiveSessionStatus, copyGeneration: Int) async {
+        let subject = status.isQuickPin ? "Pin" : "Walkthrough"
+        let showToast = { [weak self] (state: CopyToastState) in
+            self?.copyToast.show(state) { Task { await self?.reviewEnded(id) } }
+        }
+        copyingSessionID = id
+        if let transcription = transcriptions[id] {
+            showToast(.transcribing("Transcribing \(subject.lowercased())…"))
+            await transcription.value
+        }
+        guard copyingSessionID == id else { return }
+        do {
+            let session = try await store.loadSession(id: id)
+            if let explanation = session.transcriptionStatus.explanation {
+                throw NitError.nothingToExport(transcriptionNotices[id] ?? explanation)
+            }
+            if status.isQuickPin, session.pins.isEmpty { throw NitError.nothingToExport(errorMessage ?? "No pin was saved.") }
+            let isCopied = try await writeBrief(of: id, copyGeneration: copyGeneration)
+            guard copyingSessionID == id else { return }
+            if isCopied { showToast(.copied) } else { stopCopying() }
+        } catch {
+            guard copyingSessionID == id else { return }
+            report(error)
+            showToast(.failed("\(subject) not copied", reason: error.localizedDescription))
+        }
+    }
+
+    /// - Parameter id: Only if it is this session. Nil stops whichever it is.
+    private func stopCopying(_ id: String? = nil) {
+        guard id == nil || id == copyingSessionID else { return }
+        copyingSessionID = nil
+        copyToast.hide()
     }
 
     /// Joins a finalization already under way instead of returning before it is saved.
@@ -659,7 +710,7 @@ public final class SessionController: ObservableObject {
     // MARK: Pinning
 
     /// Freezes the screen to draw on; pressed again, it is Done. When idle this is a Quick Pin: it starts a session
-    /// first, and a cancelled or failed one discards that session.
+    /// first, which Done ends and copies, and a cancelled or failed one discards.
     public func pinIssue() {
         pinIssue(fromHUD: false)
     }
@@ -674,7 +725,7 @@ public final class SessionController: ObservableObject {
         captureTask = Task {
             defer { captureTask = nil }
             let isQuickPin = liveSession == nil
-            guard await beginSession(capturingWarmup: false), let id = liveSessionID else { return }
+            guard await beginSession(asQuickPin: isQuickPin), let id = liveSessionID else { return }
             // The first ever narration asks for the microphone, which the frozen screen would cover.
             if MicrophoneAccess.promptPending() { await narrationStart?.value }
             let generation = sessionGeneration
@@ -684,8 +735,9 @@ public final class SessionController: ObservableObject {
             } catch {
                 report(error)
             }
+            guard isQuickPin, generation == sessionGeneration else { return }
             // Cancelled or failed, the session started just for this pin has nothing in it.
-            if isQuickPin, !isDone, generation == sessionGeneration { await discardSession(id) }
+            if isDone { endSession() } else { await discardSession(id) }
         }
     }
 
@@ -789,6 +841,7 @@ public final class SessionController: ObservableObject {
                 on: screen,
                 listensImmediately: listensWhilePinning,
                 resumesNarration: settingsStore.load().autoNarrateOnStart,
+                copiesWhenDone: liveSession?.isQuickPin == true,
                 onMute: { [weak self] in self?.userMutedInSession = $0 },
                 onSubmit: { continuation.resume(returning: $0) },
                 onCancel: { continuation.resume(returning: nil) }
@@ -865,6 +918,8 @@ public final class SessionController: ObservableObject {
     /// Reuses the window if it already shows `id`, so its unsaved edits stay; otherwise swaps it once the edits of the
     /// session it shows are saved. If they can't be, the user may keep that one open instead.
     private func showReview(of id: String) async throws {
+        // Review has its own Copy, and edits the user may want in it.
+        stopCopying(id)
         if review.reveal(sessionID: id) { return }
         let trackers = await configuredTrackers()
         guard await review.finishEditing() else { return }
@@ -1080,6 +1135,7 @@ public final class SessionController: ObservableObject {
         deletingSessionIDs.insert(id)
         if let model = review.model, model.session.id == id { model.cancelPolishing() }
         issueWork.cancel { $0.sessionID == id }
+        stopCopying(id)
         cancelTranscription(of: id)
         attempt {
             defer { self.deletingSessionIDs.remove(id) }

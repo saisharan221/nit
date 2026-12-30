@@ -319,6 +319,10 @@ public struct SettingsView: View {
             WebPageSettings()
             PermissionSettings(permissions: permissions)
             Disclosure(title: "Advanced") {
+                SettingsGroup(title: "Sessions") {
+                    ToggleRow("Auto-copy walkthrough when session ends", $settings.autoCopyWalkthroughOnEnd)
+                        .help("From the next session on. Review stays closed until you open it.")
+                }
                 VoiceSettings(settings: $settings, model: voiceModel, polishAvailability: polishAvailability, actions: actions)
                 WebBridgeSettings(settings: $settings)
                 StorageSettings(settings: $settings, actions: actions)

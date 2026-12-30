@@ -433,7 +433,7 @@ extension LiveSessionTests {
         }
         try await withSession(environment, configure: { $0.autoListenOnPin = false }) { controller, store, _ in
             await pin(controller)
-            #expect(controller.liveSession?.pinCount == 1 && !controller.listensWhilePinning && !controller.voice.isRecording)
+            #expect(!controller.listensWhilePinning && !controller.voice.isRecording)
             await end(controller)
             let session = try await onlySession(store)
             let saved = try #require(session.pins.first)

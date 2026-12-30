@@ -54,6 +54,8 @@ Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xc
 2. **Sketch & point** · `⌘⇧P` · Screen freezes instantly without stopping your voice. Box an element (`1`), circle it (`2`), draw an arrow (`3`), or drop a Post-it note (`4`), hit `Return` (or `Space`), and drop right back into your app.
 3. **Hand it off** · `⌘⇧E` · Review opens at once and your words are transcribed in one pass. Check your unified timeline — playable video, editable transcript, and anchored sketches — then let your AI pull it via MCP, copy the brief, or ship structured tickets straight to Linear or GitHub Issues.
 
+> **Just one thing?** Click **Quick Pin** in the menubar, draw, and hit `Return`. It goes straight to your clipboard, words included, so you can paste it into your agent. **Settings → Capture → Advanced** can end whole sessions that way too.
+
 > **Can't talk?** Press `4` and click to drop a typed note, or `N` to add one to what you just drew. No microphone needed.
 
 > You don't even have to sketch or pin anything — talking through a session produces a complete, timestamped walkthrough your AI can act on.

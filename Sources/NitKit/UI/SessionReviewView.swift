@@ -1188,6 +1188,8 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
     private var finishing: Task<Bool, Never>?
     /// Told why saving failed, returns whether to give up the edits. Nil asks in the window.
     var confirmDiscard: ((String) async -> Bool)?
+    /// Puts the window on screen. Tests keep it off.
+    var present: (NSWindow) -> Void = { $0.bringToFront() }
 
     public override init() {
         super.init()
@@ -1196,7 +1198,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
     /// Brings the window forward if it already shows `sessionID`, keeping its unsaved edits. Returns whether it did.
     public func reveal(sessionID: String) -> Bool {
         guard let window, model?.session.id == sessionID else { return false }
-        window.bringToFront()
+        present(window)
         return true
     }
 
@@ -1258,7 +1260,7 @@ public final class SessionReviewWindowController: NSObject, NSWindowDelegate {
         let host = NSHostingView(rootView: SessionReviewView(model: model, pinShortcut: pinShortcut).id(session.id))
         host.sizingOptions = []
         window.contentView = host
-        window.bringToFront()
+        present(window)
     }
 
     /// Closes without saving.

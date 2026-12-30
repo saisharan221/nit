@@ -1046,6 +1046,8 @@ public struct NitSettings: Codable, Equatable, Sendable {
     public var autoNarrateOnStart = true
     /// Record the screen, without sound, for the whole session.
     public var recordSessionVideo = true
+    /// Ending a session copies its walkthrough instead of opening Review. A Quick Pin is always copied.
+    public var autoCopyWalkthroughOnEnd = false
     /// Rewrite dictated highlights with `writingProvider` once a session ends.
     public var structureTicketsOnDevice = true
     /// What turns narration into words when a session ends.
@@ -1095,6 +1097,8 @@ public struct NitSettings: Codable, Equatable, Sendable {
             ?? defaults.autoNarrateOnStart
         recordSessionVideo = try values.decodeIfPresent(Bool.self, forKey: .recordSessionVideo)
             ?? defaults.recordSessionVideo
+        autoCopyWalkthroughOnEnd = try values.decodeIfPresent(Bool.self, forKey: .autoCopyWalkthroughOnEnd)
+            ?? defaults.autoCopyWalkthroughOnEnd
         structureTicketsOnDevice = try values.decodeIfPresent(Bool.self, forKey: .structureTicketsOnDevice)
             ?? defaults.structureTicketsOnDevice
         transcriptionProvider = try values.decodeIfPresent(TranscriptionProvider.self, forKey: .transcriptionProvider)

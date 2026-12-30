@@ -33,6 +33,7 @@ public final class PinOverlayController<Voice: VoiceRecording> {
     /// - Parameters:
     ///   - listensImmediately: Starts dictation now, unless something is recording or the microphone was refused.
     ///   - resumesNarration: Turning the microphone on here starts narration, which carries on after this overlay.
+    ///   - copiesWhenDone: Done puts the pin on the clipboard, and says so.
     ///   - onMute: The user turned the microphone off (true) or on here.
     ///   - onSubmit: Receives what was drawn and typed; the host knows what was said.
     public func present(
@@ -40,12 +41,13 @@ public final class PinOverlayController<Voice: VoiceRecording> {
         on screen: NSScreen,
         listensImmediately: Bool = false,
         resumesNarration: Bool = false,
+        copiesWhenDone: Bool = false,
         onMute: @escaping (Bool) -> Void = { _ in },
         onSubmit: @escaping (PinDraft) -> Void,
         onCancel: @escaping () -> Void = {}
     ) {
         let panel = prepare(
-            image: image, on: screen, resumesNarration: resumesNarration,
+            image: image, on: screen, resumesNarration: resumesNarration, copiesWhenDone: copiesWhenDone,
             onMute: onMute, onSubmit: onSubmit, onCancel: onCancel
         )
         panel.makeKeyAndOrderFront(nil)
@@ -58,6 +60,7 @@ public final class PinOverlayController<Voice: VoiceRecording> {
         image: CGImage,
         on screen: NSScreen,
         resumesNarration: Bool = false,
+        copiesWhenDone: Bool = false,
         onMute: @escaping (Bool) -> Void = { _ in },
         onSubmit: @escaping (PinDraft) -> Void,
         onCancel: @escaping () -> Void = {}
@@ -91,6 +94,7 @@ public final class PinOverlayController<Voice: VoiceRecording> {
             noteView: noteView,
             voice: voice,
             listening: listening,
+            copiesWhenDone: copiesWhenDone,
             onDone: { [weak self] in self?.submit() }
         ))
         // A notched display would otherwise inset the frozen image and shift it against the real screen.
@@ -373,6 +377,7 @@ private struct PinOverlayView<Voice: VoiceRecording>: View {
     let noteView: NoteTextView
     let voice: Voice
     let listening: OverlayVoiceSession<Voice>
+    let copiesWhenDone: Bool
     let onDone: () -> Void
 
     @State private var dockFrame: CGRect?
@@ -382,8 +387,11 @@ private struct PinOverlayView<Voice: VoiceRecording>: View {
             FrozenImage(frame: frame)
             DrawingLayer(canvas: canvas, note: canvas.noteState, dockFrame: dockFrame)
             MarksLayer(canvas: canvas)
-            DockLayer(canvas: canvas, voice: voice, listening: listening, onDone: onDone, dockFrame: $dockFrame)
-            NoteCardLayer(canvas: canvas, note: canvas.noteState, textView: noteView)
+            DockLayer(
+                canvas: canvas, voice: voice, listening: listening, copiesWhenDone: copiesWhenDone, onDone: onDone,
+                dockFrame: $dockFrame
+            )
+            NoteCardLayer(canvas: canvas, note: canvas.noteState, textView: noteView, copiesWhenDone: copiesWhenDone)
         }
         .frame(width: canvas.bounds.width, height: canvas.bounds.height, alignment: .topLeading)
         .ignoresSafeArea()
@@ -424,13 +432,14 @@ private struct DockLayer<Voice: VoiceRecording>: View {
     @ObservedObject var canvas: AnnotationCanvas
     let voice: Voice
     let listening: OverlayVoiceSession<Voice>
+    let copiesWhenDone: Bool
     let onDone: () -> Void
     @Binding var dockFrame: CGRect?
 
     var body: some View {
         VStack(spacing: 10) {
             if canvas.visibleMarks.isEmpty { DrawingHint(note: canvas.noteState) }
-            AnnotationDock(canvas: canvas, voice: voice, listening: listening, onDone: onDone)
+            AnnotationDock(canvas: canvas, voice: voice, listening: listening, copiesWhenDone: copiesWhenDone, onDone: onDone)
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { dockFrame = $0 }
         }
         // Out of the way while the pen passes under it.
@@ -461,10 +470,11 @@ private struct NoteCardLayer: View {
     @ObservedObject var canvas: AnnotationCanvas
     @ObservedObject var note: NoteCardState
     let textView: NoteTextView
+    let copiesWhenDone: Bool
 
     var body: some View {
         if let frame = canvas.noteCardFrame {
-            NoteCard(note: note, textView: textView)
+            NoteCard(note: note, textView: textView, copiesWhenDone: copiesWhenDone)
                 .frame(width: frame.width, height: frame.height)
                 .opacity(canvas.draft == nil ? 1 : 0.35)
                 .allowsHitTesting(canvas.draft == nil)
@@ -478,6 +488,7 @@ private struct AnnotationDock<Voice: VoiceRecording>: View {
     @ObservedObject var canvas: AnnotationCanvas
     @ObservedObject var voice: Voice
     @ObservedObject var listening: OverlayVoiceSession<Voice>
+    let copiesWhenDone: Bool
     let onDone: () -> Void
 
     var body: some View {
@@ -493,10 +504,10 @@ private struct AnnotationDock<Voice: VoiceRecording>: View {
             divider
             microphone
             Button(action: onDone) {
-                DockDoneLabel()
+                DockDoneLabel(title: copiesWhenDone ? "Copy" : "Done")
             }
             .buttonStyle(TactileButtonStyle(.strong, cornerRadius: 14, fontSize: 12, onDarkSurface: true))
-            .help("Save and go back (Return or Space)")
+            .help(copiesWhenDone ? "Copy for your AI agent (Return or Space)" : "Save and go back (Return or Space)")
         }
         .modifier(DockChrome())
     }
@@ -566,9 +577,11 @@ struct DockItem: View {
 }
 
 struct DockDoneLabel: View {
+    var title = "Done"
+
     var body: some View {
         HStack(spacing: 6) {
-            Text("Done")
+            Text(title)
             ShortcutBadge("↵", fontSize: 11, opacity: 0.6)
         }
         .padding(.horizontal, 13)
@@ -738,6 +751,7 @@ private struct NoteCard: View {
 
     @ObservedObject var note: NoteCardState
     let textView: NoteTextView
+    let copiesWhenDone: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -751,7 +765,7 @@ private struct NoteCard: View {
                             .allowsHitTesting(false)
                     }
                 }
-            Text(note.isEditing ? "↵ Done   ⇧↵ New line" : "N to edit")
+            Text(note.isEditing ? "↵ \(copiesWhenDone ? "Copy" : "Done")   ⇧↵ New line" : "N to edit")
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.5))
                 .frame(height: NoteCardLayout.footerHeight)

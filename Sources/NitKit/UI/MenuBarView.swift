@@ -5,6 +5,10 @@ import SwiftUI
 public struct LiveSessionStatus: Equatable, Sendable {
     public var startedAt: Date
     public var pinCount: Int
+    /// Started just for one pin, and over with it.
+    var isQuickPin = false
+    /// Ends on the clipboard instead of in Review.
+    var copiesOnEnd = false
 
     public init(startedAt: Date, pinCount: Int = 0) {
         self.startedAt = startedAt
@@ -167,7 +171,10 @@ public struct MenuBarView: View {
             ActionPair {
                 ActionButton("Add Pin", icon: .symbol("viewfinder"), shortcut: shortcuts.pinIssue.displayString, isPrimary: true, action: onPinIssue)
             } secondary: {
-                ActionButton("End & Review", shortcut: shortcuts.endSession.displayString, action: onEndSession)
+                ActionButton(
+                    liveSession?.copiesOnEnd == true ? "End & Copy" : "End & Review",
+                    shortcut: shortcuts.endSession.displayString, action: onEndSession
+                )
             }
         }
     }
