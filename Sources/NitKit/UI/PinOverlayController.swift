@@ -400,15 +400,17 @@ private struct PinOverlayView<Voice: VoiceRecording>: View {
 }
 
 /// The scrim and everything drawn. Observes no typing, which would redraw all of it on every key.
-private struct MarksLayer: View {
+struct MarksLayer: View {
     @ObservedObject var canvas: AnnotationCanvas
+    /// A light shade over everything says the screen is frozen, even before there is a box.
+    var isFrozenScreen = true
 
     var body: some View {
         let marks = canvas.visibleMarks
         let boxes = canvas.visibleBoxes
         let marker = canvas.visibleNoteAnchor.map { AnnotationPath.noteMarker(at: $0, lineWidth: AnnotationCanvas.lineWidth) }
         ZStack(alignment: .topLeading) {
-            Scrim(holes: boxes, bounds: canvas.bounds)
+            if isFrozenScreen || !boxes.isEmpty { Scrim(holes: boxes, bounds: canvas.bounds) }
             ForEach(boxes.indices, id: \.self) { Highlight(rect: boxes[$0]) }
             ForEach(marks.indices, id: \.self) { PenMark(mark: marks[$0]) }
             if let marker { NoteMarker(ring: marker.ring, dot: marker.dot) }
@@ -563,13 +565,13 @@ private struct AnnotationDock<Voice: VoiceRecording>: View {
 struct DockItem: View {
     let label: String
     let symbol: String
-    let keys: String
+    var keys: String?
 
     var body: some View {
         HStack(spacing: 5) {
             Image(systemName: symbol).font(.system(size: 11, weight: .medium))
             Text(label)
-            ShortcutBadge(keys, fontSize: 10, opacity: 0.5)
+            if let keys { ShortcutBadge(keys, fontSize: 10, opacity: 0.5) }
         }
         .padding(.horizontal, 10)
         .frame(height: 28)
@@ -908,7 +910,7 @@ private struct Highlight: View {
 }
 
 /// AppKit mouse tracking: no gesture-recognition delay, and cursor rects that work while another app is active.
-private struct DrawingSurface: NSViewRepresentable {
+struct DrawingSurface: NSViewRepresentable {
     let canvas: AnnotationCanvas
     /// Keeps the crosshair off the dock and the note; cursor rects ignore views in front.
     let controlFrames: [CGRect]
@@ -934,6 +936,7 @@ private struct DrawingSurface: NSViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
         override var isFlipped: Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func resetCursorRects() {

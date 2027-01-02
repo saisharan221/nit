@@ -207,6 +207,12 @@ final class AnnotationCanvas: ObservableObject {
         }
     }
 
+    func clear() {
+        dragStart = nil
+        draft = nil
+        marks = []
+    }
+
     /// Takes back the last mark, or the one being drawn. No-op when there is nothing.
     func undo() {
         if dragStart != nil {

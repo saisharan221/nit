@@ -22,6 +22,8 @@ GitHub runs the tests, then builds, signs, notarizes and publishes using GitHub'
 - A version can be published only once. To try again, delete the old release and its tag in `saisharan221/renn`, or use the next number.
 - Every run also keeps its DMG for 14 days under **Artifacts** on the run's page.
 
+To see the DMG window without signing anything, run `./scripts/build-dmg.sh` and open `dist/Renn-preview.dmg`. Its background, icon positions and size come from `scripts/dmg-layout.swift`.
+
 ## Sai's setup (15 seconds)
 
 1. Invite your friend as a collaborator on [`saisharan221/renn`](https://github.com/saisharan221/renn/settings/access). That's it — no personal access token is needed.

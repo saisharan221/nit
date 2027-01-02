@@ -203,7 +203,7 @@ struct KeycapPill: View {
         ShortcutBadge(keys, fontSize: 11, opacity: 0.8)
             .padding(.horizontal, 7)
             .frame(height: 22)
-            .background(NitTheme.selection, in: .rect(cornerRadius: 6, style: .continuous))
+            .background { Lifted(fill: NitTheme.raised, cornerRadius: 6, height: 1.5) }
             .accessibilityHidden(false)
             .accessibilityLabel(keys)
     }

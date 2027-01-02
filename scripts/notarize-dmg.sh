@@ -42,12 +42,7 @@ for key in com.apple.security.automation.apple-events com.apple.security.device.
     [[ "$SIGNED" == *"$key"* ]] || { echo "dist/Renn.app is missing the $key entitlement." >&2; exit 1; }
 done
 
-echo "==> Creating $DMG"
-STAGING="$(mktemp -d)"
-trap 'rm -rf "$STAGING"' EXIT
-ditto dist/Renn.app "$STAGING/Renn.app"
-ln -s /Applications "$STAGING/Applications"
-hdiutil create -volname Renn -srcfolder "$STAGING" -format UDZO -ov "$DMG"
+./scripts/build-dmg.sh "$PWD/$DMG"
 SIGN=(codesign --force --timestamp --sign "$DEVELOPER_ID")
 if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then SIGN+=(--keychain "$CODESIGN_KEYCHAIN"); fi
 "${SIGN[@]}" "$DMG"

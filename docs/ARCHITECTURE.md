@@ -69,6 +69,7 @@ Sources/NitKit/                  # The library; Sources/Renn/main.swift is the e
     SessionStore.swift          # Actor-isolated disk storage, rolling keyframe pruning, JSON persistence
     AppContextNaming.swift      # Names the site being tested instead of the browser it is open in
     PermissionsManager.swift    # Screen Recording, Accessibility, Mic/Speech status + System Settings links
+    AppLocationGuard.swift      # Spots a copy run from a DMG, Downloads or translocation; installs it and reopens it from Applications
     SecretRedactor.swift        # URL query param / bearer token / secret scrubbing utilities
   Capture/                      # Wave 2A (Capture & System Engine)
     ScreenCapturer.swift        # ScreenCaptureKit SCScreenshotManager (off-main encode, annotate, crop)
@@ -94,7 +95,8 @@ Sources/NitKit/                  # The library; Sources/Renn/main.swift is the e
     SessionReviewView.swift     # End-session review window (walkthrough and highlights, annotated/crop viewer, export bar)
     WalkthroughView.swift       # Recording + editable timestamped transcript
     SettingsView.swift          # AI Apps, Capture, Shortcuts, Integrations
-    OnboardingView.swift        # Welcome guide: how it works, permissions, AI apps. Opens itself only on a first launch
+    OnboardingView.swift        # Welcome guide: move to Applications if need be, how it works, permissions, AI apps + speech model, first pin. Opens itself only on a first launch
+    FirstPinSandbox.swift       # The guide's last step: a made-up page to draw on and copy, with the overlay's own canvas
   Export/                       # Wave 2C (Agent Export, MCP, Linear & Packaging)
     MarkdownExporter.swift      # Clean Agent-Ready Markdown bundle (repro steps, URLs, absolute image paths)
     WalkthroughTimeline.swift   # Speech, navigation and highlights in order, for exports and Review
@@ -122,7 +124,9 @@ scripts/
   build-app.sh                  # Builds release binary + Renn.app bundle + Info.plist + DevID/local cert/ad-hoc sign
   install-local.sh              # Quits Nit and Renn, copies dist/Renn.app -> /Applications/Renn.app and opens it
   package-extension.sh          # Zips the browser extension for the Chrome Web Store
-  notarize-dmg.sh               # Developer ID sign + create DMG + notarytool submit + staple (team release)
+  build-dmg.sh                  # Packs dist/Renn.app into a styled DMG, unsigned. Never talks to Finder, so it is safe on CI
+  dmg-layout.swift              # Draws the DMG window's Retina background and writes its .DS_Store
+  notarize-dmg.sh               # Developer ID sign + build-dmg.sh + notarytool submit + staple (team release)
 ```
 
 ## 5. Flow-State Walkthrough (Continuous Voice + Video + Sketching)

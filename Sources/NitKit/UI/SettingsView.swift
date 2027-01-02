@@ -491,7 +491,7 @@ struct Note: View {
     }
 }
 
-private struct FieldChrome: ViewModifier {
+struct FieldChrome: ViewModifier {
     let isFocused: Bool
 
     func body(content: Content) -> some View {

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import NitKit
 
@@ -44,5 +45,271 @@ import Testing
         try controller.applySettings(settings)
         #expect(settingsStore.load().linearTeamKey == "ENG")
         #expect(settingsStore.load().hasCompletedOnboarding)
+    }
+}
+
+@Suite struct OnboardingFlowTests {
+    @Test func walksThroughEveryStep() {
+        var flow = OnboardingFlow()
+        #expect(flow.steps == [.howItWorks, .permissions, .aiApps, .firstPin])
+        #expect(flow.current == .howItWorks && flow.number == 1 && flow.previous == nil)
+        for step in flow.steps.dropFirst() {
+            #expect(flow.next == step)
+            flow.advance()
+            #expect(flow.current == step && flow.isForward)
+        }
+        #expect(flow.next == nil)
+        flow.advance()
+        #expect(flow.current == .firstPin && flow.number == 4)
+        flow.goBack()
+        #expect(flow.current == .aiApps && !flow.isForward)
+    }
+
+    @Test func jumpsOnlyToWhereTheUserHasBeen() {
+        var flow = OnboardingFlow()
+        flow.jump(to: .aiApps)
+        #expect(flow.current == .howItWorks)
+        flow.advance()
+        flow.advance()
+        #expect(!flow.canJump(to: .aiApps) && !flow.canJump(to: .firstPin) && !flow.canJump(to: .moveToApplications))
+        flow.jump(to: .howItWorks)
+        #expect(flow.current == .howItWorks && !flow.isForward)
+        // And forward again, but no further than before.
+        #expect(flow.canJump(to: .permissions) && flow.canJump(to: .aiApps) && !flow.canJump(to: .firstPin))
+        flow.jump(to: .aiApps)
+        #expect(flow.current == .aiApps && flow.isForward)
+    }
+
+    /// macOS reopened Renn after Screen Recording was granted.
+    @Test func carriesOnAtThePermissions() {
+        let flow = OnboardingFlow(startingAt: .permissions)
+        #expect(flow.current == .permissions && flow.number == 2)
+        #expect(flow.canJump(to: .howItWorks) && !flow.canJump(to: .aiApps))
+    }
+
+    @Test(arguments: [OnboardingStep.howItWorks, .permissions])
+    func settlesWhereRennStaysFirst(start: OnboardingStep) {
+        var flow = OnboardingFlow(startingAt: start, needsMove: true)
+        #expect(flow.steps == OnboardingStep.allCases)
+        #expect(flow.current == .moveToApplications && flow.previous == nil)
+        // "Keep Here".
+        flow.advance()
+        #expect(flow.current == start)
+    }
+}
+
+@MainActor
+@Suite struct FirstPinSandboxTests {
+    private func withSandbox(_ body: (FirstPinSandbox, NSPasteboard) throws -> Void) rethrows {
+        let pasteboard = NSPasteboard(name: .init("nit.tests.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        try body(FirstPinSandbox(pasteboard: pasteboard), pasteboard)
+    }
+
+    private func drag(on canvas: AnnotationCanvas, from start: CGPoint, to end: CGPoint) {
+        canvas.began(at: start)
+        canvas.moved(to: CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2))
+        canvas.ended(at: end)
+    }
+
+    @Test func leavesTheClipboardAloneUntilThereIsAPin() {
+        withSandbox { sandbox, pasteboard in
+            pasteboard.clearContents()
+            pasteboard.setString("The user's own", forType: .string)
+            sandbox.note = "  "
+            sandbox.copy()
+            #expect(!sandbox.canCopy && sandbox.copiedBrief == nil)
+            #expect(pasteboard.string(forType: .string) == "The user's own")
+        }
+    }
+
+    @Test(arguments: [AnnotationTool.sketch, .box])
+    func drawingIsEnough(tool: AnnotationTool) throws {
+        try withSandbox { sandbox, pasteboard in
+            sandbox.canvas.tool = tool
+            drag(on: sandbox.canvas, from: CGPoint(x: 150, y: 60), to: CGPoint(x: 260, y: 110))
+            #expect(sandbox.canvas.marks.count == 1 && sandbox.canCopy)
+            sandbox.copy()
+            let brief = try #require(pasteboard.string(forType: .string))
+            #expect(brief == sandbox.copiedBrief)
+            #expect(brief.hasPrefix("## Highlight #1 [UX Polish] — ") && brief.contains(FirstPinSandbox.suggestion))
+            // Whoever pastes it into an agent doesn't send it looking for a bug.
+            #expect(brief.contains("- App: Renn welcome guide") && brief.contains("- Window: Sample billing page"))
+        }
+    }
+
+    @Test func copiesTheUsersWordsOnceAndStartsOver() throws {
+        try withSandbox { sandbox, pasteboard in
+            sandbox.note = " Move Upgrade to the right \n"
+            sandbox.copy()
+            let brief = try #require(pasteboard.string(forType: .string))
+            #expect(brief.contains("**Note / Observed:** Move Upgrade to the right\n"))
+
+            let changes = pasteboard.changeCount
+            sandbox.copy()
+            #expect(pasteboard.changeCount == changes)
+
+            drag(on: sandbox.canvas, from: .zero, to: CGPoint(x: 50, y: 50))
+            sandbox.startOver()
+            #expect(sandbox.copiedBrief == nil && sandbox.note.isEmpty && sandbox.canvas.marks.isEmpty && !sandbox.canCopy)
+        }
+    }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
+}
+
+/// The guide itself, in a window off screen.
+@MainActor
+@Suite struct OnboardingViewTests {
+    private struct Silent: WhisperTranscribing {
+        func transcribe(_ samples: [Float]) async throws -> [TimedSpeech] { [] }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<600 where !condition() { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    private func speechModel(_ base: URL, fetches: Counter, removedByUser: Bool = false) -> WhisperModelManager {
+        WhisperModelManager(variant: .accurate, baseURL: base, removedByUser: removedByUser, backend: .init(
+            fetch: { variant, base, _ in
+                fetches.increment()
+                let folder = WhisperModelManager.modelFolder(variant, in: base)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data().write(to: folder.appending(path: ".renn-complete"))
+            },
+            load: { _, _ in Silent() }
+        ))
+    }
+
+    private func withGuide(
+        _ flow: OnboardingFlow,
+        permissions: PermissionsManager = PermissionsManager(hasScreenRecording: { false }, hasAccessibility: { false }),
+        speechModel: (URL) -> WhisperModelManager? = { _ in nil },
+        onFinish: @escaping @MainActor () -> Void = {},
+        _ body: @MainActor (NSWindow, OnboardingHost) async throws -> Void
+    ) async throws {
+        _ = NSApplication.shared
+        let base = FileManager.default.temporaryDirectory.appending(path: "renn-guide-\(UUID().uuidString)")
+        let defaults = try #require(UserDefaults(suiteName: base.lastPathComponent))
+        let pasteboard = NSPasteboard(name: .init(base.lastPathComponent))
+        defer {
+            defaults.removePersistentDomain(forName: base.lastPathComponent)
+            try? FileManager.default.removeItem(at: base)
+            pasteboard.releaseGlobally()
+        }
+        let host = OnboardingHost(
+            shortcuts: HotKeyBindings(), permissions: permissions,
+            connections: AgentConnections(
+                connector: AgentConnector(homeURL: base, executablePath: "/nowhere/Renn", applicationDirectories: []),
+                settingsStore: SettingsStore(defaults: defaults)
+            ),
+            speechModel: speechModel(base), pasteboard: pasteboard, onMove: {}, onFinish: onFinish
+        )
+        let window = EditableWindow.onCanvas(title: "", size: OnboardingView.size, minSize: OnboardingView.size, styleMask: [])
+        window.setFrameOrigin(NSPoint(x: -30000, y: -21000))
+        window.isMovableByWindowBackground = true
+        window.contentView = NSHostingView(rootView: OnboardingView(flow: flow, host: host))
+        window.orderFrontRegardless()
+        defer { window.close() }
+        window.contentView?.layoutSubtreeIfNeeded()
+        try await body(window, host)
+    }
+
+    @Test func fetchesTheSpeechModelWhileTheAIAppsShow() async throws {
+        let fetches = Counter()
+        try await withGuide(OnboardingFlow(startingAt: .aiApps), speechModel: { speechModel($0, fetches: fetches) }) { _, host in
+            try await waitUntil { host.speechModel?.status == .ready }
+            #expect(host.speechModel?.status == .ready && fetches.value == 1)
+        }
+    }
+
+    @Test func neverFetchesAModelTheUserRemovedOrBeforeItsStep() async throws {
+        let fetches = Counter()
+        try await withGuide(OnboardingFlow(startingAt: .aiApps), speechModel: { speechModel($0, fetches: fetches, removedByUser: true) }) { _, _ in
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        try await withGuide(OnboardingFlow(startingAt: .permissions), speechModel: { speechModel($0, fetches: fetches) }) { _, _ in
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        #expect(fetches.value == 0)
+    }
+
+    @Test func needsNoModelForACloudService() async throws {
+        for (provider, needsModel) in [(TranscriptionProvider.local, true), (.openai, false)] {
+            try await withController(SessionEnvironment(), configure: { $0.transcriptionProvider = provider }) { controller, _, pasteboard in
+                let host = controller.onboardingHost()
+                #expect((host.speechModel != nil) == needsModel)
+                #expect(host.pasteboard === pasteboard)
+            }
+        }
+    }
+
+    /// The pointer goes to the view under it, not through the window, which would take the focus from panels in other tests.
+    @Test func aPinIsDrawnAndCopiedWithReturn() async throws {
+        var isFinished = false
+        try await withGuide(OnboardingFlow(startingAt: .firstPin), onFinish: { isFinished = true }) { window, host in
+            try await Task.sleep(for: .milliseconds(100))
+            let content = try #require(window.contentView)
+            let (number, height) = (window.windowNumber, content.bounds.height)
+            func event(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) throws -> NSEvent {
+                return try #require(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: x, y: height - y), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: number, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                ))
+            }
+            let hit = content.hitTest(try event(.leftMouseDown, 200, 200).locationInWindow)
+            let surface = try #require(hit as? DrawingSurface.SurfaceView)
+            // The window is dragged by its background everywhere else.
+            #expect(!surface.mouseDownCanMoveWindow)
+            surface.mouseDown(with: try event(.leftMouseDown, 200, 200))
+            for step in stride(from: 10, through: 120, by: 10) {
+                surface.mouseDragged(with: try event(.leftMouseDragged, 200 + CGFloat(step), 200 + CGFloat(step) / 3))
+            }
+            surface.mouseUp(with: try event(.leftMouseUp, 320, 240))
+            // The note takes the keyboard by itself.
+            try await waitUntil { window.firstResponder is NSTextView }
+            #expect(window.firstResponder is NSTextView)
+
+            window.sendEvent(try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+            )))
+            try await waitUntil { host.pasteboard.string(forType: .string) != nil }
+            #expect(host.pasteboard.string(forType: .string)?.contains(FirstPinSandbox.suggestion) == true)
+            // The same key press doesn't also press the button that only now appeared.
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(!isFinished)
+        }
+    }
+
+    @Test func closingStopsThePollingAndFreesEverything() async throws {
+        let checks = Counter()
+        weak var permissions: PermissionsManager?
+        weak var connections: AgentConnections?
+        weak var model: WhisperModelManager?
+        for step in [OnboardingStep.aiApps, .firstPin, .permissions] {
+            try await withGuide(
+                OnboardingFlow(startingAt: step),
+                permissions: PermissionsManager(hasScreenRecording: { checks.increment(); return false }, hasAccessibility: { false }),
+                speechModel: { speechModel($0, fetches: Counter(), removedByUser: true) }
+            ) { window, host in
+                permissions = host.permissions
+                connections = host.connections
+                model = host.speechModel
+                let before = checks.value
+                if step == .permissions { try await waitUntil { checks.value > before } }
+                window.contentView = nil
+            }
+        }
+        try await waitUntil { permissions == nil && connections == nil && model == nil }
+        #expect(permissions == nil && connections == nil && model == nil)
+        let after = checks.value
+        try await Task.sleep(for: .milliseconds(1200))
+        #expect(checks.value == after)
     }
 }

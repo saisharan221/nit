@@ -1285,12 +1285,38 @@ public final class SessionController: ObservableObject {
 
     private func openOnboarding(at step: OnboardingStep) {
         onboardingWindow.show(
-            step: step,
+            OnboardingFlow(startingAt: step, needsMove: AppLocationGuard.temporaryLocation() != nil),
+            host: onboardingHost()
+        )
+    }
+
+    func onboardingHost() -> OnboardingHost {
+        OnboardingHost(
             shortcuts: shortcuts,
             permissions: permissions,
             connections: agents,
+            speechModel: settingsStore.load().transcriptionProvider == .local ? whisperModel : nil,
+            pasteboard: environment.pasteboard,
+            onMove: { try await Self.moveToApplications() },
             onFinish: { [weak self] in self?.completeOnboarding() }
         )
+    }
+
+    /// The guide opens again in the installed copy, which takes over once this one has quit.
+    private static func moveToApplications() async throws {
+        let bundle = Bundle.main
+        try await Task.detached(priority: .userInitiated) { try AppLocationGuard.install(bundle.bundleURL) }.value
+        // Another copy left open would be the one macOS brings to the front.
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundle.bundleIdentifier ?? "")
+            .filter { $0 != .current }
+        others.forEach { $0.terminate() }
+        try AppLocationGuard.open(afterExitOf: others.map(\.processIdentifier) + [getpid()])
+        quit()
+    }
+
+    /// For use in a task. Quitting blocks until `prepareToQuit` has answered, and that can't run before such a task is over.
+    static func quit(by terminate: @escaping @MainActor @Sendable () -> Void = { NSApp.terminate(nil) }) {
+        RunLoop.main.perform { MainActor.assumeIsolated(terminate) }
     }
 
     func completeOnboarding() {
