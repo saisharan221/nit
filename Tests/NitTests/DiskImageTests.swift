@@ -10,8 +10,9 @@ import Testing
         try String(contentsOf: Self.root.appending(path: "scripts/\(name)"), encoding: .utf8)
     }
 
-    private func run(_ arguments: [String]) async throws -> Int32 {
+    private func run(_ arguments: [String], environment: [String: String] = [:]) async throws -> Int32 {
         let process = Process()
+        process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
         process.executableURL = URL(filePath: "/usr/bin/env")
         process.arguments = arguments
         process.standardError = FileHandle.nullDevice
@@ -33,6 +34,41 @@ import Testing
         #expect(!build.contains("osascript") && !build.contains("DEVELOPER_ID") && !build.contains("codesign"))
         let notarize = try script("notarize-dmg.sh")
         #expect(notarize.contains("./scripts/build-dmg.sh") && !notarize.contains("hdiutil"))
+    }
+
+    /// The real script, on commands that only pretend: this image never lets go, and asking it to hangs.
+    @Test(arguments: [true, false])
+    func neverDeletesWhatIsStillMounted(staysMounted: Bool) async throws {
+        let temporary = try #require(FileManager.default.temporaryDirectory.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath)
+        let root = URL(filePath: temporary).appending(path: "renn-dmg-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        func write(_ text: String, to path: String) throws {
+            let file = root.appending(path: path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        }
+        try write(script("build-dmg.sh").replacing(/within \d+/, with: "within 1"), to: "scripts/build-dmg.sh")
+        try write("", to: "dist/Renn.app/Contents/Resources/Renn.icns")
+        let work = root.path + "/work", file = work + "/volume/theirs"
+        for (name, body) in [
+            ("swift", ""), ("SetFile", ""), ("sleep", ""), ("mktemp", "mkdir '\(work)' && echo '\(work)'"),
+            ("mount", "if [[ -e '\(file)' ]]; then echo '/dev/disk9 on \(work)/volume (hfs)'; fi"),
+            ("hdiutil", """
+                echo "$1" >> '\(root.path)/calls'
+                case "$1" in
+                    attach) touch '\(file)' ;;
+                    detach) \(staysMounted ? "exec /bin/sleep 60" : "rm '\(file)'") ;;
+                esac
+                """),
+        ] { try write("#!/bin/bash\n\(body)\n", to: "bin/\(name)") }
+
+        let script = root.appending(path: "scripts/build-dmg.sh").path
+        #expect(try await run([script], environment: ["PATH": "\(root.path)/bin:/usr/bin:/bin:/usr/sbin:/sbin"]) == 0)
+        #expect(FileManager.default.fileExists(atPath: file) == staysMounted)
+        #expect(FileManager.default.fileExists(atPath: work) == staysMounted)
+        let calls = try String(contentsOf: root.appending(path: "calls"), encoding: .utf8).split(separator: "\n")
+        #expect(calls == (staysMounted ? ["create", "attach", "detach", "detach", "detach", "create", "detach"] : ["create", "attach", "detach", "convert"]))
     }
 
     /// From one source, so the arrow always points from one icon to the other.

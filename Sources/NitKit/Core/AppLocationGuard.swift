@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import os
 
 /// Spots a copy of Renn that runs from where it was downloaded, and installs it for good. That place doesn't last: a disk
 /// image is ejected and Downloads gets cleaned up, and with it goes the path AI apps start Renn by.
@@ -28,9 +29,40 @@ enum AppLocationGuard {
         return path.starts(with: downloads) ? .downloads : nil
     }
 
+    /// Whether `executable` is Renn in such a place, which may be gone by now, as after ejecting the disk image.
+    static func isTemporaryRenn(_ executable: String, homeURL: URL) -> Bool {
+        let inside = "/Contents/MacOS/Renn"
+        guard executable.hasSuffix("/Renn.app" + inside) else { return false }
+        return temporaryLocation(of: URL(filePath: String(executable.dropLast(inside.count))), homeURL: homeURL) {
+            !FileManager.default.fileExists(atPath: $0.path) || isOnReadOnlyVolume($0)
+        } != nil
+    }
+
     static func isOnReadOnlyVolume(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly ?? false
     }
+
+    struct OtherCopyOpen: LocalizedError {
+        var errorDescription: String? { "Another copy of Renn is still open, maybe with unsaved edits. Quit it, then try again." }
+    }
+
+    /// Installs `bundle` once every other copy has quit. One that stays open may be the installed one, and would be left
+    /// running without its files, so then nothing is replaced.
+    @MainActor
+    static func move(
+        _ bundle: URL, to destination: URL = installedURL, closing others: [pid_t], patience: Duration = .seconds(15),
+        quit: (pid_t) -> Void = { NSRunningApplication(processIdentifier: $0)?.terminate() }
+    ) async throws {
+        others.forEach(quit)
+        let deadline = ContinuousClock.now + patience
+        while others.contains(where: isRunning) {
+            guard ContinuousClock.now < deadline else { throw OtherCopyOpen() }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try await Task.detached(priority: .userInitiated) { try install(bundle, at: destination) }.value
+    }
+
+    private static func isRunning(_ process: pid_t) -> Bool { kill(process, 0) == 0 || errno != ESRCH }
 
     /// Copies `bundle` to `destination`. A version already there is replaced only once the copy is complete, so a failure
     /// leaves it as it was.
@@ -42,7 +74,13 @@ enum AppLocationGuard {
         defer { try? files.removeItem(at: staging) }
         let copy = staging.appending(path: destination.lastPathComponent, directoryHint: .isDirectory)
         try files.copyItem(at: bundle, to: copy)
-        removeQuarantine(from: copy)
+        // The user has already allowed this app to open. Still marked, it would be translocated all over again.
+        try removeQuarantine(from: copy)
+        for case let url as URL in files.enumerator(at: copy, includingPropertiesForKeys: nil)?.allObjects ?? [] {
+            do { try removeQuarantine(from: url) } catch {
+                logger.error("\(url.lastPathComponent, privacy: .public) is still quarantined: \(error.localizedDescription, privacy: .public)")
+            }
+        }
         if files.fileExists(atPath: destination.path) {
             _ = try files.replaceItemAt(destination, withItemAt: copy, options: .usingNewMetadataOnly)
         } else {
@@ -50,12 +88,16 @@ enum AppLocationGuard {
         }
     }
 
-    /// The user has already allowed this app to open. Still marked, the copy would be translocated all over again.
-    private static func removeQuarantine(from bundle: URL) {
-        let contents = FileManager.default.enumerator(at: bundle, includingPropertiesForKeys: nil)
-        for case let url as URL in [bundle] + (contents?.allObjects ?? []) {
-            removexattr(url.path, "com.apple.quarantine", XATTR_NOFOLLOW)
-        }
+    private static let logger = Logger(subsystem: "com.renn", category: "install")
+
+    /// Looks first, because removing the mark from a read-only file is refused even when there is none.
+    static func removeQuarantine(from url: URL) throws {
+        let name = "com.apple.quarantine"
+        func isClean(_ result: Int) -> Bool { result < 0 && [ENOATTR, ENOENT].contains(errno) }
+        if isClean(getxattr(url.path, name, nil, 0, 0, XATTR_NOFOLLOW)) { return }
+        let result = removexattr(url.path, name, XATTR_NOFOLLOW)
+        guard result != 0, !isClean(Int(result)) else { return }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
     /// Opens `app` once all of `processes` are gone, so two copies never compete for the shortcuts. Gives up on one that is

@@ -29,6 +29,11 @@ public final class WhisperModelManager: ObservableObject {
     @Published public private(set) var isRemoving = false
     /// The model in memory. Nil until it is needed, and again once it has been idle for `idleTimeout`.
     private(set) var runner: (any WhisperTranscribing)?
+    /// Whether this is the speech engine the user chose. Once it isn't, a download stops. A recording that still has to be
+    /// read with it goes on with that download by itself.
+    @Published var isChosen = true {
+        didSet { if oldValue, !isChosen { stop() } }
+    }
     /// Whether the model will be needed soon, so it stays loaded however long it has been idle.
     var isNeeded: () -> Bool = { false }
     /// The user removed the model; dictation won't fetch it again until they download it. The host persists this.
@@ -40,6 +45,8 @@ public final class WhisperModelManager: ObservableObject {
     private let idleTimeout: Duration
     private var unloading: Task<Void, Never>?
     private var work: Task<Void, Never>?
+    /// What was cancelled last, which may need a moment to let go of its files.
+    private var interrupted: Task<Void, Never>?
     private var removal: Task<Void, Never>?
     /// Bumped whenever `work` is replaced, so a superseded download or load can't report back.
     private var generation = 0
@@ -139,12 +146,11 @@ public final class WhisperModelManager: ObservableObject {
     /// A failure to delete is shown as `.failed`. The model isn't fetched again until the user asks.
     public func remove() async {
         if let removal { return await removal.value }
-        let interrupted = work
         cancelWork()
         runner = nil
         setRemovedByUser(true)
         isRemoving = true
-        let removal = Task { [self, variant, baseURL] in
+        let removal = Task { [self, variant, baseURL, interrupted] in
             await interrupted?.value
             let result = await Task.detached(priority: .utility) {
                 Result { try Self.deleteFiles(of: variant, in: baseURL) }
@@ -170,12 +176,25 @@ public final class WhisperModelManager: ObservableObject {
         download()
     }
 
+    /// Whether the guide offers it. One the user removed is theirs to bring back, in Settings.
+    var isOffered: Bool { isChosen && (isDownloaded || !isRemovedByUser) }
+
+    /// Downloads the model ahead of the first recording, if it is still the one to use by now.
+    func fetchAhead() {
+        guard isOffered, !isDownloaded || status == .notDownloaded else { return }
+        download()
+    }
+
     /// Switches models. The new one is loaded when it is needed, and the old one stays on disk.
     public func select(_ newVariant: WhisperModelVariant) {
         guard newVariant != variant else { return }
+        variant = newVariant
+        stop()
+    }
+
+    private func stop() {
         cancelWork()
         runner = nil
-        variant = newVariant
         status = isDownloaded ? .ready : .notDownloaded
     }
 
@@ -188,6 +207,7 @@ public final class WhisperModelManager: ObservableObject {
     private func cancelWork() {
         generation += 1
         work?.cancel()
+        interrupted = work ?? interrupted
         work = nil
     }
 
@@ -200,7 +220,10 @@ public final class WhisperModelManager: ObservableObject {
                 self.status = status
             }
         }
-        work = Task { [weak self] in
+        work = Task { [weak self, interrupted] in
+            // Two downloads at once would write the same files.
+            await interrupted?.value
+            guard !Task.isCancelled else { return }
             let background = Task.detached(priority: .utility) { () -> Result<any WhisperTranscribing, any Error> in
                 do { return .success(try await job(report)) } catch { return .failure(error) }
             }

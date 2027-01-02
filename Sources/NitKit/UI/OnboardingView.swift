@@ -37,9 +37,9 @@ struct OnboardingHost {
     let shortcuts: HotKeyBindings
     let permissions: PermissionsManager
     let connections: AgentConnections
-    /// Nil when another speech engine is chosen, which needs no model.
-    let speechModel: WhisperModelManager?
-    let pasteboard: NSPasteboard
+    let speechModel: WhisperModelManager
+    /// Puts text on the clipboard. False when it didn't get there.
+    let onCopy: @MainActor (String) -> Bool
     /// Returns once the copy in Applications is about to take over.
     let onMove: @MainActor () async throws -> Void
     let onFinish: @MainActor () -> Void
@@ -122,7 +122,7 @@ struct OnboardingView: View {
     init(flow: OnboardingFlow, host: OnboardingHost) {
         self.host = host
         _flow = State(initialValue: flow)
-        _sandbox = StateObject(wrappedValue: FirstPinSandbox(pasteboard: host.pasteboard))
+        _sandbox = StateObject(wrappedValue: FirstPinSandbox(onCopy: host.onCopy))
     }
 
     var body: some View {
@@ -244,7 +244,11 @@ struct OnboardingView: View {
         isMoving = true
         moveError = nil
         Task {
-            do { try await host.onMove() } catch { moveError = error.localizedDescription }
+            do { try await host.onMove() } catch let error as AppLocationGuard.OtherCopyOpen {
+                moveError = error.localizedDescription
+            } catch {
+                moveError = "\(error.localizedDescription) You can also drag Renn to Applications in Finder."
+            }
             isMoving = false
         }
     }
@@ -295,7 +299,7 @@ private struct MoveToApplicationsStep: View {
             .modifier(CardChrome())
             .padding(.top, 14)
             if let error {
-                InlineError(message: "\(error) You can also drag Renn to Applications in Finder.")
+                InlineError(message: error)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 14)
             }
@@ -561,29 +565,20 @@ private struct SuccessMark: View {
 /// Renn connects what is here on its own at launch, so this shows the result rather than a list of chores.
 private struct AIAppsStep: View {
     @ObservedObject var connections: AgentConnections
-    let speechModel: WhisperModelManager?
+    /// The engine can be changed in Settings while this shows.
+    @ObservedObject var speechModel: WhisperModelManager
 
     private var apps: [AgentApp] { connections.installedApps }
-
-    /// A model the user removed is theirs to bring back, in Settings.
-    private var wantedModel: WhisperModelManager? {
-        speechModel.flatMap { $0.isRemovedByUser && !$0.isDownloaded ? nil : $0 }
-    }
 
     var body: some View {
         VStack(spacing: 0) {
             heading
-            if !apps.isEmpty || wantedModel != nil {
+            if !apps.isEmpty || speechModel.isOffered {
                 VStack(spacing: 0) {
-                    ForEach(apps) { app in
-                        if app != apps.first { RowDivider() }
-                        AgentAppRow(app: app, connections: connections, canConnect: false, height: 42) {
-                            SuccessMark("Connected").padding(.trailing, 4)
-                        }
-                    }
-                    if let wantedModel {
+                    AIAppRows(apps: apps, connections: connections)
+                    if speechModel.isOffered {
                         if !apps.isEmpty { RowDivider() }
-                        SpeechModelRow(model: wantedModel)
+                        SpeechModelRow(model: speechModel)
                     }
                 }
                 .modifier(CardChrome())
@@ -627,6 +622,21 @@ private struct AIAppsStep: View {
     }
 }
 
+/// Apart from the download's progress, so it doesn't look up every icon again.
+private struct AIAppRows: View {
+    let apps: [AgentApp]
+    @ObservedObject var connections: AgentConnections
+
+    var body: some View {
+        ForEach(apps) { app in
+            if app != apps.first { RowDivider() }
+            AgentAppRow(app: app, connections: connections, canConnect: false, height: 42) {
+                SuccessMark("Connected").padding(.trailing, 4)
+            }
+        }
+    }
+}
+
 /// Fetches the model that turns speech into text while the user reads on, so the first pin needn't wait for it. Nothing
 /// here ever holds up the guide: a download that fails is tried again with the first recording.
 private struct SpeechModelRow: View {
@@ -648,7 +658,7 @@ private struct SpeechModelRow: View {
         .padding(.horizontal, 12)
         .frame(height: 40)
         .accessibilityElement(children: .combine)
-        .onAppear { if !model.isDownloaded { model.downloadIfWanted() } }
+        .onAppear(perform: model.fetchAhead)
     }
 
     private var label: String {

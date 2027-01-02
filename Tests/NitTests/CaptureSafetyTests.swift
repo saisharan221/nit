@@ -270,6 +270,56 @@ private final class Attempts: @unchecked Sendable {
         #expect(attempts.count == 2)
     }
 
+    /// Downloads that go on until they are cancelled or let through, and then need a moment to stop.
+    @Test func anotherSpeechEngineStopsTheDownload() async throws {
+        let (base, started, active, finished) = (base(), Attempts(), Attempts(), Attempts())
+        defer { try? FileManager.default.removeItem(at: base) }
+        let gate = RenderGate()
+        let model = WhisperModelManager(variant: .fast, baseURL: base, backend: .init(
+            fetch: { variant, base, _ in
+                started.add()
+                #expect(active.count == finished.count)
+                active.add()
+                defer { finished.add() }
+                if started.count < 3 {
+                    while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(2)) }
+                    try? await Task.detached { try await Task.sleep(for: .milliseconds(40)) }.value
+                    throw CancellationError()
+                }
+                await gate.pass()
+                let folder = WhisperModelManager.modelFolder(variant, in: base)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data().write(to: folder.appending(path: ".renn-complete"))
+            },
+            load: { _, _ in Silent() }
+        ))
+        model.fetchAhead()
+        await waitUntil { started.count == 1 }
+        model.isChosen = false
+        #expect(model.status == .notDownloaded && !model.isOffered)
+        await waitUntil { finished.count == 1 }
+        #expect(finished.count == 1)
+        model.fetchAhead()
+        #expect(model.status == .notDownloaded && started.count == 1)
+
+        // Back and forth faster than a download can stop. Never two at once, which would write the same files.
+        model.isChosen = true
+        model.fetchAhead()
+        await waitUntil { started.count == 2 }
+        model.isChosen = false
+        // A recording made before the switch still gets its words.
+        let reading = Task { try await model.loadedRunner() }
+        await waitUntil { started.count == 3 }
+        #expect(finished.count == 2)
+        await gate.open()
+        _ = try await reading.value
+        #expect(model.status == .ready && model.isDownloaded && started.count == 3)
+    }
+
+    private struct Silent: WhisperTranscribing {
+        func transcribe(_ samples: [Float]) async throws -> [TimedSpeech] { [] }
+    }
+
     @Test func switchingModelsDuringARemovalKeepsTheNewOnesStatus() async throws {
         let base = base()
         defer { try? FileManager.default.removeItem(at: base) }

@@ -12,10 +12,12 @@ final class FirstPinSandbox: ObservableObject {
     @Published var note = ""
     /// What the clipboard got. Nil until then.
     @Published private(set) var copiedBrief: String?
-    private let pasteboard: NSPasteboard
+    @Published private(set) var isCopyRefused = false
+    private let onCopy: @MainActor (String) -> Bool
 
-    init(pasteboard: NSPasteboard) {
-        self.pasteboard = pasteboard
+    /// - Parameter onCopy: Puts text on the clipboard. False when it didn't get there.
+    init(onCopy: @escaping @MainActor (String) -> Bool) {
+        self.onCopy = onCopy
     }
 
     /// Pressing Return through the guide never touches the clipboard.
@@ -25,11 +27,9 @@ final class FirstPinSandbox: ObservableObject {
 
     func copy() {
         guard canCopy else { return }
-        if trimmedNote.isEmpty { note = Self.suggestion }
-        let brief = Self.brief(note: trimmedNote)
-        pasteboard.clearContents()
-        pasteboard.setString(brief, forType: .string)
-        copiedBrief = brief
+        let brief = Self.brief(note: trimmedNote.isEmpty ? Self.suggestion : trimmedNote)
+        isCopyRefused = !onCopy(brief)
+        if !isCopyRefused { copiedBrief = brief }
     }
 
     func startOver() {
@@ -66,7 +66,11 @@ struct FirstPinStep: View {
                 if let brief = sandbox.copiedBrief {
                     BriefPreview(brief: brief).transition(.offset(y: -6).combined(with: .opacity))
                 } else {
-                    SandboxNote(sandbox: sandbox, canvas: sandbox.canvas).transition(.opacity)
+                    VStack(alignment: .leading, spacing: 10) {
+                        SandboxNote(sandbox: sandbox, canvas: sandbox.canvas)
+                        if sandbox.isCopyRefused { InlineError(message: "The clipboard didn’t accept the copy. Press ↵ to try again.") }
+                    }
+                    .transition(.opacity)
                 }
             }
             .padding(.top, 12)
@@ -77,7 +81,7 @@ struct FirstPinStep: View {
 
 /// The page, whatever is drawn on it, and the dock, layered as on a frozen screen. Typing the note redraws none of it.
 private struct SandboxStage: View {
-    private static let coordinates = "stage"
+    private nonisolated static let coordinates = "stage"
 
     let sandbox: FirstPinSandbox
     @ObservedObject var canvas: AnnotationCanvas

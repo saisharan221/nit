@@ -31,6 +31,10 @@ private final class GatedWhisper: WhisperTranscribing, @unchecked Sendable {
     }
 }
 
+private final class RefusingPasteboard: NSPasteboard {
+    override func setString(_ string: String, forType dataType: PasteboardType) -> Bool { false }
+}
+
 @MainActor private final class Drawing {
     var onDraw: () async throws -> Void = {}
     var isCancelled = false
@@ -106,6 +110,27 @@ extension LiveSessionTests {
 
     private func onlySession(_ store: SessionStore) async throws -> SessionSummary {
         try #require(await store.listSessions().first)
+    }
+
+    /// The welcome guide can be opened while a pin is still on its way.
+    @Test func theGuidesSampleIsNeverReplacedByAnEarlierCopy() async throws {
+        let rendering = RenderGate()
+        try await withSession(note: "Real", rendering: rendering) { controller, store, pasteboard in
+            controller.pinIssue()
+            await rendering.waitUntilStarted()
+            let asked = controller.copyBrief(try await onlySession(store).id)
+            let guide = controller.onboardingHost()
+            #expect(guide.onCopy("Sample"))
+            await rendering.open()
+            #expect(await asked.value == false)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(pasteboard.string(forType: .string) == "Sample")
+            #expect(controller.copyToast.state == nil && controller.errorMessage == nil)
+
+            object_setClass(pasteboard, RefusingPasteboard.self)
+            defer { object_setClass(pasteboard, NSPasteboard.self) }
+            #expect(!guide.onCopy("Refused"))
+        }
     }
 
     @Test func aQuickPinGoesStraightToTheClipboard() async throws {

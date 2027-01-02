@@ -100,10 +100,19 @@ import Testing
 
 @MainActor
 @Suite struct FirstPinSandboxTests {
-    private func withSandbox(_ body: (FirstPinSandbox, NSPasteboard) throws -> Void) rethrows {
-        let pasteboard = NSPasteboard(name: .init("nit.tests.\(UUID().uuidString)"))
-        defer { pasteboard.releaseGlobally() }
-        try body(FirstPinSandbox(pasteboard: pasteboard), pasteboard)
+    @MainActor private final class Clipboard {
+        var copies: [String] = []
+        var isRefusing = false
+    }
+
+    private let clipboard = Clipboard()
+    private let sandbox: FirstPinSandbox
+
+    init() {
+        sandbox = FirstPinSandbox { [clipboard] in
+            if !clipboard.isRefusing { clipboard.copies.append($0) }
+            return !clipboard.isRefusing
+        }
     }
 
     private func drag(on canvas: AnnotationCanvas, from start: CGPoint, to end: CGPoint) {
@@ -113,46 +122,46 @@ import Testing
     }
 
     @Test func leavesTheClipboardAloneUntilThereIsAPin() {
-        withSandbox { sandbox, pasteboard in
-            pasteboard.clearContents()
-            pasteboard.setString("The user's own", forType: .string)
-            sandbox.note = "  "
-            sandbox.copy()
-            #expect(!sandbox.canCopy && sandbox.copiedBrief == nil)
-            #expect(pasteboard.string(forType: .string) == "The user's own")
-        }
+        sandbox.note = "  "
+        sandbox.copy()
+        #expect(!sandbox.canCopy && sandbox.copiedBrief == nil && clipboard.copies.isEmpty)
     }
 
     @Test(arguments: [AnnotationTool.sketch, .box])
     func drawingIsEnough(tool: AnnotationTool) throws {
-        try withSandbox { sandbox, pasteboard in
-            sandbox.canvas.tool = tool
-            drag(on: sandbox.canvas, from: CGPoint(x: 150, y: 60), to: CGPoint(x: 260, y: 110))
-            #expect(sandbox.canvas.marks.count == 1 && sandbox.canCopy)
-            sandbox.copy()
-            let brief = try #require(pasteboard.string(forType: .string))
-            #expect(brief == sandbox.copiedBrief)
-            #expect(brief.hasPrefix("## Highlight #1 [UX Polish] — ") && brief.contains(FirstPinSandbox.suggestion))
-            // Whoever pastes it into an agent doesn't send it looking for a bug.
-            #expect(brief.contains("- App: Renn welcome guide") && brief.contains("- Window: Sample billing page"))
-        }
+        sandbox.canvas.tool = tool
+        drag(on: sandbox.canvas, from: CGPoint(x: 150, y: 60), to: CGPoint(x: 260, y: 110))
+        #expect(sandbox.canvas.marks.count == 1 && sandbox.canCopy)
+        sandbox.copy()
+        let brief = try #require(sandbox.copiedBrief)
+        #expect(clipboard.copies == [brief])
+        #expect(brief.hasPrefix("## Highlight #1 [UX Polish] — ") && brief.contains(FirstPinSandbox.suggestion))
+        // Whoever pastes it into an agent doesn't send it looking for a bug.
+        #expect(brief.contains("- App: Renn welcome guide") && brief.contains("- Window: Sample billing page"))
     }
 
     @Test func copiesTheUsersWordsOnceAndStartsOver() throws {
-        try withSandbox { sandbox, pasteboard in
-            sandbox.note = " Move Upgrade to the right \n"
-            sandbox.copy()
-            let brief = try #require(pasteboard.string(forType: .string))
-            #expect(brief.contains("**Note / Observed:** Move Upgrade to the right\n"))
+        sandbox.note = " Move Upgrade to the right \n"
+        sandbox.copy()
+        sandbox.copy()
+        #expect(clipboard.copies.count == 1)
+        #expect(clipboard.copies.first?.contains("**Note / Observed:** Move Upgrade to the right\n") == true)
 
-            let changes = pasteboard.changeCount
-            sandbox.copy()
-            #expect(pasteboard.changeCount == changes)
+        drag(on: sandbox.canvas, from: .zero, to: CGPoint(x: 50, y: 50))
+        sandbox.startOver()
+        #expect(sandbox.copiedBrief == nil && sandbox.note.isEmpty && sandbox.canvas.marks.isEmpty && !sandbox.canCopy)
+    }
 
-            drag(on: sandbox.canvas, from: .zero, to: CGPoint(x: 50, y: 50))
-            sandbox.startOver()
-            #expect(sandbox.copiedBrief == nil && sandbox.note.isEmpty && sandbox.canvas.marks.isEmpty && !sandbox.canCopy)
-        }
+    @Test func neverClaimsACopyThatFailed() {
+        clipboard.isRefusing = true
+        drag(on: sandbox.canvas, from: .zero, to: CGPoint(x: 50, y: 50))
+        sandbox.copy()
+        #expect(sandbox.isCopyRefused && sandbox.copiedBrief == nil)
+        // Nothing is lost, so Return tries again.
+        #expect(sandbox.canCopy && sandbox.canvas.marks.count == 1)
+        clipboard.isRefusing = false
+        sandbox.copy()
+        #expect(!sandbox.isCopyRefused && clipboard.copies == [sandbox.copiedBrief])
     }
 }
 
@@ -175,32 +184,32 @@ private final class Counter: @unchecked Sendable {
     }
 
     private func speechModel(_ base: URL, fetches: Counter, removedByUser: Bool = false) -> WhisperModelManager {
-        WhisperModelManager(variant: .accurate, baseURL: base, removedByUser: removedByUser, backend: .init(
-            fetch: { variant, base, _ in
-                fetches.increment()
-                let folder = WhisperModelManager.modelFolder(variant, in: base)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try Data().write(to: folder.appending(path: ".renn-complete"))
-            },
-            load: { _, _ in Silent() }
-        ))
+        WhisperModelManager(variant: .accurate, baseURL: base, removedByUser: removedByUser, backend: backend(fetches))
+    }
+
+    private func backend(_ fetches: Counter) -> WhisperModelManager.Backend {
+        .init(fetch: { variant, base, _ in
+            fetches.increment()
+            let folder = WhisperModelManager.modelFolder(variant, in: base)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data().write(to: folder.appending(path: ".renn-complete"))
+        }, load: { _, _ in Silent() })
     }
 
     private func withGuide(
         _ flow: OnboardingFlow,
         permissions: PermissionsManager = PermissionsManager(hasScreenRecording: { false }, hasAccessibility: { false }),
-        speechModel: (URL) -> WhisperModelManager? = { _ in nil },
+        speechModel: ((URL) -> WhisperModelManager)? = nil,
+        onCopy: @escaping @MainActor (String) -> Bool = { _ in true },
         onFinish: @escaping @MainActor () -> Void = {},
         _ body: @MainActor (NSWindow, OnboardingHost) async throws -> Void
     ) async throws {
         _ = NSApplication.shared
         let base = FileManager.default.temporaryDirectory.appending(path: "renn-guide-\(UUID().uuidString)")
         let defaults = try #require(UserDefaults(suiteName: base.lastPathComponent))
-        let pasteboard = NSPasteboard(name: .init(base.lastPathComponent))
         defer {
             defaults.removePersistentDomain(forName: base.lastPathComponent)
             try? FileManager.default.removeItem(at: base)
-            pasteboard.releaseGlobally()
         }
         let host = OnboardingHost(
             shortcuts: HotKeyBindings(), permissions: permissions,
@@ -208,8 +217,12 @@ private final class Counter: @unchecked Sendable {
                 connector: AgentConnector(homeURL: base, executablePath: "/nowhere/Renn", applicationDirectories: []),
                 settingsStore: SettingsStore(defaults: defaults)
             ),
-            speechModel: speechModel(base), pasteboard: pasteboard, onMove: {}, onFinish: onFinish
+            speechModel: speechModel?(base) ?? self.speechModel(base, fetches: Counter()), onCopy: onCopy, onMove: {}, onFinish: onFinish
         )
+        try await withWindow(flow, host) { try await body($0, host) }
+    }
+
+    private func withWindow(_ flow: OnboardingFlow, _ host: OnboardingHost, _ body: @MainActor (NSWindow) async throws -> Void) async throws {
         let window = EditableWindow.onCanvas(title: "", size: OnboardingView.size, minSize: OnboardingView.size, styleMask: [])
         window.setFrameOrigin(NSPoint(x: -30000, y: -21000))
         window.isMovableByWindowBackground = true
@@ -217,14 +230,14 @@ private final class Counter: @unchecked Sendable {
         window.orderFrontRegardless()
         defer { window.close() }
         window.contentView?.layoutSubtreeIfNeeded()
-        try await body(window, host)
+        try await body(window)
     }
 
     @Test func fetchesTheSpeechModelWhileTheAIAppsShow() async throws {
         let fetches = Counter()
         try await withGuide(OnboardingFlow(startingAt: .aiApps), speechModel: { speechModel($0, fetches: fetches) }) { _, host in
-            try await waitUntil { host.speechModel?.status == .ready }
-            #expect(host.speechModel?.status == .ready && fetches.value == 1)
+            try await waitUntil { host.speechModel.status == .ready }
+            #expect(host.speechModel.status == .ready && fetches.value == 1)
         }
     }
 
@@ -239,20 +252,40 @@ private final class Counter: @unchecked Sendable {
         #expect(fetches.value == 0)
     }
 
-    @Test func needsNoModelForACloudService() async throws {
-        for (provider, needsModel) in [(TranscriptionProvider.local, true), (.openai, false)] {
-            try await withController(SessionEnvironment(), configure: { $0.transcriptionProvider = provider }) { controller, _, pasteboard in
-                let host = controller.onboardingHost()
-                #expect((host.speechModel != nil) == needsModel)
-                #expect(host.pasteboard === pasteboard)
+    /// The speech engine is changed in Settings while the guide is open.
+    @Test func fetchesOnlyForTheEngineChosenByThen() async throws {
+        let fetches = Counter()
+        var environment = SessionEnvironment()
+        environment.whisper = backend(fetches)
+        try await withController(environment, configure: { $0.transcriptionProvider = .local }) { controller, _, _ in
+            let host = controller.onboardingHost()
+            @MainActor func choose(_ provider: TranscriptionProvider) throws {
+                var settings = controller.settingsStore.load()
+                settings.transcriptionProvider = provider
+                try controller.applySettings(settings)
             }
+            #expect(host.speechModel.isOffered)
+            try choose(.openai)
+            try await withWindow(OnboardingFlow(startingAt: .aiApps), host) { _ in
+                try await Task.sleep(for: .milliseconds(150))
+                #expect(!host.speechModel.isOffered && fetches.value == 0)
+                try choose(.local)
+                try await waitUntil { host.speechModel.status == .ready }
+                #expect(host.speechModel.status == .ready && fetches.value == 1)
+            }
+        }
+        try await withController(environment, configure: { $0.transcriptionProvider = .groq }) { controller, _, _ in
+            #expect(!controller.whisperModel.isOffered)
         }
     }
 
     /// The pointer goes to the view under it, not through the window, which would take the focus from panels in other tests.
     @Test func aPinIsDrawnAndCopiedWithReturn() async throws {
         var isFinished = false
-        try await withGuide(OnboardingFlow(startingAt: .firstPin), onFinish: { isFinished = true }) { window, host in
+        var copies: [String] = []
+        try await withGuide(
+            OnboardingFlow(startingAt: .firstPin), onCopy: { copies.append($0); return true }, onFinish: { isFinished = true }
+        ) { window, _ in
             try await Task.sleep(for: .milliseconds(100))
             let content = try #require(window.contentView)
             let (number, height) = (window.windowNumber, content.bounds.height)
@@ -279,8 +312,8 @@ private final class Counter: @unchecked Sendable {
                 with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
             )))
-            try await waitUntil { host.pasteboard.string(forType: .string) != nil }
-            #expect(host.pasteboard.string(forType: .string)?.contains(FirstPinSandbox.suggestion) == true)
+            try await waitUntil { !copies.isEmpty }
+            #expect(copies.count == 1 && copies.first?.contains(FirstPinSandbox.suggestion) == true)
             // The same key press doesn't also press the button that only now appeared.
             try await Task.sleep(for: .milliseconds(150))
             #expect(!isFinished)

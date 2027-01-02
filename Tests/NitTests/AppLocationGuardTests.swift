@@ -70,9 +70,26 @@ import Testing
         #expect(!AppLocationGuard.isOnReadOnlyVolume(URL(filePath: "/Volumes/\(UUID().uuidString)/Renn.app")))
     }
 
+    /// What AI apps were pointed at before the move, which is often gone by then.
+    @Test(arguments: [
+        ("/Volumes/\(UUID().uuidString)/Renn.app/Contents/MacOS/Renn", true),
+        ("/private/var/folders/a/T/AppTranslocation/B-C/d/Renn.app/Contents/MacOS/Renn", true),
+        ("/Users/someone/Downloads/Renn.app/Contents/MacOS/Renn", true),
+        ("/Users/someone/Downloads/unpacked/Renn.app/Contents/MacOS/Renn", true),
+        ("/Users/else/Downloads/Renn.app/Contents/MacOS/Renn", false),
+        ("/Users/someone/Downloads/NotRenn.app/Contents/MacOS/Renn", false),
+        ("/Users/someone/Downloads/Renn", false),
+        ("/Volumes/../opt/Renn.app/Contents/MacOS/Renn", false),
+        ("/Applications/Renn.app/Contents/MacOS/Renn", false),
+        ("/old/Renn.app/Contents/MacOS/Renn", false),
+    ])
+    func knowsRennInATemporaryPlace(executable: String, isTemporary: Bool) {
+        #expect(AppLocationGuard.isTemporaryRenn(executable, homeURL: Self.home) == isTemporary)
+    }
+
     // MARK: Installing
 
-    private func withFolder(_ body: (URL) async throws -> Void) async throws {
+    private func withFolder(isolation: isolated (any Actor)? = #isolation, _ body: (URL) async throws -> Void) async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "renn-location-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -136,6 +153,55 @@ import Testing
             #expect(throws: (any Error).self) { try AppLocationGuard.install(app, at: applications.appending(path: "Other.app")) }
             #expect(try version(of: old) == "old")
             #expect(try FileManager.default.contentsOfDirectory(atPath: applications.path) == ["Renn.app"])
+        }
+    }
+
+    /// It stays open when the user would rather keep their unsaved edits.
+    @MainActor @Test(arguments: [true, false])
+    func replacesNothingWhileAnotherCopyIsOpen(quits: Bool) async throws {
+        try await withFolder { folder in
+            let app = try makeApp("Renn.app", in: folder, version: "new")
+            let installed = try makeApp("Applications/Renn.app", in: folder, version: "old")
+            let other = Process()
+            other.executableURL = URL(filePath: "/bin/sleep")
+            other.arguments = ["30"]
+            try other.run()
+            defer { other.terminate() }
+            var versionWhenAsked: String?
+            var isRefused = false
+            do {
+                try await AppLocationGuard.move(app, to: installed, closing: [other.processIdentifier], patience: .milliseconds(quits ? 5000 : 200)) { _ in
+                    versionWhenAsked = try? version(of: installed)
+                    if quits { other.terminate() }
+                }
+            } catch is AppLocationGuard.OtherCopyOpen { isRefused = true }
+            #expect(isRefused != quits && versionWhenAsked == "old")
+            #expect(try version(of: installed) == (quits ? "new" : "old"))
+
+            // Trying again works once it is on its way out.
+            other.terminate()
+            try await AppLocationGuard.move(app, to: installed, closing: [other.processIdentifier]) { _ in }
+            #expect(try version(of: installed) == "new")
+        }
+    }
+
+    @Test func onlyAMarkThatStaysIsAFailure() async throws {
+        try await withFolder { folder in
+            func makeFile(_ name: String, isMarked: Bool, permissions: Int = 0o644) throws -> URL {
+                let file = folder.appending(path: name)
+                try Data().write(to: file)
+                if isMarked { try #require(setxattr(file.path, "com.apple.quarantine", "0083;0;Safari;", 14, 0, 0) == 0) }
+                try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: file.path)
+                return file
+            }
+            let marked = try makeFile("marked", isMarked: true)
+            try AppLocationGuard.removeQuarantine(from: marked)
+            #expect(getxattr(marked.path, "com.apple.quarantine", nil, 0, 0, 0) == -1)
+            try AppLocationGuard.removeQuarantine(from: marked)
+            try AppLocationGuard.removeQuarantine(from: folder.appending(path: "missing"))
+            try AppLocationGuard.removeQuarantine(from: makeFile("read-only", isMarked: false, permissions: 0o444))
+            let stuck = try makeFile("stuck", isMarked: true, permissions: 0o444)
+            #expect(throws: POSIXError(.EACCES)) { try AppLocationGuard.removeQuarantine(from: stuck) }
         }
     }
 

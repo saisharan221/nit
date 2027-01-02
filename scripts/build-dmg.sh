@@ -15,15 +15,9 @@ VOLUME="Renn"
 if [[ ! -d "$APP" ]]; then ./scripts/build-app.sh; fi
 
 WORK="$(mktemp -d)"
+WORK="$(cd "$WORK" && pwd -P)"
 STAGING="$WORK/staging"
 MOUNT="$WORK/volume"
-cleanup() {
-    if mount | grep -qF " on $MOUNT " || mount | grep -qF " on /private$MOUNT "; then
-        hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true
-    fi
-    rm -rf "$WORK"
-}
-trap cleanup EXIT
 
 # macOS sometimes still holds a file it is scanning, most often on a busy CI runner.
 retry() {
@@ -36,6 +30,24 @@ retry() {
 
 # Stops a command that takes longer than this many seconds.
 within() { /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }
+
+# Also when there is no telling.
+is_mounted() {
+    local mounts
+    mounts="$(mount)" || return 0
+    [[ "$mounts" == *" on $MOUNT "* ]]
+}
+
+cleanup() {
+    if is_mounted; then within 30 hdiutil detach "$MOUNT" -force >/dev/null 2>&1 || true; fi
+    # Deleting would reach into the volume.
+    if is_mounted; then
+        echo "$MOUNT is still mounted, so $WORK was left there." >&2
+    else
+        rm -rf "$WORK"
+    fi
+}
+trap cleanup EXIT
 
 pack() {
     within 300 hdiutil create -volname "$VOLUME" -srcfolder "$STAGING" -fs HFS+ -format "$1" -ov "$2" >/dev/null

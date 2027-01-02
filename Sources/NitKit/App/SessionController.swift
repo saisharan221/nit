@@ -173,6 +173,7 @@ public final class SessionController: ObservableObject {
             removedByUser: settings.whisperModelRemoved,
             backend: environment.whisper
         )
+        whisperModel.isChosen = settings.transcriptionProvider == .local
         overlay = PinOverlayController(voice: voice)
         whisperModel.isNeeded = { [weak self] in
             guard let self else { return false }
@@ -1133,6 +1134,12 @@ public final class SessionController: ObservableObject {
         return try copyToClipboard(markdown, copyGeneration: copyGeneration)
     }
 
+    /// The guide's sample pin. Whatever was on its way to the clipboard no longer gets there.
+    private func copySample(_ text: String) -> Bool {
+        stopCopying()
+        return (try? copyToClipboard(text, copyGeneration: beginCopy())) ?? false
+    }
+
     /// Nothing leaves Renn with half of what was said missing.
     private func requireTranscript(of id: String) async throws {
         guard try await isTranscriptPending(id) else { return }
@@ -1295,8 +1302,8 @@ public final class SessionController: ObservableObject {
             shortcuts: shortcuts,
             permissions: permissions,
             connections: agents,
-            speechModel: settingsStore.load().transcriptionProvider == .local ? whisperModel : nil,
-            pasteboard: environment.pasteboard,
+            speechModel: whisperModel,
+            onCopy: { [weak self] in self?.copySample($0) ?? false },
             onMove: { try await Self.moveToApplications() },
             onFinish: { [weak self] in self?.completeOnboarding() }
         )
@@ -1304,13 +1311,10 @@ public final class SessionController: ObservableObject {
 
     /// The guide opens again in the installed copy, which takes over once this one has quit.
     private static func moveToApplications() async throws {
-        let bundle = Bundle.main
-        try await Task.detached(priority: .userInitiated) { try AppLocationGuard.install(bundle.bundleURL) }.value
-        // Another copy left open would be the one macOS brings to the front.
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundle.bundleIdentifier ?? "")
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
             .filter { $0 != .current }
-        others.forEach { $0.terminate() }
-        try AppLocationGuard.open(afterExitOf: others.map(\.processIdentifier) + [getpid()])
+        try await AppLocationGuard.move(Bundle.main.bundleURL, closing: others.map(\.processIdentifier))
+        try AppLocationGuard.open(afterExitOf: [getpid()])
         quit()
     }
 
@@ -1436,7 +1440,7 @@ public final class SessionController: ObservableObject {
             if isAutomaticOver { polishReview(of: model.session.id) }
         }
         whisperModel.select(settings.whisperModel)
-        if settings.transcriptionProvider != .local { whisperModel.unload() }
+        whisperModel.isChosen = settings.transcriptionProvider == .local
         Task { await store.setMaxUnpinnedKeyframes(settings.maxUnpinnedKeyframes) }
         applyWebBridge(settings)
         guard refused.isEmpty else { throw NitError.shortcutsTaken(refused) }

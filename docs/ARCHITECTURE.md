@@ -69,7 +69,7 @@ Sources/NitKit/                  # The library; Sources/Renn/main.swift is the e
     SessionStore.swift          # Actor-isolated disk storage, rolling keyframe pruning, JSON persistence
     AppContextNaming.swift      # Names the site being tested instead of the browser it is open in
     PermissionsManager.swift    # Screen Recording, Accessibility, Mic/Speech status + System Settings links
-    AppLocationGuard.swift      # Spots a copy run from a DMG, Downloads or translocation; installs it and reopens it from Applications
+    AppLocationGuard.swift      # Spots a copy run from a DMG, Downloads or translocation; installs it once other copies have quit, and reopens it from Applications
     SecretRedactor.swift        # URL query param / bearer token / secret scrubbing utilities
   Capture/                      # Wave 2A (Capture & System Engine)
     ScreenCapturer.swift        # ScreenCaptureKit SCScreenshotManager (off-main encode, annotate, crop)

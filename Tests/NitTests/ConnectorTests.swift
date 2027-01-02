@@ -978,6 +978,42 @@ extension FormerServerTests {
         }
     }
 
+    /// "Keep Here", then Connect All, and only later moved to Applications, by which time the disk image is gone.
+    @Test(arguments: ["/Volumes/Renn \(UUID().uuidString)", "~/Downloads"], [false, true])
+    func movingTakesOverWhatATemporaryCopyConnected(folder: String, isDisconnected: Bool) async throws {
+        try await withConnections { home, store, launch in
+            for app in [AgentApp.cursor, .codex] { try home.install(app) }
+            try home.makeFolder(".claude")
+            let folder = folder.replacing("~", with: home.url.path)
+            let temporary = AgentConnections(
+                connector: home.connector("\(folder)/Renn.app/Contents/MacOS/Renn"), settingsStore: store, claudeOpenedAt: { nil }
+            )
+            // Not by itself.
+            await temporary.connectDetected().value
+            #expect(temporary.connectedCount == 0 && temporary.canConnectMore && !home.exists(AgentApp.cursor.configPath))
+            await temporary.connectAll().value
+            #expect(temporary.connectedCount == 3)
+            for path in [AgentApp.cursor.configPath, AgentApp.codex.configPath, AgentApp.claudeCode.configPath, ".claude/settings.json"] {
+                #expect(try home.text(path).replacing("\\/", with: "/").contains(folder))
+            }
+
+            if isDisconnected {
+                var settings = store.load()
+                settings.disconnectedAgentApps = Set(AgentApp.allCases.map(\.rawValue))
+                try store.save(settings)
+            }
+            let moved = launch()
+            #expect(moved.connector.status(of: .cursor) == .needsUpdate)
+            await moved.connectDetected().value
+            #expect(moved.errorMessage == nil && moved.connectedCount == (isDisconnected ? 0 : 3))
+            for path in [AgentApp.cursor.configPath, AgentApp.codex.configPath, AgentApp.claudeCode.configPath, ".claude/settings.json"] {
+                let text = try home.text(path).replacing("\\/", with: "/")
+                #expect(!text.contains(folder))
+                #expect(text.components(separatedBy: moved.connector.executablePath).count == (isDisconnected ? 1 : 2))
+            }
+        }
+    }
+
     /// Quit, or crashed, between remembering the choice and changing the app's settings.
     @Test(arguments: [true, false])
     func launchFinishesADisconnectThatWasCutShort(fromAnotherCopy: Bool) async throws {

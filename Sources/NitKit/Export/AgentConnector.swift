@@ -62,7 +62,7 @@ public enum AgentApp: String, CaseIterable, Identifiable, Sendable {
 
 public enum AgentConnectionStatus: Equatable, Sendable {
     case notInstalled, available
-    /// Connected to the other installed copy of Renn, or still to Nit as well.
+    /// Connected to another copy of Renn, or still to Nit as well.
     case needsUpdate
     case connected
     /// Renn's entry is there, but the user turned it off in the app. Only connecting that app by hand turns it on again.
@@ -159,9 +159,11 @@ public struct AgentConnector: Sendable {
         return app == .claudeCode && Self.exists(homeURL.appending(path: ".claude"))
     }
 
-    /// Whether this or an installed copy of Renn wrote the entry, rather than another server that happens to share its name.
+    /// Whether this copy of Renn, an installed one, or one not yet moved to Applications wrote the entry, rather than
+    /// another server that happens to share its name.
     private func isOwn(_ entry: ServerEntry) -> Bool {
-        isInstalled(entry, as: "Renn") || !entry.isRemote && entry.arguments == Self.arguments && entry.command == executablePath
+        isInstalled(entry, as: "Renn") || !entry.isRemote && entry.arguments == Self.arguments
+            && (entry.command == executablePath || AppLocationGuard.isTemporaryRenn(entry.command, homeURL: homeURL))
     }
 
     /// Whether the entry runs `name` from one of the two Applications folders, exactly as the app itself would write it.
@@ -287,8 +289,16 @@ public struct AgentConnector: Sendable {
         }
         let commands = paths.map(Self.hookCommand)
         try rewrite(url, of: .claudeCode, path: Self.hookPath, creates: isConnected) {
-            try JSONHookEditor.apply(isConnected ? commands[0] : nil, to: $0, event: "SessionStart", own: Set(commands))
+            try JSONHookEditor.apply(isConnected ? commands[0] : nil, to: $0, event: "SessionStart") {
+                commands.contains($0) || isTemporaryHook($0)
+            }
         }
+    }
+
+    /// From a copy of Renn that wasn't moved to Applications yet.
+    private func isTemporaryHook(_ command: String) -> Bool {
+        let path = command.dropFirst().dropLast(Self.hookCommand("").count - 1).replacing(/\\(.)/) { $0.output.1 }
+        return Self.hookCommand(String(path)) == command && AppLocationGuard.isTemporaryRenn(String(path), homeURL: homeURL)
     }
 
     private var hasHook: Bool {
@@ -545,21 +555,21 @@ enum JSONServerEditor {
 enum JSONHookEditor {
     /// - Parameters:
     ///   - command: What should run. Nil means nothing of Renn's.
-    ///   - own: Every command that counts as Renn's. All others stay exactly as they are.
-    static func apply(_ command: String?, to text: String, event: String, own: Set<String>) throws -> String {
+    ///   - isOwn: Whether a command counts as Renn's. All others stay exactly as they are.
+    static func apply(_ command: String?, to text: String, event: String, isOwn: (String) -> Bool) throws -> String {
         // Nothing to remove, even from a file that can't be read.
         if command == nil, !mentionsHook(text) { return text }
         let before = try JSONText.parse(text)
-        let existing = try commands(in: before, event).filter(own.contains)
+        let existing = try commands(in: before, event).filter(isOwn)
         // Also keeps a matcher or timeout the user gave it.
         if existing == [command].compactMap(\.self) { return text }
         var document = JSONText(before == nil ? "{\n}\n" : text)
-        for _ in existing { try remove(own, event, from: &document) }
+        for _ in existing { try remove(isOwn, event, from: &document) }
         if let command { try add(command, event, to: &document) }
 
         let result = document.text, after = try JSONText.parse(result)
-        guard try commands(in: after, event).filter(own.contains) == [command].compactMap(\.self),
-              others(after, event, own) == others(before, event, own)
+        guard try commands(in: after, event).filter(isOwn) == [command].compactMap(\.self),
+              others(after, event, isOwn) == others(before, event, isOwn)
         else { throw ConfigSyntaxError() }
         return result
     }
@@ -578,7 +588,7 @@ enum JSONHookEditor {
     }
 
     /// The first one found, and whatever only existed for it.
-    private static func remove(_ own: Set<String>, _ event: String, from document: inout JSONText) throws {
+    private static func remove(_ isOwn: (String) -> Bool, _ event: String, from document: inout JSONText) throws {
         let root = try document.object(at: document.start())
         guard let hooks = root["hooks"] else { return }
         let events = try document.object(at: hooks.value.lowerBound)
@@ -588,7 +598,7 @@ enum JSONHookEditor {
             guard let entries = try document.object(at: group.value.lowerBound)["hooks"] else { continue }
             let commands = try document.array(at: entries.value.lowerBound)
             guard let entry = try commands.members.first(where: {
-                try document.object(at: $0.value.lowerBound)["command"].flatMap { document.string($0.value) }.map(own.contains) ?? false
+                try document.object(at: $0.value.lowerBound)["command"].flatMap { document.string($0.value) }.map(isOwn) ?? false
             }) else { continue }
             if commands.members.count > 1 { return try document.remove(entry.key, from: commands) }
             if groups.members.count > 1 { return try document.remove(group.key, from: groups) }
@@ -610,12 +620,12 @@ enum JSONHookEditor {
     }
 
     /// Everything but Renn's command and what only existed for it, to prove the rest was left alone.
-    private static func others(_ root: [String: Any]?, _ event: String, _ own: Set<String>) -> NSDictionary {
+    private static func others(_ root: [String: Any]?, _ event: String, _ isOwn: (String) -> Bool) -> NSDictionary {
         var root = root ?? [:]
         guard var events = root["hooks"] as? [String: Any] else { return root as NSDictionary }
         let groups = (events[event] as? [[String: Any]] ?? []).compactMap { group -> [String: Any]? in
             let hooks = group["hooks"] as? [[String: Any]] ?? []
-            let rest = hooks.filter { !own.contains($0["command"] as? String ?? "") }
+            let rest = hooks.filter { !isOwn($0["command"] as? String ?? "") }
             return rest.count == hooks.count ? group : rest.isEmpty ? nil : group.merging(["hooks": rest]) { $1 }
         }
         events[event] = groups.isEmpty ? nil : groups
