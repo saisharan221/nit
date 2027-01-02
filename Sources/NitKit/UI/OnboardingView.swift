@@ -659,6 +659,8 @@ private struct SpeechModelRow: View {
         .frame(height: 40)
         .accessibilityElement(children: .combine)
         .onAppear(perform: model.fetchAhead)
+        // Choosing another model in Settings stops the download of this one.
+        .onChange(of: model.generation) { if model.status == .notDownloaded { model.fetchAhead() } }
     }
 
     private var label: String {

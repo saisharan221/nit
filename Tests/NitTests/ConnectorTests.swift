@@ -978,15 +978,41 @@ extension FormerServerTests {
         }
     }
 
+    /// macOS runs it from a path that won't last, so the connector hands out the installed copy's, which is there.
+    @Test func aTranslocatedCopyChangesNothingByItself() async throws {
+        try await withConnections { home, store, launch in
+            for app in [AgentApp.cursor, .codex] { try home.install(app) }
+            try launch().connector.connect(.codex)
+            var settings = NitSettings()
+            settings.disconnectedAgentApps = ["codex"]
+            try store.save(settings)
+            let before = try home.text(.codex)
+
+            let connector = launch().connector
+            #expect(connector.isInstalledForGood)
+            let translocated = AgentConnections(
+                connector: connector, settingsStore: store,
+                bundleURL: URL(filePath: "/private/var/folders/a/T/AppTranslocation/B-C/d/Renn.app"), claudeOpenedAt: { nil }
+            )
+            await translocated.connectDetected().value
+            #expect(translocated.statuses[.cursor] == .available && translocated.statuses[.codex] == .connected)
+            #expect(try !home.exists(AgentApp.cursor.configPath) && home.text(.codex) == before)
+
+            let moved = launch()
+            await moved.connectDetected().value
+            #expect(moved.statuses[.cursor] == .connected && moved.statuses[.codex] == .available)
+        }
+    }
+
     /// "Keep Here", then Connect All, and only later moved to Applications, by which time the disk image is gone.
-    @Test(arguments: ["/Volumes/Renn \(UUID().uuidString)", "~/Downloads"], [false, true])
-    func movingTakesOverWhatATemporaryCopyConnected(folder: String, isDisconnected: Bool) async throws {
+    @Test(arguments: ["/Volumes/Renn \(UUID().uuidString)/Renn.app", "~/Downloads/Renn.app", "~/Downloads/Renn 2.app"], [false, true])
+    func movingTakesOverWhatATemporaryCopyConnected(bundle: String, isDisconnected: Bool) async throws {
         try await withConnections { home, store, launch in
             for app in [AgentApp.cursor, .codex] { try home.install(app) }
             try home.makeFolder(".claude")
-            let folder = folder.replacing("~", with: home.url.path)
+            let bundle = bundle.replacing("~", with: home.url.path)
             let temporary = AgentConnections(
-                connector: home.connector("\(folder)/Renn.app/Contents/MacOS/Renn"), settingsStore: store, claudeOpenedAt: { nil }
+                connector: home.connector("\(bundle)/Contents/MacOS/Renn"), settingsStore: store, claudeOpenedAt: { nil }
             )
             // Not by itself.
             await temporary.connectDetected().value
@@ -994,7 +1020,7 @@ extension FormerServerTests {
             await temporary.connectAll().value
             #expect(temporary.connectedCount == 3)
             for path in [AgentApp.cursor.configPath, AgentApp.codex.configPath, AgentApp.claudeCode.configPath, ".claude/settings.json"] {
-                #expect(try home.text(path).replacing("\\/", with: "/").contains(folder))
+                #expect(try home.text(path).replacing("\\/", with: "/").contains(bundle))
             }
 
             if isDisconnected {
@@ -1008,7 +1034,7 @@ extension FormerServerTests {
             #expect(moved.errorMessage == nil && moved.connectedCount == (isDisconnected ? 0 : 3))
             for path in [AgentApp.cursor.configPath, AgentApp.codex.configPath, AgentApp.claudeCode.configPath, ".claude/settings.json"] {
                 let text = try home.text(path).replacing("\\/", with: "/")
-                #expect(!text.contains(folder))
+                #expect(!text.contains(bundle))
                 #expect(text.components(separatedBy: moved.connector.executablePath).count == (isDisconnected ? 1 : 2))
             }
         }

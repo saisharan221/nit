@@ -76,11 +76,16 @@ import Testing
         ("/private/var/folders/a/T/AppTranslocation/B-C/d/Renn.app/Contents/MacOS/Renn", true),
         ("/Users/someone/Downloads/Renn.app/Contents/MacOS/Renn", true),
         ("/Users/someone/Downloads/unpacked/Renn.app/Contents/MacOS/Renn", true),
+        ("/Users/someone/Downloads/Renn 2.app/Contents/MacOS/Renn", true),
+        ("/Volumes/\(UUID().uuidString)/Renn 2.app/Contents/MacOS/Renn", true),
+        ("/private/var/folders/a/T/AppTranslocation/B-C/d/Renn 2.app/Contents/MacOS/Renn", true),
         ("/Users/else/Downloads/Renn.app/Contents/MacOS/Renn", false),
-        ("/Users/someone/Downloads/NotRenn.app/Contents/MacOS/Renn", false),
+        ("/Users/someone/Downloads/Renn.app/Contents/MacOS/NotRenn", false),
+        ("/Users/someone/Downloads/Renn 2/Contents/MacOS/Renn", false),
         ("/Users/someone/Downloads/Renn", false),
         ("/Volumes/../opt/Renn.app/Contents/MacOS/Renn", false),
         ("/Applications/Renn.app/Contents/MacOS/Renn", false),
+        ("/Applications/Renn 2.app/Contents/MacOS/Renn", false),
         ("/old/Renn.app/Contents/MacOS/Renn", false),
     ])
     func knowsRennInATemporaryPlace(executable: String, isTemporary: Bool) {
@@ -100,15 +105,21 @@ import Testing
         let app = folder.appending(path: name, directoryHint: .isDirectory)
         let binaries = app.appending(path: "Contents/MacOS")
         try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
-        try Data(version.utf8).write(to: binaries.appending(path: "Renn"))
+        try Data().write(to: binaries.appending(path: "Renn"))
+        try Data(version.utf8).write(to: app.appending(path: "Contents/Info.plist"))
         return app
     }
 
     private func version(of app: URL) throws -> String {
-        try String(contentsOf: app.appending(path: "Contents/MacOS/Renn"), encoding: .utf8)
+        try String(contentsOf: app.appending(path: "Contents/Info.plist"), encoding: .utf8)
     }
 
-    @Test func installsWithoutTheQuarantineAndKeepsTheOriginal() async throws {
+    /// As when no other copy is open.
+    @MainActor private func install(_ app: URL, at destination: URL) async throws {
+        try await AppLocationGuard.move(app, to: destination, others: { [] })
+    }
+
+    @MainActor @Test func installsWithoutTheQuarantineAndKeepsTheOriginal() async throws {
         try await withFolder { folder in
             let app = try makeApp("Renn.app", in: folder, version: "new")
             let marked = [app, app.appending(path: "Contents/MacOS/Renn")]
@@ -117,7 +128,7 @@ import Testing
             try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
             let installed = applications.appending(path: "Renn.app")
 
-            try AppLocationGuard.install(app, at: installed)
+            try await install(app, at: installed)
             #expect(try version(of: installed) == "new")
             for url in [installed, installed.appending(path: "Contents/MacOS/Renn")] {
                 #expect(getxattr(url.path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) == -1)
@@ -127,32 +138,45 @@ import Testing
         }
     }
 
-    @Test func replacesAnOlderVersion() async throws {
+    @MainActor @Test func replacesAnOlderVersion() async throws {
         try await withFolder { folder in
             let app = try makeApp("Renn.app", in: folder, version: "new")
             let old = try makeApp("Applications/Renn.app", in: folder, version: "old")
             try Data().write(to: old.appending(path: "Contents/OnlyInTheOldOne"))
 
-            try AppLocationGuard.install(app, at: old)
+            try await install(app, at: old)
             #expect(try version(of: old) == "new")
             #expect(!FileManager.default.fileExists(atPath: old.appending(path: "Contents/OnlyInTheOldOne").path))
             #expect(try FileManager.default.contentsOfDirectory(atPath: folder.appending(path: "Applications").path) == ["Renn.app"])
         }
     }
 
-    @Test func aFailureLeavesWhatWasThere() async throws {
+    @MainActor @Test func aFailureLeavesWhatWasThere() async throws {
         try await withFolder { folder in
             let app = try makeApp("Renn.app", in: folder, version: "new")
             let old = try makeApp("Applications/Renn.app", in: folder, version: "old")
             let applications = old.deletingLastPathComponent()
-            #expect(throws: (any Error).self) { try AppLocationGuard.install(folder.appending(path: "Gone.app"), at: old) }
+            await #expect(throws: (any Error).self) { try await install(folder.appending(path: "Gone.app"), at: old) }
 
             try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: applications.path)
             defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: applications.path) }
-            #expect(throws: (any Error).self) { try AppLocationGuard.install(app, at: old) }
-            #expect(throws: (any Error).self) { try AppLocationGuard.install(app, at: applications.appending(path: "Other.app")) }
+            await #expect(throws: (any Error).self) { try await install(app, at: old) }
+            await #expect(throws: (any Error).self) { try await install(app, at: applications.appending(path: "Other.app")) }
             #expect(try version(of: old) == "old")
             #expect(try FileManager.default.contentsOfDirectory(atPath: applications.path) == ["Renn.app"])
+        }
+    }
+
+    /// Remembers where a copy waits to take the place of the installed one.
+    private final class StagingFiles: FileManager, @unchecked Sendable {
+        private(set) var staging: [URL] = []
+        var isClean: Bool { !staging.isEmpty && !staging.contains { fileExists(atPath: $0.path) } }
+
+        override func url(
+            for directory: SearchPathDirectory, in domain: SearchPathDomainMask, appropriateFor url: URL?, create shouldCreate: Bool
+        ) throws -> URL {
+            staging.append(try super.url(for: directory, in: domain, appropriateFor: url, create: shouldCreate))
+            return staging[staging.count - 1]
         }
     }
 
@@ -162,26 +186,74 @@ import Testing
         try await withFolder { folder in
             let app = try makeApp("Renn.app", in: folder, version: "new")
             let installed = try makeApp("Applications/Renn.app", in: folder, version: "old")
+            let files = StagingFiles()
             let other = Process()
             other.executableURL = URL(filePath: "/bin/sleep")
             other.arguments = ["30"]
             try other.run()
             defer { other.terminate() }
-            var versionWhenAsked: String?
+            var stagedWhenAsked: String?, versionWhenAsked: String?
             var isRefused = false
             do {
-                try await AppLocationGuard.move(app, to: installed, closing: [other.processIdentifier], patience: .milliseconds(quits ? 5000 : 200)) { _ in
+                try await AppLocationGuard.move(
+                    app, to: installed, patience: .milliseconds(quits ? 5000 : 200), files: files, others: { [other.processIdentifier] }
+                ) { process in
+                    #expect(process == other.processIdentifier && versionWhenAsked == nil)
+                    stagedWhenAsked = try? version(of: files.staging[0].appending(path: "Renn.app"))
                     versionWhenAsked = try? version(of: installed)
                     if quits { other.terminate() }
+                    return true
                 }
             } catch is AppLocationGuard.OtherCopyOpen { isRefused = true }
-            #expect(isRefused != quits && versionWhenAsked == "old")
+            // The slow part was over by then, and nothing had been replaced.
+            #expect(stagedWhenAsked == "new" && versionWhenAsked == "old")
+            #expect(isRefused != quits)
             #expect(try version(of: installed) == (quits ? "new" : "old"))
+            #expect(files.isClean)
 
             // Trying again works once it is on its way out.
             other.terminate()
-            try await AppLocationGuard.move(app, to: installed, closing: [other.processIdentifier]) { _ in }
+            try await AppLocationGuard.move(app, to: installed, others: { [other.processIdentifier] }) { _ in false }
             #expect(try version(of: installed) == "new")
+        }
+    }
+
+    /// Never on the main thread: waiting there runs its loop, in which no other test's tasks get their turn.
+    private func compileAppThatStaysOpen(to executable: URL) throws {
+        let source = executable.appendingPathExtension("c")
+        try Data("#include <unistd.h>\nint main(void) { pause(); }\n".utf8).write(to: source)
+        let compiler = try Process.run(URL(filePath: "/usr/bin/cc"), arguments: ["-o", executable.path, source.path])
+        compiler.waitUntilExit()
+        try #require(compiler.terminationStatus == 0)
+    }
+
+    /// The installed copy, opened while the new one was being copied and not yet among the running applications. A helper
+    /// that an AI app has open is no reason to wait, and keeps running.
+    @MainActor @Test(arguments: [true, false])
+    func noticesAnInstalledCopyThatOnlyJustStarted(isHelper: Bool) async throws {
+        try await withFolder { folder in
+            let app = try makeApp("Renn.app", in: folder, version: "new")
+            let installed = try makeApp("Applications/Renn.app", in: folder, version: "old")
+            let files = StagingFiles()
+            let executable = installed.appending(path: "Contents/MacOS/Renn")
+            try await Task.detached { try compileAppThatStaysOpen(to: executable) }.value
+
+            var late = isHelper ? try Process.run(executable, arguments: ["--mcp"]) : nil
+            defer { late?.terminate() }
+            try await Task.sleep(for: .milliseconds(100))
+            var isRefused = false
+            do {
+                try await AppLocationGuard.move(app, to: installed, patience: .milliseconds(200), files: files, others: {
+                    if late == nil { late = try? Process.run(executable, arguments: []) }
+                    return []
+                }) { process in
+                    #expect(process == late?.processIdentifier)
+                    return false
+                }
+            } catch is AppLocationGuard.OtherCopyOpen { isRefused = true }
+            #expect(late?.isRunning == true && isRefused != isHelper)
+            #expect(try version(of: installed) == (isHelper ? "new" : "old"))
+            #expect(files.isClean)
         }
     }
 

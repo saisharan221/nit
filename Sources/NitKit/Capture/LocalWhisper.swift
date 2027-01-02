@@ -49,7 +49,7 @@ public final class WhisperModelManager: ObservableObject {
     private var interrupted: Task<Void, Never>?
     private var removal: Task<Void, Never>?
     /// Bumped whenever `work` is replaced, so a superseded download or load can't report back.
-    private var generation = 0
+    private(set) var generation = 0
 
     public convenience init(
         variant: WhisperModelVariant,

@@ -29,11 +29,13 @@ enum AppLocationGuard {
         return path.starts(with: downloads) ? .downloads : nil
     }
 
+    /// Where Renn itself is in its bundle, whatever that is called: a second download becomes `Renn 2.app`.
+    private static let executablePath = "/Contents/MacOS/Renn"
+
     /// Whether `executable` is Renn in such a place, which may be gone by now, as after ejecting the disk image.
     static func isTemporaryRenn(_ executable: String, homeURL: URL) -> Bool {
-        let inside = "/Contents/MacOS/Renn"
-        guard executable.hasSuffix("/Renn.app" + inside) else { return false }
-        return temporaryLocation(of: URL(filePath: String(executable.dropLast(inside.count))), homeURL: homeURL) {
+        guard executable.hasSuffix(executablePath) else { return false }
+        return temporaryLocation(of: URL(filePath: String(executable.dropLast(executablePath.count))), homeURL: homeURL) {
             !FileManager.default.fileExists(atPath: $0.path) || isOnReadOnlyVolume($0)
         } != nil
     }
@@ -46,46 +48,76 @@ enum AppLocationGuard {
         var errorDescription: String? { "Another copy of Renn is still open, maybe with unsaved edits. Quit it, then try again." }
     }
 
-    /// Installs `bundle` once every other copy has quit. One that stays open may be the installed one, and would be left
-    /// running without its files, so then nothing is replaced.
+    /// Installs `bundle`, in place of any version at `destination`. Copying takes a while, so that comes first, and nothing
+    /// comes between seeing that no other copy is open and the swap. A copy that stays open may be the installed one, and
+    /// would be left running without its files, so then nothing is replaced. Any other failure leaves it as it was, too.
     @MainActor
     static func move(
-        _ bundle: URL, to destination: URL = installedURL, closing others: [pid_t], patience: Duration = .seconds(15),
-        quit: (pid_t) -> Void = { NSRunningApplication(processIdentifier: $0)?.terminate() }
+        _ bundle: URL, to destination: URL = installedURL, patience: Duration = .seconds(15), files: FileManager = .default,
+        others: () -> [pid_t] = otherCopies,
+        quit: (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.terminate() ?? false }
     ) async throws {
-        others.forEach(quit)
-        let deadline = ContinuousClock.now + patience
-        while others.contains(where: isRunning) {
-            guard ContinuousClock.now < deadline else { throw OtherCopyOpen() }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        try await Task.detached(priority: .userInitiated) { try install(bundle, at: destination) }.value
-    }
-
-    private static func isRunning(_ process: pid_t) -> Bool { kill(process, 0) == 0 || errno != ESRCH }
-
-    /// Copies `bundle` to `destination`. A version already there is replaced only once the copy is complete, so a failure
-    /// leaves it as it was.
-    static func install(_ bundle: URL, at destination: URL = installedURL) throws {
-        let files = FileManager.default
         let staging = try files.url(
             for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destination, create: true
         )
         defer { try? files.removeItem(at: staging) }
         let copy = staging.appending(path: destination.lastPathComponent, directoryHint: .isDirectory)
-        try files.copyItem(at: bundle, to: copy)
-        // The user has already allowed this app to open. Still marked, it would be translocated all over again.
-        try removeQuarantine(from: copy)
-        for case let url as URL in files.enumerator(at: copy, includingPropertiesForKeys: nil)?.allObjects ?? [] {
-            do { try removeQuarantine(from: url) } catch {
-                logger.error("\(url.lastPathComponent, privacy: .public) is still quarantined: \(error.localizedDescription, privacy: .public)")
-            }
+        try await Task.detached(priority: .userInitiated) { try stage(bundle, at: copy) }.value
+
+        let deadline = ContinuousClock.now + patience
+        var asked: Set<pid_t> = []
+        while true {
+            let open = asked.union(others()).union(apps(runningFrom: destination)).filter(isRunning)
+            if open.isEmpty { break }
+            guard ContinuousClock.now < deadline else { throw OtherCopyOpen() }
+            // One that is still starting can't be asked yet.
+            for process in open.subtracting(asked) where quit(process) { asked.insert(process) }
+            try await Task.sleep(for: .milliseconds(50))
         }
         if files.fileExists(atPath: destination.path) {
             _ = try files.replaceItemAt(destination, withItemAt: copy, options: .usingNewMetadataOnly)
         } else {
             try files.moveItem(at: copy, to: destination)
         }
+    }
+
+    private static func stage(_ bundle: URL, at copy: URL) throws {
+        try FileManager.default.copyItem(at: bundle, to: copy)
+        // The user has already allowed this app to open. Still marked, it would be translocated all over again.
+        try removeQuarantine(from: copy)
+        for case let url as URL in FileManager.default.enumerator(at: copy, includingPropertiesForKeys: nil)?.allObjects ?? [] {
+            do { try removeQuarantine(from: url) } catch {
+                logger.error("\(url.lastPathComponent, privacy: .public) is still quarantined: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    private static func isRunning(_ process: pid_t) -> Bool { kill(process, 0) == 0 || errno != ESRCH }
+
+    static func otherCopies() -> [pid_t] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .filter { $0 != .current }.map(\.processIdentifier)
+    }
+
+    /// From the process table, because an app that is only just starting isn't always among the running applications.
+    /// Started with arguments, Renn is a helper that an AI app keeps open, which does without its files.
+    private static func apps(runningFrom bundle: URL) -> [pid_t] {
+        guard let bundle = try? bundle.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath else { return [] }
+        var processes = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 64)
+        let count = proc_listallpids(&processes, Int32(processes.count * MemoryLayout<pid_t>.size))
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        return processes.prefix(Int(max(count, 0))).filter {
+            proc_pidpath($0, &path, UInt32(path.count)) > 0 && String(cString: path) == bundle + executablePath && !hasArguments($0)
+        }
+    }
+
+    private static func hasArguments(_ process: pid_t) -> Bool {
+        var name = [CTL_KERN, KERN_PROCARGS2, process], size = 0
+        guard sysctl(&name, 3, nil, &size, nil, 0) == 0 else { return false }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&name, 3, &buffer, &size, nil, 0) == 0, size >= MemoryLayout<Int32>.size else { return false }
+        // Starts with how many there are, the executable's own name included.
+        return buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) } > 1
     }
 
     private static let logger = Logger(subsystem: "com.renn", category: "install")

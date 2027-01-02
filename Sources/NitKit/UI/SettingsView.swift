@@ -560,6 +560,8 @@ final class AgentConnections: ObservableObject {
 
     let connector: AgentConnector
     private let settingsStore: SettingsStore
+    /// Where this copy of Renn really runs from. The connector may hand out the path it will have once installed.
+    private let bundleURL: URL
     /// When the Claude Desktop that is open now was opened. Nil when it isn't.
     private let claudeOpenedAt: @MainActor () -> Date?
     private var claudeChangedAt: Date?
@@ -568,10 +570,12 @@ final class AgentConnections: ObservableObject {
     init(
         connector: AgentConnector,
         settingsStore: SettingsStore,
+        bundleURL: URL = Bundle.main.bundleURL,
         claudeOpenedAt: @escaping @MainActor () -> Date? = AgentConnections.claudeOpenedAt
     ) {
         self.connector = connector
         self.settingsStore = settingsStore
+        self.bundleURL = bundleURL
         self.claudeOpenedAt = claudeOpenedAt
     }
 
@@ -595,7 +599,8 @@ final class AgentConnections: ObservableObject {
     @discardableResult
     func connectDetected() -> Task<Void, Never> {
         enqueue { [self] in
-            guard connector.isInstalledForGood, settingsStore.knowsUserChoices else { return await perform { _ in } }
+            guard connector.isInstalledForGood, AppLocationGuard.temporaryLocation(of: bundleURL) == nil,
+                  settingsStore.knowsUserChoices else { return await perform { _ in } }
             let disconnected = Set(settingsStore.load().disconnectedAgentApps.compactMap(AgentApp.init))
             report(await perform { $0.connectAtLaunch(disconnected: disconnected) })
         }

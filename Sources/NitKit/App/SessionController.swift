@@ -1311,9 +1311,7 @@ public final class SessionController: ObservableObject {
 
     /// The guide opens again in the installed copy, which takes over once this one has quit.
     private static func moveToApplications() async throws {
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
-            .filter { $0 != .current }
-        try await AppLocationGuard.move(Bundle.main.bundleURL, closing: others.map(\.processIdentifier))
+        try await AppLocationGuard.move(Bundle.main.bundleURL)
         try AppLocationGuard.open(afterExitOf: [getpid()])
         quit()
     }

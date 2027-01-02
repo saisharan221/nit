@@ -187,9 +187,11 @@ private final class Counter: @unchecked Sendable {
         WhisperModelManager(variant: .accurate, baseURL: base, removedByUser: removedByUser, backend: backend(fetches))
     }
 
-    private func backend(_ fetches: Counter) -> WhisperModelManager.Backend {
+    /// Fetching `stuck` takes until it is cancelled.
+    private func backend(_ fetches: Counter, stuck: WhisperModelVariant? = nil) -> WhisperModelManager.Backend {
         .init(fetch: { variant, base, _ in
             fetches.increment()
+            if variant == stuck { try await Task.sleep(for: .seconds(60)) }
             let folder = WhisperModelManager.modelFolder(variant, in: base)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try Data().write(to: folder.appending(path: ".renn-complete"))
@@ -276,6 +278,32 @@ private final class Counter: @unchecked Sendable {
         }
         try await withController(environment, configure: { $0.transcriptionProvider = .groq }) { controller, _, _ in
             #expect(!controller.whisperModel.isOffered)
+        }
+    }
+
+    /// Another model is chosen in Settings while the first is on its way. Off and on again at once stops it just the same.
+    @Test func fetchesTheModelChosenWhileTheAIAppsShow() async throws {
+        let fetches = Counter()
+        try await withGuide(OnboardingFlow(startingAt: .aiApps), speechModel: {
+            WhisperModelManager(variant: .accurate, baseURL: $0, backend: backend(fetches, stuck: .accurate))
+        }) { _, host in
+            let model = host.speechModel
+            try await waitUntil { fetches.value == 1 }
+            model.isChosen = false
+            model.isChosen = true
+            #expect(model.status == .notDownloaded)
+            try await waitUntil { fetches.value == 2 }
+            #expect(fetches.value == 2 && model.status == .downloading(0))
+
+            model.select(.fast)
+            #expect(model.status == .notDownloaded)
+            try await waitUntil { model.status == .ready }
+            #expect(model.status == .ready && model.isDownloaded && fetches.value == 3)
+
+            // Back to the one that is still missing, after one that was all there.
+            model.select(.accurate)
+            try await waitUntil { fetches.value == 4 }
+            #expect(fetches.value == 4 && model.status == .downloading(0))
         }
     }
 
