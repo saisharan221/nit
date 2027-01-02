@@ -19,16 +19,23 @@ Writing it all down kills your momentum: stop, take a screenshot, type out what 
 
 **Renn gets out of your way.** Hit `⌘⇧R`, use any app, talk naturally, sketch what you mean, and hand the whole walkthrough to Claude, Codex, Grok, Antigravity, VS Code, Linear, or GitHub Issues in one click.
 
+<div align="center">
+
+### [**Download Renn for Mac (.dmg)**](https://github.com/saisharan221/renn/releases/latest/download/Renn.dmg)
+
+Signed and notarized by Apple · Requires **macOS 14+ on Apple silicon** · [All releases & checksums](https://github.com/saisharan221/renn/releases)
+
+</div>
+
+Or build from source (needs Apple's free Command Line Tools, `xcode-select --install`):
+
 ```sh
 git clone https://github.com/saisharan221/renn.git && cd renn && ./scripts/install-local.sh
 ```
 
 <div align="center">
 
-Builds locally, installs to `/Applications/Renn.app`, and opens in your menu bar.<br>
-Requires **macOS 14+ on Apple silicon** and Apple's free Command Line Tools (`xcode-select --install`).
-
-<sub>Signed <code>.dmg</code> downloads will live on <a href="https://github.com/saisharan221/renn/releases">Releases</a> once Apple Developer notarization is set up (<a href="docs/RELEASING.md">how releases work</a>).</sub>
+<sub>Builds locally, installs to <code>/Applications/Renn.app</code>, and opens in your menu bar (<a href="docs/RELEASING.md">how releases work</a>).</sub>
 
 <br>
 
